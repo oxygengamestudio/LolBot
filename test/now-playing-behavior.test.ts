@@ -91,6 +91,9 @@ function resetManager(): void {
 before(async () => {
     await mkdir(testDataDir, { recursive: true });
     ({ queueManager } = await import('../src/services/QueueManager.js'));
+    // Sous Windows, yt-dlp utilise le cache de test jusqu’à la fin de sa vérification.
+    const { audioWrapper } = await import('../src/audio/AudioWrapper.js');
+    await audioWrapper['dependenciesReady'];
     ({ nowPlayingManager } = await import('../src/services/NowPlayingManager.js'));
     ({ guildSettingsManager } = await import('../src/services/GuildSettingsManager.js'));
     stopCommand = await import('../src/commands/stop.js');

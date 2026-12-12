@@ -192,6 +192,7 @@ function createQueue(guildId: string, player: FakeAudioPlayer) {
 before(async () => {
     await mkdir(testDataDir, { recursive: true });
     modules = await loadModules();
+    await modules.audioWrapper['dependenciesReady'];
     restore = installIsolatedDoubles();
 });
 

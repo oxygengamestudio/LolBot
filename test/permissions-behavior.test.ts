@@ -113,6 +113,8 @@ function commandInteraction(memberValue: ReturnType<typeof member>) {
 before(async () => {
     await mkdir(testDataDir, { recursive: true });
     modules = await loadModules();
+    const { audioWrapper } = await import('../src/audio/AudioWrapper.js');
+    await audioWrapper['dependenciesReady'];
     await (modules.mediaCacheManager as any).ready;
     originalGetSettings = modules.guildSettingsManager.getSettings;
     modules.guildSettingsManager.getSettings = async () => ({ ...deniedSettings });
