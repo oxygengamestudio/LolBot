@@ -18,6 +18,9 @@ const LOG_COLORS: Record<LogLevel, string> = {
 
 const RESET = '\x1b[0m';
 const BOLD = '\x1b[1m';
+const SENSITIVE_NAME = /token|secret|password|passwd|authorization|cookie|credential|signature|^(?:sig|lsig)$|(?:api|private|access|encryption)[_-]?key|(?:^|_)key$/i;
+const DEFAULT_DIAGNOSTIC_SECONDS = 300;
+const MAX_DIAGNOSTIC_SECONDS = 3_600;
 
 function sanitizeLogText(value: string): string {
     return value.replace(/[\u0000-\u001F\u007F-\u009F\u2028\u2029]/g, (character) => {
@@ -30,8 +33,59 @@ function sanitizeLogText(value: string): string {
     });
 }
 
-class Logger {
+function createRedactor(): (text: string) => string {
+    const secrets = [...new Set(Object.entries(process.env)
+        .filter(([name, value]) => SENSITIVE_NAME.test(name) && Boolean(value))
+        .map(([, value]) => value!))].sort((a, b) => b.length - a.length);
+
+    return (text: string): string => {
+        let safe = text.replace(/(?:https?|wss?):\/\/[^\s<>"']+/gi, (rawUrl) => {
+            try {
+                const url = new URL(rawUrl);
+                url.username = '';
+                url.password = '';
+                if (url.search) url.search = '?[redacted]';
+                if (url.hash) url.hash = '#[redacted]';
+                url.pathname = url.pathname.replace(/(\/api(?:\/v\d+)?\/webhooks\/[^/]+)\/.+/, '$1/[redacted]');
+                return url.toString();
+            } catch {
+                return '[redacted-url]';
+            }
+        });
+        for (const secret of secrets) safe = safe.split(secret).join('[redacted]');
+        safe = safe.replace(/\b(?:Bearer|Bot)\s+[A-Za-z0-9._~+\/-]+=*/gi, '[redacted-authorization]');
+        safe = safe.replace(
+            /((?:["']?)(?:token|access[_-]?token|refresh[_-]?token|client[_-]?secret|secret(?:[_-]?key)?|api[_-]?key|password|authorization|cookie|credentials)(?:["']?)\s*[:=]\s*)(?:"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'|\[[^\]]*\]|[^\s,;}]+)/gi,
+            '$1[redacted]'
+        );
+        return safe;
+    };
+}
+
+function redactLogData(value: unknown, redact: (text: string) => string, seen = new WeakSet<object>(), depth = 0): unknown {
+    if (typeof value === 'string') return redact(value);
+    if (typeof value === 'bigint' || typeof value === 'symbol') return String(value);
+    if (typeof value === 'function') return '[Function]';
+    if (!value || typeof value !== 'object') return value;
+    if (seen.has(value)) return '[Circular]';
+    if (depth >= 8) return '[Truncated]';
+    seen.add(value);
+    if (value instanceof Date) return value.toISOString();
+    if (Buffer.isBuffer(value) || ArrayBuffer.isView(value)) return `[Binary ${value.byteLength} bytes]`;
+    if (Array.isArray(value)) return value.slice(0, 100).map(item => redactLogData(item, redact, seen, depth + 1));
+    const record = value instanceof Error
+        ? { ...value, name: value.name, message: value.message, stack: value.stack, cause: value.cause }
+        : value;
+    return Object.fromEntries(Object.entries(record).slice(0, 100).map(([key, item]) => [
+        redact(key),
+        SENSITIVE_NAME.test(key) ? '[redacted]' : redactLogData(item, redact, seen, depth + 1),
+    ]));
+}
+
+export class Logger {
     private level: LogLevel;
+    private restoreLevel: LogLevel | null = null;
+    private restoreTimer: NodeJS.Timeout | null = null;
     private moduleColors: Map<string, string> = new Map();
     private colorIndex = 0;
     private availableColors = [
@@ -45,13 +99,46 @@ class Logger {
         '\x1b[96m', // Cyan clair
     ];
 
-    constructor() {
+    constructor(level?: LogLevel) {
         const levelFromEnv = process.env.LOG_LEVEL?.toUpperCase() || 'INFO';
-        this.level = this.parseLevel(levelFromEnv);
+        this.level = level ?? this.parseLevel(levelFromEnv);
 
         if (this.level >= LogLevel.DEBUG) {
             console.log(`${BOLD}[Logger]${RESET} Niveau de log: ${LogLevel[this.level]} (${this.level})`);
         }
+    }
+
+    getLevel(): LogLevel {
+        return this.level;
+    }
+
+    isLevelEnabled(level: LogLevel): boolean {
+        return level !== LogLevel.NONE && level <= this.level;
+    }
+
+    handleControlCommand(line: string): boolean {
+        if (!/^lolbot:log-level(?:\s|$)/i.test(line)) return false;
+        const match = /^lolbot:log-level (NONE|ERROR|WARN|INFO|DEBUG|TRACE)(?: ([0-9]+))?$/i.exec(line);
+        const seconds = match?.[2] === undefined ? DEFAULT_DIAGNOSTIC_SECONDS : Number(match[2]);
+        if (!match || !Number.isSafeInteger(seconds) || seconds < 1 || seconds > MAX_DIAGNOSTIC_SECONDS) {
+            console.log(this.formatMessage(LogLevel.WARN, 'Logger',
+                'Commande invalide : lolbot:log-level TRACE [secondes de 1 à 3600] (défaut : 300).'));
+            return true;
+        }
+
+        if (this.restoreTimer) clearTimeout(this.restoreTimer);
+        this.restoreLevel ??= this.level;
+        this.level = this.parseLevel(match[1].toUpperCase());
+        this.restoreTimer = setTimeout(() => {
+            this.level = this.restoreLevel ?? this.level;
+            this.restoreLevel = null;
+            this.restoreTimer = null;
+            console.log(this.formatMessage(LogLevel.INFO, 'Logger', `Niveau de log restauré : ${LogLevel[this.level]}.`));
+        }, seconds * 1_000);
+        this.restoreTimer.unref?.();
+        console.log(this.formatMessage(LogLevel.INFO, 'Logger',
+            `Niveau de log temporaire : ${LogLevel[this.level]} pendant ${seconds}s, puis ${LogLevel[this.restoreLevel]}.`));
+        return true;
     }
 
     private parseLevel(level: string): LogLevel {
@@ -80,25 +167,21 @@ class Logger {
     }
 
     private formatMessage(level: LogLevel, module: string, message: string, data?: any): string {
+        const redact = createRedactor();
         const timestamp = this.formatTimestamp();
         const levelName = LogLevel[level].padEnd(5);
         const levelColor = LOG_COLORS[level] || '';
-        const safeModule = sanitizeLogText(module);
-        const safeMessage = sanitizeLogText(message);
+        const safeModule = sanitizeLogText(redact(module));
+        const safeMessage = sanitizeLogText(redact(message));
         const moduleColor = this.getModuleColor(safeModule);
 
         let formatted = `${BOLD}${timestamp}${RESET} ${levelColor}${levelName}${RESET} ${moduleColor}[${safeModule}]${RESET} ${safeMessage}`;
 
         if (data !== undefined) {
-            if (data instanceof Error) {
-                formatted += ` ${sanitizeLogText(data.message)}`;
-                if (data.stack) {
-                    formatted += '\n' + sanitizeLogText(data.stack);
-                }
-            } else if (typeof data === 'object') {
-                formatted += '\n' + JSON.stringify(data, null, 2);
+            if (data !== null && typeof data === 'object') {
+                formatted += ` ${sanitizeLogText(JSON.stringify(redactLogData(data, redact)))}`;
             } else {
-                formatted += ` ${sanitizeLogText(String(data))}`;
+                formatted += ` ${sanitizeLogText(redact(String(data)))}`;
             }
         }
 
@@ -106,7 +189,7 @@ class Logger {
     }
 
     private log(level: LogLevel, module: string, message: string, data?: any): void {
-        if (level <= this.level) {
+        if (this.isLevelEnabled(level)) {
             console.log(this.formatMessage(level, module, message, data));
         }
     }

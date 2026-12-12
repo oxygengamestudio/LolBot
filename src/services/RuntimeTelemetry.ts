@@ -7,6 +7,8 @@ export interface RuntimeTelemetrySnapshot {
     cpuPercent: number;
     rssMb: number;
     eventLoopP95Ms: number;
+    eventLoopMaxMs: number;
+    uptimeSeconds: number;
     mediaKbps: number;
     mediaBytes: number;
     cacheHits: number;
@@ -42,7 +44,7 @@ class RuntimeTelemetry {
             this.samplesSinceLog += 1;
             if (this.samplesSinceLog >= 4) {
                 this.samplesSinceLog = 0;
-                log.info('runtime_metrics', this.latest);
+                log.debug('runtime_metrics', this.latest);
             }
         }, 15_000);
         timer.unref?.();
@@ -74,6 +76,7 @@ class RuntimeTelemetry {
     getSnapshot(): RuntimeTelemetrySnapshot {
         return {
             ...this.latest,
+            uptimeSeconds: this.round(process.uptime()),
             mediaBytes: this.mediaBytes,
             cacheHits: this.cacheHits,
             cacheMisses: this.cacheMisses,
@@ -95,6 +98,7 @@ class RuntimeTelemetry {
         const eventLoopP95Ms = Number.isFinite(this.eventLoop.percentile(95))
             ? this.eventLoop.percentile(95) / 1_000_000
             : 0;
+        const eventLoopMaxMs = Number.isFinite(this.eventLoop.max) ? this.eventLoop.max / 1_000_000 : 0;
 
         this.previousCpu = process.cpuUsage();
         this.previousSampleAt = now;
@@ -105,6 +109,8 @@ class RuntimeTelemetry {
             cpuPercent: this.round(cpuPercent),
             rssMb: this.round(process.memoryUsage().rss / 1024 / 1024),
             eventLoopP95Ms: this.round(eventLoopP95Ms),
+            eventLoopMaxMs: this.round(eventLoopMaxMs),
+            uptimeSeconds: this.round(process.uptime()),
             mediaKbps: this.round((mediaDelta * 8) / Math.max(0.001, elapsedSeconds) / 1000),
             mediaBytes: this.mediaBytes,
             cacheHits: this.cacheHits,
