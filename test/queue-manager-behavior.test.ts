@@ -254,6 +254,20 @@ test('playNext consumes a prepared warmup instead of cancelling it between track
     }
 });
 
+// Le délai du lecteur est détaché avec unref(). Sans connexion Discord réelle,
+// Node 22 peut quitter avant son expiration et annuler toute la suite de tests.
+async function waitForWatchdog<T>(operation: Promise<T>): Promise<T> {
+    let timer: NodeJS.Timeout;
+    const deadline = new Promise<never>((_, reject) => {
+        timer = setTimeout(() => reject(new Error('Le délai du lecteur ne s’est pas déclenché')), 2_000);
+    });
+    try {
+        return await Promise.race([operation, deadline]);
+    } finally {
+        clearTimeout(timer!);
+    }
+}
+
 test('the 15 second start watchdog is retryable and retries the source exactly once', async () => {
     const manager = modules.queueModule.queueManager as any;
     const originalTimeout = manager.playbackStartTimeoutMs;
@@ -269,7 +283,7 @@ test('the 15 second start watchdog is retryable and retries the source exactly o
     };
 
     try {
-        const result = await manager.playNext(queue.guildId);
+        const result = await waitForWatchdog(modules.queueModule.queueManager.playNext(queue.guildId));
         assert.equal(result.status, 'failed');
         assert.equal(result.code, 'start_timeout');
         assert.equal(result.retryable, true);
@@ -388,7 +402,7 @@ test('a seek watchdog tears down a resource that never reaches Playing', async (
     wrapper.teardownResource = (value: unknown) => { tornDown.push(value); };
 
     try {
-        assert.equal(await manager.seekTo(queue.guildId, 30), false);
+        assert.equal(await waitForWatchdog(manager.seekTo(queue.guildId, 30)), false);
         assert.ok(tornDown.includes(selectedResource));
         assert.notEqual(manager.runtime(queue.guildId).activeResource, selectedResource);
     } finally {
