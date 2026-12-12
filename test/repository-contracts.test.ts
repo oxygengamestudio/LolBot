@@ -86,21 +86,17 @@ test('the quality gate runs audit, tests, typecheck, build, and CodeQL', async (
     assert.match(source, /codeql:[\s\S]*permissions:[\s\S]*security-events:\s*write/);
 
     const auditGate = await read('scripts/audit-high.mjs');
-    assert.match(auditGate, /GHSA-mh99-v99m-4gvg/);
-    assert.match(auditGate, /PATCHED_BRACE_VERSION = '1\.1\.18'/);
-    assert.match(auditGate, /EXPANSION_MAX_LENGTH/);
-    assert.match(auditGate, /Blocking HIGH\/CRITICAL audit findings/);
+    assert.match(auditGate, /'audit', '--json', '--audit-level=high'/);
+    assert.match(auditGate, /process\.exit\(audit\.status === 0 \? 0 : 1\)/);
+    assert.doesNotMatch(auditGate, /ALLOWED_BACKPORT|PATCHED_BRACE_VERSION|GHSA-/);
 
     const trivyIgnore = await read('.trivyignore.yaml');
     assert.equal(
         [...trivyIgnore.matchAll(/^\s*- id:/gm)].length,
-        1,
-        'Trivy doit limiter cette exception au seul CVE rétroporté',
+        0,
+        'Trivy ne doit exempter aucune vulnérabilité',
     );
-    assert.match(trivyIgnore, /^\s*- id: CVE-2026-14257$/m);
-    assert.match(trivyIgnore, /^\s*- pkg:npm\/brace-expansion@1\.1\.18$/m);
-    assert.match(trivyIgnore, /^\s*expired_at: 2026-08-31$/m);
-    assert.match(trivyIgnore, /EXPANSION_MAX_LENGTH/);
+    assert.match(trivyIgnore, /^vulnerabilities:\s*\[\]\s*$/m);
 });
 
 test('preprod tolerates only optional cache export failures and serializes deployments', async () => {
