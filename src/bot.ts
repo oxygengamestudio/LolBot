@@ -22,6 +22,8 @@ import { queueManager } from './services/QueueManager.js';
 import { nowPlayingManager } from './services/NowPlayingManager.js';
 import { queueRecoveryManager } from './services/QueueRecoveryManager.js';
 import { queueViewManager } from './services/QueueViewManager.js';
+import { startRemoteControl } from './services/RemoteControlBridge.js';
+import type { RemoteControlService } from './services/RemoteControlService.js';
 import { guildSettingsManager, MAX_CROSSFADE_SECONDS } from './services/GuildSettingsManager.js';
 import { handleLyricsDelete } from './utils/lyrics.js';
 import { canJoinVoiceChannel, canManageSettings } from './utils/permissions.js';
@@ -333,6 +335,8 @@ const idleStatuses = [
 let currentStatusIndex = 0;
 let idleStatusInterval: NodeJS.Timeout | null = null;
 let isShuttingDown = false;
+let remoteControl: RemoteControlService | null = null;
+let remoteControlStartup: Promise<RemoteControlService> | null = null;
 
 // Collection des commandes
 const commandsMap = new Collection<string, CommandDefinition>();
@@ -362,6 +366,16 @@ client.once(Events.ClientReady, async (readyClient) => {
     if (isShuttingDown) return;
     await queueRecoveryManager.start(client);
     if (isShuttingDown) return;
+    remoteControlStartup = startRemoteControl(client);
+    try {
+        remoteControl = await remoteControlStartup;
+        if (isShuttingDown) {
+            await remoteControl.stop();
+            return;
+        }
+    } catch {
+        log.warn('Contrôle distant indisponible : vérifier sa configuration.');
+    }
 
     // Définir le status initial
     updateIdleStatus();
@@ -1238,6 +1252,13 @@ async function gracefulShutdown(reason: NodeJS.Signals | 'unhandledRejection' | 
     }
     settingsPromptStates.clear();
     settingsPromptByUser.clear();
+
+    try {
+        const control = remoteControl ?? await remoteControlStartup;
+        await control?.stop();
+    } catch {
+        log.warn('Le contrôle distant n’a pas pu terminer son arrêt.');
+    }
 
     await queueRecoveryManager.shutdown().catch(error => {
         log.error('Queue recovery flush failed:', error);
