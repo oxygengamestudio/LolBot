@@ -6,6 +6,12 @@
 .env.*
 !.env.example
 data
+**/remote-control.json
+**/runtime-readiness.json
+**/*_conflict_*
+.tmp
+node-compile-cache
+tsx-*
 dist
 node_modules
 *.log

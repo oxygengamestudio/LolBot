@@ -22,6 +22,8 @@ dist/
 
 # Data and cache
 data/
+remote-control.json
+runtime-readiness.json
 
 # IDE
 .vscode/
@@ -45,3 +47,9 @@ yarn-error.log*
 
 # Conflict/backup files
 *_conflict_*
+
+# Local validation caches
+.tmp/
+node-compile-cache/
+tsx-*/
+coverage/

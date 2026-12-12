@@ -11,7 +11,7 @@ const isolatedDir = mkdtempSync(join(tmpdir(), 'lolbot-tests-'));
 
 // Run outside the checkout so dotenv cannot read real bot credentials.
 const env = {};
-for (const name of ['PATH', 'Path', 'SystemRoot', 'TEMP', 'TMP', 'HOME', 'USERPROFILE']) {
+for (const name of ['PATH', 'Path', 'SystemRoot', 'TEMP', 'TMP', 'TMPDIR', 'NODE_COMPILE_CACHE', 'HOME', 'USERPROFILE']) {
     if (process.env[name]) env[name] = process.env[name];
 }
 Object.assign(env, {
