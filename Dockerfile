@@ -7,6 +7,7 @@ WORKDIR /opt/lolbot
 RUN apk upgrade --no-cache && apk add --no-cache build-base py3-setuptools python3
 
 COPY package.json package-lock.json tsconfig.json ./
+COPY compat/opus-tar ./compat/opus-tar
 RUN npm ci
 
 COPY src ./src
@@ -45,6 +46,7 @@ WORKDIR /opt/lolbot
 
 COPY --from=build /opt/lolbot/package.json ./package.json
 COPY --from=build /opt/lolbot/package-lock.json ./package-lock.json
+COPY --from=build /opt/lolbot/compat/opus-tar ./compat/opus-tar
 COPY --from=build /opt/lolbot/node_modules ./node_modules
 COPY --from=build /opt/lolbot/dist ./dist
 

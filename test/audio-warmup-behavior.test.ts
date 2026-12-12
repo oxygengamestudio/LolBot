@@ -45,6 +45,7 @@ async function waitFor(predicate: () => boolean, timeoutMs = 1_000): Promise<voi
 before(async () => {
     await mkdir(testDataDir, { recursive: true });
     ({ audioWrapper: wrapper } = await import('../src/audio/AudioWrapper.js'));
+    await wrapper.dependenciesReady;
     originalFetch = wrapper.fetchDirectStreamUrl;
 });
 

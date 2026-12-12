@@ -21,7 +21,8 @@ import { guildSettingsManager } from './GuildSettingsManager.js';
 import { config } from '../config.js';
 import { logger } from '../utils/Logger.js';
 import { runtimeTelemetry } from './RuntimeTelemetry.js';
-import { applyPlaybackTransition, createGuildRuntime, isPlaybackActive, type GuildRuntime } from './GuildPlayback.js';
+import { applyPlaybackTransition, createGuildRuntime, isPlaybackActive, type GuildRuntime, type VolumeRebuild } from './GuildPlayback.js';
+import { canJoinVoiceChannel } from '../utils/permissions.js';
 
 const log = logger.createModuleLogger('QueueManager');
 
@@ -49,6 +50,12 @@ type PlaybackRecoveryContext = {
     track: Track | null;
 };
 
+export type PlaybackMutationOptions = {
+    signal?: AbortSignal;
+    deadline?: number;
+    authorize?: () => boolean | Promise<boolean>;
+};
+
 class QueueManager extends EventEmitter {
     private queues: Map<string, GuildQueue> = new Map();
     /** Tout l'état d'exécution d'une guilde au même endroit (voir GuildPlayback.ts). */
@@ -59,9 +66,6 @@ class QueueManager extends EventEmitter {
     private readonly crossfadePrepareAttempts = 4;
     private readonly crossfadeRetryDelayMs = 1_500;
     private readonly retiredResourceRetentionMs = 10_000;
-    private readonly voiceDebugLogs = ['1', 'true', 'yes', 'on'].includes(
-        (process.env.VOICE_DEBUG_LOGS ?? '').toLowerCase()
-    );
 
     constructor() {
         super();
@@ -114,6 +118,11 @@ class QueueManager extends EventEmitter {
      */
     getQueue(guildId: string): GuildQueue | undefined {
         return this.queues.get(guildId);
+    }
+
+    /** Session identity changes on cancellation, not on normal track transitions or seeks. */
+    getQueueSessionVersion(guildId: string): number {
+        return this.runtimes.get(guildId)?.sessionVersion ?? 0;
     }
 
     /**
@@ -236,6 +245,10 @@ class QueueManager extends EventEmitter {
     }
 
     private async joinChannelInternal(queue: GuildQueue): Promise<VoiceConnection | null> {
+        const sessionSignal = this.getQueueSessionSignal(queue.guildId);
+        const requestedChannel = queue.voiceChannel;
+        const isCurrent = () => !sessionSignal.aborted && this.queues.get(queue.guildId) === queue &&
+            !queue.isManualDisconnect && queue.voiceChannel === requestedChannel;
         log.info(`Tentative de connexion au canal vocal: ${queue.voiceChannel.name} (${queue.voiceChannel.id})`);
         log.debug('Paramètres de connexion:', {
             channelId: queue.voiceChannel.id,
@@ -250,17 +263,22 @@ class QueueManager extends EventEmitter {
         let lastError: unknown = null;
 
         for (let attempt = 1; attempt <= maxAttempts; attempt += 1) {
-            if (this.queues.get(queue.guildId) !== queue) {
+            if (!isCurrent()) {
                 log.trace('Connexion vocale abandonnée: queue remplacée ou supprimée');
                 return null;
             }
 
             if (queue.connection && queue.connection.state.status !== VoiceConnectionStatus.Destroyed) {
-                this.destroyConnection(queue.guildId, queue.connection);
+                this.destroyConnection(queue.guildId, queue.connection, true);
                 queue.connection = null;
             }
 
+            let attemptedConnection: VoiceConnection | null = null;
             try {
+                if (!(await canJoinVoiceChannel(requestedChannel, queue.guildId)) || !isCurrent()) {
+                    log.warn('Connexion vocale refusée par les permissions ou la session courante');
+                    return null;
+                }
                 log.trace(`Appel de joinVoiceChannel (tentative ${attempt}/${maxAttempts})...`);
                 const joinOptions: Parameters<typeof joinVoiceChannel>[0] & { daveEncryption?: boolean } = {
                     channelId: queue.voiceChannel.id,
@@ -271,6 +289,7 @@ class QueueManager extends EventEmitter {
                     selfDeaf: true,
                 };
                 const connection = joinVoiceChannel(joinOptions);
+                attemptedConnection = connection;
 
                 queue.connection = connection;
                 this.attachConnectionListeners(queue, connection);
@@ -279,8 +298,10 @@ class QueueManager extends EventEmitter {
 
                 await entersState(connection, VoiceConnectionStatus.Ready, readyTimeoutMs);
 
-                if (this.queues.get(queue.guildId) !== queue || queue.isManualDisconnect) {
-                    this.destroyConnection(queue.guildId, connection);
+                const allowed = await canJoinVoiceChannel(requestedChannel, queue.guildId);
+                if (!allowed || !isCurrent() || queue.connection !== connection) {
+                    this.destroyConnection(queue.guildId, connection,
+                        this.queues.get(queue.guildId) !== queue || queue.connection !== connection);
                     if (queue.connection === connection) {
                         queue.connection = null;
                     }
@@ -305,15 +326,22 @@ class QueueManager extends EventEmitter {
                 return connection;
             } catch (error) {
                 lastError = error;
-                const activeConnection = queue.connection;
+                const activeConnection = attemptedConnection;
                 log.warn(`Echec de connexion vocale (tentative ${attempt}/${maxAttempts})`, {
                     status: activeConnection?.state.status ?? 'none',
                     message: (error as Error)?.message ?? String(error),
                 });
-                if (activeConnection) {
-                    this.destroyConnection(queue.guildId, activeConnection);
+                if (activeConnection && 'closeCode' in activeConnection.state && activeConnection.state.closeCode === 4014) {
+                    if (isCurrent() && queue.connection === activeConnection) this.deleteQueue(queue.guildId, true);
+                    else this.destroyConnection(queue.guildId, activeConnection, true);
+                    return null;
                 }
-                queue.connection = null;
+                if (activeConnection) {
+                    this.destroyConnection(queue.guildId, activeConnection,
+                        !isCurrent() || queue.connection !== activeConnection || queue.isReconnecting || attempt < maxAttempts);
+                }
+                if (queue.connection === activeConnection) queue.connection = null;
+                if (!isCurrent()) return null;
 
                 if (attempt < maxAttempts) {
                     await new Promise((resolve) => setTimeout(resolve, 750));
@@ -356,28 +384,10 @@ class QueueManager extends EventEmitter {
             }
 
             if (!newState.channelId && !queue.isManualDisconnect) {
-                if (queue.isReconnecting || !!this.runtime(guildId).connectionAttempt) {
-                    log.trace('Déconnexion vocale déjà en cours de récupération, événement ignoré');
-                    return;
-                }
-
-                const resumeOffset = queue.currentTrack ? this.getCurrentTime(guildId) : 0;
-                log.warn('Bot retiré du canal vocal, tentative de reconnexion...');
-                const reconnect = this.reconnectWithBackoff(queue, resumeOffset);
-                const reconnectSignal = this.runtime(guildId).reconnectAttempt?.signal;
-                void reconnect.then((reconnected) => {
-                    if (
-                        !reconnected &&
-                        reconnectSignal &&
-                        !reconnectSignal.aborted &&
-                        !queue.isManualDisconnect &&
-                        this.queues.get(guildId) === queue
-                    ) {
-                        this.deleteQueue(guildId, false);
-                    }
-                }).catch((error) => {
-                    log.warn('Échec de récupération après retrait du canal vocal', error);
-                });
+                // A null channel in Discord's voice state is an explicit removal,
+                // not an interrupted voice transport. Respect kicks and permissions changes.
+                log.info('Bot retiré du canal vocal, arrêt de la session sans reconnexion');
+                this.deleteQueue(guildId, true);
                 return;
             }
         }
@@ -444,6 +454,7 @@ class QueueManager extends EventEmitter {
         const player = createAudioPlayer({
             behaviors: {
                 noSubscriber: NoSubscriberBehavior.Play,
+                maxMissedFrames: 50,
             },
         });
 
@@ -467,6 +478,7 @@ class QueueManager extends EventEmitter {
                 return;
             }
             log.debug('Player passé en Idle');
+            if (retiredResource && this.runtime(queue.guildId).recoveringSource === retiredResource) return;
             this.handleTrackEnd(queue, retiredResource);
         });
 
@@ -521,7 +533,7 @@ class QueueManager extends EventEmitter {
                 message: error.message,
                 resource: error.resource?.metadata,
             });
-            this.handleTrackEnd(queue);
+            if (!this.recoverSourceFailure(queue, error.resource)) this.handleTrackEnd(queue);
         });
 
         queue.player = player;
@@ -536,17 +548,15 @@ class QueueManager extends EventEmitter {
             });
         });
 
-        if (this.voiceDebugLogs) {
-            connection.on('debug', (message) => {
-                log.trace(`[voice] ${message}`);
-            });
-        }
+        connection.on('debug', (message) => {
+            log.trace(`[voice] ${message}`);
+        });
 
         connection.on('error', (error) => {
             log.error('Erreur de connexion vocale:', error);
         });
 
-        connection.on(VoiceConnectionStatus.Disconnected, async () => {
+        connection.on(VoiceConnectionStatus.Disconnected, async (_oldState, newState) => {
             const activeQueue = this.queues.get(queue.guildId);
             if (!activeQueue || activeQueue.connection !== connection) {
                 return;
@@ -578,6 +588,10 @@ class QueueManager extends EventEmitter {
             } catch (error) {
                 if (!this.isRecoveryCurrent(activeQueue, recovery)) {
                     log.trace('Échec de récupération Discord ignoré: session remplacée');
+                    return;
+                }
+                if (newState && 'closeCode' in newState && newState.closeCode === 4014) {
+                    this.deleteQueue(queue.guildId, true);
                     return;
                 }
                 log.warn('Récupération simple échouée, tentative de reconnexion complète', error);
@@ -633,19 +647,22 @@ class QueueManager extends EventEmitter {
                         this.deleteQueue(queue.guildId, false);
                     }
                 }).catch((error) => {
-                    log.warn('Échec de récupération après destruction de la connexion vocale', error);
+                    log.warn('Échec de la récupération de connexion détruite', error);
+                    if (this.queues.get(queue.guildId) === activeQueue && !activeQueue.isManualDisconnect) {
+                        this.deleteQueue(queue.guildId, false);
+                    }
                 });
         });
     }
 
-    private destroyConnection(guildId: string, connection: VoiceConnection): void {
+    private destroyConnection(guildId: string, connection: VoiceConnection, preserveVoiceState = false): void {
         if (connection.state.status === VoiceConnectionStatus.Destroyed) {
             return;
         }
 
         try {
             this.markIntentionalConnectionDestroy(guildId, connection);
-            connection.destroy();
+            connection.destroy(!preserveVoiceState);
         } catch {
             // Ignore.
         }
@@ -685,10 +702,20 @@ class QueueManager extends EventEmitter {
         recovery: PlaybackRecoveryContext
     ): Promise<boolean> {
         const settings = await guildSettingsManager.getSettings(queue.guildId).catch(() => null);
-        if (!settings || settings.queueRecoveryEnabled) return false;
-        if (!this.isRecoveryCurrent(queue, recovery)) {
+        if (!settings || !this.isRecoveryCurrent(queue, recovery)) return false;
+        if (queue.connection && 'closeCode' in queue.connection.state && queue.connection.state.closeCode === 4014) {
+            this.deleteQueue(queue.guildId, true);
             return false;
         }
+        // La reprise sur confirmation reste prioritaire sauf si le lecteur actif
+        // peut être rattaché à la même piste après une brève coupure de transport.
+        if (settings.queueRecoveryEnabled && (
+            !queue.currentTrack || !isPlaybackActive(queue) ||
+            this.getActiveResourceTrackId(queue.guildId) !== queue.currentTrack.id ||
+            !queue.player || queue.player.state.status === AudioPlayerStatus.Idle
+        )) return false;
+        if (!(await canJoinVoiceChannel(queue.voiceChannel, queue.guildId)) ||
+            !this.isRecoveryCurrent(queue, recovery)) return false;
 
         const shouldKeepConnection = settings.stayConnected || settings.stayConnectedAlways || queue.shouldKeepConnection;
         const hasPlayableWork = !!queue.currentTrack || queue.tracks.length > 0 || shouldKeepConnection;
@@ -699,12 +726,13 @@ class QueueManager extends EventEmitter {
         queue.shouldKeepConnection = shouldKeepConnection;
         queue.isReconnecting = true;
         if (queue.connection && queue.connection.state.status !== VoiceConnectionStatus.Destroyed) {
-            this.destroyConnection(queue.guildId, queue.connection);
+            this.destroyConnection(queue.guildId, queue.connection, true);
         }
         queue.connection = null;
 
         try {
-            for (let attempt = 1; attempt <= config.audio.voiceReconnectMaxAttempts; attempt += 1) {
+            const maxAttempts = settings.queueRecoveryEnabled ? 2 : config.audio.voiceReconnectMaxAttempts;
+            for (let attempt = 1; attempt <= maxAttempts; attempt += 1) {
                 if (attempt > 1) {
                     const baseDelayMs = Math.min(
                         config.audio.voiceReconnectMaxDelayMs,
@@ -718,12 +746,14 @@ class QueueManager extends EventEmitter {
                 if (!this.isRecoveryCurrent(queue, recovery)) {
                     return false;
                 }
+                if (!(await canJoinVoiceChannel(queue.voiceChannel, queue.guildId)) ||
+                    !this.isRecoveryCurrent(queue, recovery)) return false;
 
                 queue.reconnectAttempts = attempt;
                 runtimeTelemetry.recordReconnectAttempt();
                 const connection = await this.joinChannel(queue);
                 if (!connection) {
-                    log.warn(`Tentative de reconnexion échouée (#${attempt}/${config.audio.voiceReconnectMaxAttempts})`);
+                    log.warn(`Tentative de reconnexion échouée (#${attempt}/${maxAttempts})`);
                     continue;
                 }
 
@@ -738,6 +768,7 @@ class QueueManager extends EventEmitter {
                 if (queue.currentTrack && this.reattachActivePlayback(queue, resumeOffset, recovery)) {
                     return true;
                 }
+                if (settings.queueRecoveryEnabled) return false;
                 if (queue.currentTrack) {
                     return this.resumeCurrentTrack(queue, resumeOffset, recovery);
                 }
@@ -794,6 +825,8 @@ class QueueManager extends EventEmitter {
             resource.volume.setVolume(queue.volume / 100);
         }
 
+        const wasPaused = queue.playback === 'paused';
+        const pauseReason = queue.pauseReason;
         queue.startedAt = Date.now() - Math.max(0, resumeOffset) * 1000;
         queue.pausedAt = null;
         queue.totalPausedTime = 0;
@@ -804,6 +837,9 @@ class QueueManager extends EventEmitter {
         const started = await this.waitForPlaybackStart(queue, resource, recovery.signal);
         if (!started && this.runtime(queue.guildId).activeResource === resource) {
             this.teardownActiveResource(queue.guildId);
+        }
+        if (started && wasPaused && this.isRecoveryCurrent(queue, recovery)) {
+            if (this.pause(queue.guildId)) queue.pauseReason = pauseReason ?? 'user';
         }
         return started && this.isRecoveryCurrent(queue, recovery);
     }
@@ -1324,6 +1360,7 @@ class QueueManager extends EventEmitter {
         }
         queue.currentTrack = pending.track;
         this.runtime(queue.guildId).lastTrackEnd = null;
+        this.runtime(queue.guildId).recoveredTrack = null;
         this.runtime(queue.guildId).pendingStart = null;
         // Publier la piste et passer en `playing` sont un seul et même instant.
         this.setPlayback(queue, 'playing');
@@ -1334,6 +1371,9 @@ class QueueManager extends EventEmitter {
      * Déplace la connexion vers un autre canal vocal
      */
     async moveToChannel(queue: GuildQueue, voiceChannel: VoiceChannel | StageChannel): Promise<boolean> {
+        if (!(await canJoinVoiceChannel(voiceChannel, queue.guildId)) || this.queues.get(queue.guildId) !== queue) {
+            return false;
+        }
         if (queue.voiceChannel.id === voiceChannel.id && queue.connection) {
             return true;
         }
@@ -1364,7 +1404,7 @@ class QueueManager extends EventEmitter {
 
         if (queue.connection && queue.connection.state.status !== VoiceConnectionStatus.Destroyed) {
             try {
-                this.destroyConnection(queue.guildId, queue.connection);
+                this.destroyConnection(queue.guildId, queue.connection, true);
             } catch {
                 // Ignore
             }
@@ -1377,12 +1417,14 @@ class QueueManager extends EventEmitter {
 
     setVolume(guildId: string, volume: number): boolean {
         const queue = this.queues.get(guildId);
-        if (!queue) {
+        if (!queue || !Number.isFinite(volume)) {
             return false;
         }
 
         const clamped = Math.max(0, Math.min(200, volume));
         queue.volume = clamped;
+        const pending = this.runtime(guildId).volumeRebuild;
+        if (pending) pending.revision += 1;
         let applied = false;
 
         const activeResource = this.runtime(guildId).activeResource;
@@ -1400,14 +1442,94 @@ class QueueManager extends EventEmitter {
             }
         }
 
-        if (!applied && state?.status === AudioPlayerStatus.Playing && queue.currentTrack) {
-            const offset = this.getCurrentTime(guildId);
-            void this.resumeCurrentTrack(queue, offset).catch((error) => {
-                log.warn('Impossible de recreer la ressource audio pour appliquer le volume', error);
-            });
+        if (!applied && !pending && queue.currentTrack &&
+            (state?.status === AudioPlayerStatus.Playing || state?.status === AudioPlayerStatus.Paused)) {
+            const rebuild: VolumeRebuild = { queue, revision: 0, cancelled: false };
+            this.runtime(guildId).volumeRebuild = rebuild;
+            rebuild.promise = this.runWithTransitionLock(guildId, () => this.rebuildVolume(rebuild))
+                .catch(error => log.warn('Impossible de recréer la ressource audio pour appliquer le volume', error))
+                .finally(() => {
+                    if (this.runtime(guildId).volumeRebuild === rebuild) this.runtime(guildId).volumeRebuild = null;
+                });
         }
 
         log.debug(`Volume ${applied ? 'applique' : 'memorise'}: ${clamped}%`);
+        return true;
+    }
+
+    private cancelVolumeRebuild(guildId: string): void {
+        const pending = this.runtime(guildId).volumeRebuild;
+        if (pending) pending.cancelled = true;
+        this.runtime(guildId).volumeRebuild = null;
+    }
+
+    private async rebuildVolume(rebuild: VolumeRebuild): Promise<void> {
+        const queue = rebuild.queue;
+        const recovery = this.captureRecoveryContext(queue);
+        const current = () => !rebuild.cancelled && this.isRecoveryCurrent(queue, recovery);
+        while (current() && recovery.track && queue.player) {
+            const revision = rebuild.revision;
+            const offset = this.getCurrentTime(queue.guildId);
+            const settings = await guildSettingsManager.getSettings(queue.guildId);
+            if (!current()) return;
+            const resource = await audioWrapper.createResource(queue.guildId, recovery.track, offset,
+                settings.sponsorBlockEnabled, queue.volume, settings.crossfadeSeconds);
+            if (!resource) return;
+            if (!current() || revision !== rebuild.revision) {
+                audioWrapper.teardownResource(resource);
+                if (!current()) return;
+                continue;
+            }
+            resource.volume?.setVolume(queue.volume / 100);
+            const wasPaused = queue.playback === 'paused';
+            const pauseReason = queue.pauseReason;
+            queue.startedAt = Date.now() - offset * 1000;
+            queue.totalPausedTime = 0;
+            queue.pausedAt = null;
+            if (wasPaused) this.setPlayback(queue, 'playing');
+            await this.replaceActiveResource(queue, resource);
+            const started = await this.waitForPlaybackStart(queue, resource, recovery.signal);
+            if (!current()) return;
+            if (!started && this.runtime(queue.guildId).activeResource === resource) {
+                this.teardownActiveResource(queue.guildId);
+            }
+            if (started && wasPaused) {
+                if (this.pause(queue.guildId)) queue.pauseReason = pauseReason ?? 'user';
+            }
+            if (revision === rebuild.revision) return;
+            // A newer value arrived during startup. Inline volume can absorb it;
+            // otherwise rebuild once more using only the newest requested value.
+            if (resource.volume) {
+                resource.volume.setVolume(queue.volume / 100);
+                return;
+            }
+        }
+    }
+
+    private recoverSourceFailure(queue: GuildQueue, resource: AudioResource | undefined): boolean {
+        const track = queue.currentTrack;
+        const runtime = this.runtime(queue.guildId);
+        if (!track || queue.playback === 'stopping' || queue.isManualDisconnect || queue.isReconnecting ||
+            runtime.pendingStart || !resource || runtime.activeResource !== resource) return false;
+        if (runtime.recoveringSource === resource) return true;
+        if (runtime.recoveredTrack === track) return false;
+        // Une seule reprise par piste, y compris si le lecteur signale aussi une fin de flux.
+        runtime.recoveredTrack = track;
+        runtime.recoveringSource = resource;
+        const recovery = this.captureRecoveryContext(queue);
+        const offset = this.getCurrentTime(queue.guildId);
+        runtimeTelemetry.recordPlaybackRetry();
+        void this.runWithTransitionLock(queue.guildId, async () => {
+            if (!this.isRecoveryCurrent(queue, recovery) || runtime.activeResource !== resource) return;
+            log.warn('Erreur de source audio, reprise unique à la position courante', { guildId: queue.guildId, offset });
+            const recovered = await this.resumeCurrentTrack(queue, offset, recovery);
+            if (!recovered && this.isRecoveryCurrent(queue, recovery)) this.handleTrackEnd(queue);
+        }).catch(error => {
+            log.warn('Échec de la reprise de source audio', error);
+            if (this.isRecoveryCurrent(queue, recovery)) this.handleTrackEnd(queue);
+        }).finally(() => {
+            if (runtime.recoveringSource === resource) runtime.recoveringSource = null;
+        });
         return true;
     }
 
@@ -1460,6 +1582,7 @@ class QueueManager extends EventEmitter {
         queue.totalPausedTime = 0;
         const previousTrack = queue.currentTrack;
         queue.currentTrack = null;
+        this.cancelVolumeRebuild(queue.guildId);
 
         if (previousTrack) {
             if (endedEarly) {
@@ -1561,13 +1684,26 @@ class QueueManager extends EventEmitter {
     /**
      * Avance ou recule la lecture vers un temps cible
      */
-    async seekTo(guildId: string, targetSeconds: number): Promise<boolean> {
+    async seekTo(guildId: string, targetSeconds: number, expectedTrackId?: string, options: PlaybackMutationOptions = {}): Promise<boolean> {
+        const requestedQueue = this.queues.get(guildId);
+        if (!requestedQueue?.currentTrack || !Number.isFinite(targetSeconds)) return false;
+        const requestedTrack = requestedQueue.currentTrack;
+        const requestedSession = this.getQueueSessionSignal(guildId);
+        const requestCurrent = () => !requestedSession.aborted && !options.signal?.aborted &&
+            (options.deadline === undefined || options.deadline > Date.now()) &&
+            this.queues.get(guildId) === requestedQueue && requestedQueue.currentTrack === requestedTrack &&
+            !requestedQueue.isManualDisconnect;
+        const authorize = async () => requestCurrent() && (!options.authorize || await options.authorize()) && requestCurrent();
+        this.cancelVolumeRebuild(guildId);
         return this.runWithTransitionLock(guildId, async () => {
+            try { if (!(await authorize())) return false; }
+            catch { return false; }
             const queue = this.queues.get(guildId);
             if (
                 !queue ||
                 !queue.player ||
                 !queue.currentTrack ||
+                (expectedTrackId !== undefined && queue.currentTrack.id !== expectedTrackId) ||
                 queue.isReconnecting ||
                 !queue.connection ||
                 queue.connection.state.status !== VoiceConnectionStatus.Ready
@@ -1591,7 +1727,7 @@ class QueueManager extends EventEmitter {
             log.info(`Seek vers ${clamped}s (piste: ${expectedTrack.title})`);
 
             const settings = await guildSettingsManager.getSettings(guildId);
-            if (!this.isRecoveryCurrent(queue, recovery)) {
+            if (!requestCurrent() || !this.isRecoveryCurrent(queue, recovery)) {
                 return false;
             }
             const resource = await audioWrapper.createResource(
@@ -1607,7 +1743,10 @@ class QueueManager extends EventEmitter {
                 return false;
             }
 
-            if (!this.isRecoveryCurrent(queue, recovery)) {
+            let authorized = false;
+            try { authorized = await authorize(); }
+            catch { audioWrapper.teardownResource(resource); return false; }
+            if (!authorized || !this.isRecoveryCurrent(queue, recovery)) {
                 audioWrapper.teardownResource(resource);
                 return false;
             }
@@ -1616,6 +1755,8 @@ class QueueManager extends EventEmitter {
                 resource.volume.setVolume(queue.volume / 100);
             }
 
+            const wasPaused = queue.playback === 'paused';
+            const pauseReason = queue.pauseReason;
             queue.totalPausedTime = 0;
             queue.pausedAt = null;
             queue.startedAt = Date.now() - clamped * 1000;
@@ -1624,9 +1765,15 @@ class QueueManager extends EventEmitter {
             }
 
             await this.replaceActiveResource(queue, resource);
-            const started = await this.waitForPlaybackStart(queue, resource, recovery.signal);
+            const signals = [recovery.signal];
+            if (options.signal) signals.push(options.signal);
+            if (options.deadline !== undefined) signals.push(AbortSignal.timeout(Math.max(0, Math.ceil(options.deadline - Date.now()))));
+            const started = await this.waitForPlaybackStart(queue, resource, AbortSignal.any(signals));
             if (!started && this.runtime(guildId).activeResource === resource) {
                 this.teardownActiveResource(guildId);
+            }
+            if (started && wasPaused && this.isRecoveryCurrent(queue, recovery)) {
+                if (this.pause(guildId)) queue.pauseReason = pauseReason ?? 'user';
             }
             return started && this.isRecoveryCurrent(queue, recovery);
         });
@@ -2220,6 +2367,9 @@ class QueueManager extends EventEmitter {
     }
 
     private beginQueueSession(guildId: string): AbortSignal {
+        this.cancelVolumeRebuild(guildId);
+        this.runtime(guildId).sessionVersion += 1;
+        this.runtime(guildId).recoveringSource = null;
         const previous = this.runtime(guildId).sessionAbort;
         previous?.abort();
         const queue = this.queues.get(guildId);
@@ -2234,6 +2384,10 @@ class QueueManager extends EventEmitter {
     }
 
     private invalidateQueueSession(guildId: string): void {
+        this.cancelVolumeRebuild(guildId);
+        this.runtime(guildId).sessionVersion += 1;
+        this.runtime(guildId).recoveringSource = null;
+        this.runtime(guildId).recoveredTrack = null;
         this.runtime(guildId).sessionAbort?.abort();
         this.runtime(guildId).sessionAbort = null;
         this.bumpTransitionNonce(guildId);

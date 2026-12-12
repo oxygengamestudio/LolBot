@@ -1,6 +1,11 @@
 import { readFileSync } from 'node:fs';
 import { createInterface } from 'node:readline';
 import { runtimeReadiness } from './runtimeReadiness.js';
+import type { Logger } from './utils/Logger.js';
+import type { NetworkDiagnostics } from './utils/networkDiagnostics.js';
+
+let runtimeLogger: Logger | null = null;
+let runtimeNetworkDiagnostics: NetworkDiagnostics | null = null;
 
 type PackageMetadata = {
     name?: string;
@@ -37,6 +42,8 @@ function registerConsoleControlCommands(): void {
             process.stdout.write('\x1b[H\x1b[2J\x1b[3J');
             return;
         }
+        if (runtimeLogger?.handleControlCommand(line.trim())) return;
+        if (runtimeNetworkDiagnostics?.handleControlCommand(line.trim())) return;
         runtimeReadiness.handleControlCommand(line.trim());
     });
 }
@@ -51,7 +58,11 @@ console.log(`${formatTimestamp()} INFO  [Bootstrap] ${botName} v${botVersion}${f
 
 try {
     await import('./bot.js');
+    // The bot loads dotenv first, preserving the configured initial log level.
+    runtimeLogger = (await import('./utils/Logger.js')).logger;
+    runtimeNetworkDiagnostics = (await import('./utils/networkDiagnostics.js')).networkDiagnostics;
 } catch (error) {
-    console.error(`${formatTimestamp()} ERROR [Bootstrap] Bot startup failed`, error);
+    runtimeLogger = (await import('./utils/Logger.js')).logger;
+    runtimeLogger.error('Bootstrap', 'Bot startup failed', error);
     process.exitCode = 1;
 }

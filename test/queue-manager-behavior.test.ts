@@ -192,6 +192,7 @@ function createQueue(guildId: string, player: FakeAudioPlayer) {
 before(async () => {
     await mkdir(testDataDir, { recursive: true });
     modules = await loadModules();
+    await modules.audioWrapper['dependenciesReady'];
     restore = installIsolatedDoubles();
 });
 
@@ -254,6 +255,20 @@ test('playNext consumes a prepared warmup instead of cancelling it between track
     }
 });
 
+// Le délai du lecteur est détaché avec unref(). Sans connexion Discord réelle,
+// Node 22 peut quitter avant son expiration et annuler toute la suite de tests.
+async function waitForWatchdog<T>(operation: Promise<T>): Promise<T> {
+    let timer: NodeJS.Timeout;
+    const deadline = new Promise<never>((_, reject) => {
+        timer = setTimeout(() => reject(new Error('Le délai du lecteur ne s’est pas déclenché')), 2_000);
+    });
+    try {
+        return await Promise.race([operation, deadline]);
+    } finally {
+        clearTimeout(timer!);
+    }
+}
+
 test('the 15 second start watchdog is retryable and retries the source exactly once', async () => {
     const manager = modules.queueModule.queueManager as any;
     const originalTimeout = manager.playbackStartTimeoutMs;
@@ -269,7 +284,7 @@ test('the 15 second start watchdog is retryable and retries the source exactly o
     };
 
     try {
-        const result = await manager.playNext(queue.guildId);
+        const result = await waitForWatchdog(modules.queueModule.queueManager.playNext(queue.guildId));
         assert.equal(result.status, 'failed');
         assert.equal(result.code, 'start_timeout');
         assert.equal(result.retryable, true);
@@ -388,7 +403,7 @@ test('a seek watchdog tears down a resource that never reaches Playing', async (
     wrapper.teardownResource = (value: unknown) => { tornDown.push(value); };
 
     try {
-        assert.equal(await manager.seekTo(queue.guildId, 30), false);
+        assert.equal(await waitForWatchdog(manager.seekTo(queue.guildId, 30)), false);
         assert.ok(tornDown.includes(selectedResource));
         assert.notEqual(manager.runtime(queue.guildId).activeResource, selectedResource);
     } finally {
@@ -1637,4 +1652,310 @@ test('a direct stream that dies at start is replayed once through yt-dlp before 
         wrapper.createResource = originalCreateResource;
         wrapper.markDirectStreamUnreliable = originalMark;
     }
+});
+
+async function until(predicate: () => boolean): Promise<void> {
+    const deadline = Date.now() + 1_000;
+    while (!predicate() && Date.now() < deadline) await new Promise(resolve => setImmediate(resolve));
+    assert.equal(predicate(), true, 'expected asynchronous operation to complete');
+}
+
+test('confirmation recovery still reconnects a transient voice interruption', async () => {
+    const manager = modules.queueModule.queueManager as any;
+    const settings = modules.guildSettingsManager as any;
+    const originalSettings = settings.getSettings;
+    const originalJoin = manager.joinChannel;
+    const player = new FakeAudioPlayer(true);
+    const queue = createQueue('guild-confirmation-reconnect', player);
+    queue.currentTrack = track('confirmation-reconnect');
+    queue.playback = 'playing';
+    const active = resource(queue.currentTrack.id);
+    player.state = { status: 'playing', resource: active };
+    manager.runtime(queue.guildId).activeResource = active;
+    let joins = 0;
+    const destroyedWith: boolean[] = [];
+    queue.connection.destroy = (sendLeave: boolean) => destroyedWith.push(sendLeave);
+    settings.getSettings = async (id: string) => ({ ...await originalSettings(id), queueRecoveryEnabled: true });
+    manager.joinChannel = async () => {
+        joins += 1;
+        queue.connection = { state: { status: 'ready' }, subscribe: () => ({}), destroy() {} };
+        return queue.connection;
+    };
+    try {
+        assert.equal(await manager.reconnectWithBackoff(queue, 10), true);
+        assert.equal(joins, 1);
+        assert.deepEqual(destroyedWith, [false], 'transport replacement must not send a leave voice state');
+        assert.equal(queue.currentTrack.id, 'confirmation-reconnect');
+    } finally { settings.getSettings = originalSettings; manager.joinChannel = originalJoin; }
+});
+
+test('la reprise sur confirmation ne relance pas une piste perdue pendant la reconnexion', async t => {
+    const manager = modules.queueModule.queueManager as any;
+    const settings = modules.guildSettingsManager;
+    const getSettings = settings.getSettings.bind(settings);
+    const player = new FakeAudioPlayer(true);
+    const queue = createQueue('guild-lost-during-reconnect', player);
+    t.after(() => manager.deleteQueue(queue.guildId, true));
+    queue.currentTrack = track('in-flight');
+    queue.playback = 'playing';
+    const active = resource(queue.currentTrack.id);
+    player.state = { status: 'playing', resource: active };
+    manager.runtime(queue.guildId).activeResource = active;
+    t.mock.method(settings, 'getSettings', async (id: string) => ({
+        ...await getSettings(id), queueRecoveryEnabled: true,
+    }));
+    const join = t.mock.method(manager, 'joinChannel', async () => {
+        player.state = { status: 'idle' };
+        queue.connection = new FakeVoiceConnection();
+        return queue.connection;
+    });
+    const resume = t.mock.method(manager, 'resumeCurrentTrack', async () => true);
+    assert.equal(await manager.reconnectWithBackoff(queue, 10), false);
+    assert.equal(join.mock.callCount(), 1);
+    assert.equal(resume.mock.callCount(), 0);
+});
+
+test('a channel forbidden by current settings is never rejoined', async () => {
+    const manager = modules.queueModule.queueManager as any;
+    const settings = modules.guildSettingsManager as any;
+    const originalSettings = settings.getSettings;
+    const originalJoin = manager.joinChannel;
+    const queue = createQueue('guild-forbidden-reconnect', new FakeAudioPlayer(true));
+    queue.currentTrack = track('forbidden-reconnect');
+    let joins = 0;
+    settings.getSettings = async (id: string) => ({ ...await originalSettings(id), voiceChannelMode: 'blacklist', blockedVoiceChannels: [queue.voiceChannel.id] });
+    manager.joinChannel = async () => { joins += 1; return null; };
+    try {
+        assert.equal(await manager.reconnectWithBackoff(queue, 0), false);
+        assert.equal(joins, 0);
+    } finally { settings.getSettings = originalSettings; manager.joinChannel = originalJoin; }
+});
+
+test('an explicit removal from voice cancels even an active reconnect without rejoining', () => {
+    const manager = modules.queueModule.queueManager as any;
+    const queue = createQueue('guild-kicked', new FakeAudioPlayer(true));
+    queue.currentTrack = track('kicked');
+    queue.isReconnecting = true;
+    const oldState = { id: 'bot', channelId: queue.voiceChannel.id, client: { user: { id: 'bot' } } };
+    const newState = { id: 'bot', channelId: null, client: { user: { id: 'bot' } }, guild: { id: queue.guildId } };
+    manager.handleVoiceStateChange(oldState, newState);
+    assert.equal(manager.getQueue(queue.guildId), undefined);
+    assert.equal(queue.isManualDisconnect, true);
+});
+
+test('voice close code 4014 cannot trigger a forced rejoin', async () => {
+    const manager = modules.queueModule.queueManager as any;
+    const queue = createQueue('guild-voice-4014', new FakeAudioPlayer(true));
+    queue.currentTrack = track('voice-4014');
+    queue.connection.state = { status: 'disconnected', closeCode: 4014 };
+    const originalJoin = manager.joinChannel;
+    let joins = 0;
+    manager.joinChannel = async () => { joins += 1; return null; };
+    try {
+        assert.equal(await manager.reconnectWithBackoff(queue, 0), false);
+        assert.equal(joins, 0);
+        assert.equal(manager.getQueue(queue.guildId), undefined);
+    } finally { manager.joinChannel = originalJoin; }
+});
+
+test('volume changes coalesce, discard stale resources and preserve pause', async () => {
+    const manager = modules.queueModule.queueManager as any;
+    const wrapper = modules.audioWrapper as any;
+    const originalCreate = wrapper.createResource;
+    const originalTeardown = wrapper.teardownResource;
+    const player = new FakeAudioPlayer(true);
+    const queue = createQueue('guild-volume-latest', player);
+    queue.currentTrack = track('volume-latest');
+    queue.playback = 'paused';
+    queue.pauseReason = 'user';
+    queue.startedAt = Date.now() - 10_000;
+    queue.pausedAt = Date.now();
+    const direct = { ...resource(queue.currentTrack.id), volume: undefined };
+    player.state = { status: 'paused', resource: direct };
+    manager.runtime(queue.guildId).activeResource = direct;
+    const requests: { volume: number; resolve: (value: unknown) => void }[] = [];
+    const tornDown: unknown[] = [];
+    wrapper.createResource = (_id: string, _track: unknown, _offset: number, _sponsor: boolean, volume: number) =>
+        new Promise(resolve => requests.push({ volume, resolve }));
+    wrapper.teardownResource = (value: unknown) => tornDown.push(value);
+    player.pause = () => { player.transition('paused'); return true; };
+    try {
+        manager.setVolume(queue.guildId, 40);
+        const work = manager.runtime(queue.guildId).volumeRebuild.promise;
+        await until(() => requests.length === 1);
+        manager.setVolume(queue.guildId, 70);
+        manager.setVolume(queue.guildId, 130);
+        const stale = resource(queue.currentTrack.id, 100);
+        requests[0]!.resolve(stale);
+        await until(() => requests.length === 2);
+        assert.deepEqual(requests.map(value => value.volume), [40, 130]);
+        const newest = resource(queue.currentTrack.id, 200);
+        requests[1]!.resolve(newest);
+        await work;
+        assert.ok(tornDown.includes(stale));
+        assert.equal(manager.runtime(queue.guildId).activeResource, newest);
+        assert.equal(queue.volume, 130);
+        assert.equal(queue.playback, 'paused');
+        assert.equal(queue.pauseReason, 'user');
+        assert.equal(player.state.status, 'paused');
+    } finally { wrapper.createResource = originalCreate; wrapper.teardownResource = originalTeardown; }
+});
+
+for (const action of ['stop', 'leave', 'seek'] as const) {
+    test(`an in-flight volume rebuild cannot supersede ${action}`, async () => {
+        const manager = modules.queueModule.queueManager as any;
+        const wrapper = modules.audioWrapper as any;
+        const originalCreate = wrapper.createResource;
+        const originalTeardown = wrapper.teardownResource;
+        const player = new FakeAudioPlayer(true);
+        const queue = createQueue(`guild-volume-${action}`, player);
+        queue.currentTrack = track(`volume-${action}`);
+        queue.playback = 'playing';
+        const direct = { ...resource(queue.currentTrack.id), volume: undefined };
+        player.state = { status: 'playing', resource: direct };
+        manager.runtime(queue.guildId).activeResource = direct;
+        let resolveVolume: ((value: unknown) => void) | undefined;
+        const sought = resource(queue.currentTrack.id, 300);
+        let calls = 0;
+        const tornDown: unknown[] = [];
+        wrapper.createResource = () => ++calls === 1 ? new Promise(resolve => { resolveVolume = resolve; }) : Promise.resolve(sought);
+        wrapper.teardownResource = (value: unknown) => tornDown.push(value);
+        try {
+            manager.setVolume(queue.guildId, 60);
+            const work = manager.runtime(queue.guildId).volumeRebuild.promise;
+            await until(() => Boolean(resolveVolume));
+            let seek: Promise<boolean> | undefined;
+            if (action === 'stop') manager.stop(queue.guildId);
+            if (action === 'leave') manager.deleteQueue(queue.guildId, true);
+            if (action === 'seek') seek = manager.seekTo(queue.guildId, 45);
+            const stale = resource('stale-volume', 200);
+            resolveVolume!(stale);
+            await work;
+            assert.ok(tornDown.includes(stale));
+            assert.notEqual(manager.runtime(queue.guildId).activeResource, stale);
+            if (seek) {
+                assert.equal(await seek, true);
+                assert.equal(manager.runtime(queue.guildId).activeResource, sought);
+            }
+        } finally { wrapper.createResource = originalCreate; wrapper.teardownResource = originalTeardown; }
+    });
+}
+
+test('source errors get only one recovery attempt per track and duplicate errors coalesce', async () => {
+    const manager = modules.queueModule.queueManager as any;
+    const originalResume = manager.resumeCurrentTrack;
+    const queue = createQueue('guild-source-retry', new FakeAudioPlayer(true));
+    queue.currentTrack = track('source-retry');
+    queue.startedAt = Date.now() - 20_000;
+    const active = resource(queue.currentTrack.id);
+    manager.runtime(queue.guildId).activeResource = active;
+    let attempts = 0;
+    manager.resumeCurrentTrack = async (_queue: unknown, offset: number) => {
+        attempts += 1;
+        assert.ok(offset >= 20);
+        return true;
+    };
+    try {
+        assert.equal(manager.recoverSourceFailure(queue, active), true);
+        assert.equal(manager.recoverSourceFailure(queue, active), true);
+        await until(() => manager.runtime(queue.guildId).recoveringSource === null);
+        assert.equal(attempts, 1);
+        assert.equal(manager.recoverSourceFailure(queue, active), false);
+        assert.equal(manager.recoverInterruptedTrack(queue, true), false, 'la fin du même flux ne doit pas déclencher une seconde reprise');
+    } finally { manager.resumeCurrentTrack = originalResume; }
+});
+
+test('a remote seek waiting on a transition lock rejects a replaced track', async () => {
+    const manager = modules.queueModule.queueManager as any;
+    const wrapper = modules.audioWrapper as any;
+    const originalCreate = wrapper.createResource;
+    const queue = createQueue('guild-remote-stale-seek', new FakeAudioPlayer(true));
+    queue.currentTrack = track('original');
+    let release!: () => void;
+    manager.runtime(queue.guildId).transitionLock = new Promise<void>(resolve => { release = resolve; });
+    wrapper.createResource = () => assert.fail('a stale remote seek must not resolve a replacement source');
+    try {
+        const seeking = manager.seekTo(queue.guildId, 40, 'original');
+        queue.currentTrack = track('replacement');
+        release();
+        assert.equal(await seeking, false);
+        assert.equal(queue.currentTrack.id, 'replacement');
+    } finally { wrapper.createResource = originalCreate; release(); }
+});
+
+test('a queued seek cannot affect a new session even if the exact same track object plays again', async () => {
+    const manager = modules.queueModule.queueManager as any;
+    const wrapper = modules.audioWrapper as any;
+    const originalCreate = wrapper.createResource;
+    const queue = createQueue('guild-remote-seek-session', new FakeAudioPlayer(true));
+    const sameTrack = track('same-track');
+    queue.currentTrack = sameTrack;
+    let release!: () => void;
+    manager.runtime(queue.guildId).transitionLock = new Promise<void>(resolve => { release = resolve; });
+    wrapper.createResource = () => assert.fail('old seek must not affect a replay in a new session');
+    try {
+        const seeking = manager.seekTo(queue.guildId, 40, sameTrack.id);
+        manager.stop(queue.guildId);
+        queue.currentTrack = sameTrack;
+        queue.isManualDisconnect = false;
+        queue.playback = 'playing';
+        release();
+        assert.equal(await seeking, false);
+    } finally { wrapper.createResource = originalCreate; release(); }
+});
+
+for (const invalidation of ['abort', 'deadline', 'permission'] as const) {
+    test(`remote seek discards its resolved resource after ${invalidation}`, async () => {
+        const manager = modules.queueModule.queueManager as any;
+        const wrapper = modules.audioWrapper as any;
+        const originalCreate = wrapper.createResource;
+        const originalTeardown = wrapper.teardownResource;
+        const queue = createQueue(`guild-seek-${invalidation}`, new FakeAudioPlayer(true));
+        queue.currentTrack = track(`seek-${invalidation}`);
+        const replacement = resource(queue.currentTrack.id, 9);
+        const controller = new AbortController();
+        let authorized = true;
+        const options = { signal: controller.signal, deadline: Date.now() + 10_000, authorize: async () => authorized };
+        const removed: unknown[] = [];
+        wrapper.createResource = async () => {
+            if (invalidation === 'abort') controller.abort();
+            if (invalidation === 'deadline') options.deadline = Date.now() - 1;
+            if (invalidation === 'permission') authorized = false;
+            return replacement;
+        };
+        wrapper.teardownResource = (value: unknown) => { removed.push(value); };
+        try {
+            assert.equal(await manager.seekTo(queue.guildId, 40, queue.currentTrack.id, options), false);
+            assert.ok(removed.includes(replacement));
+            assert.notEqual(manager.runtime(queue.guildId).activeResource, replacement);
+        } finally { wrapper.createResource = originalCreate; wrapper.teardownResource = originalTeardown; }
+    });
+}
+
+test('remote seek checks authorization after acquiring the transition lock', async () => {
+    const manager = modules.queueModule.queueManager as any;
+    const wrapper = modules.audioWrapper as any;
+    const originalCreate = wrapper.createResource;
+    const queue = createQueue('guild-seek-locked-permission', new FakeAudioPlayer(true));
+    queue.currentTrack = track('locked-permission');
+    let authorized = true;
+    let release!: () => void;
+    manager.runtime(queue.guildId).transitionLock = new Promise<void>(resolve => { release = resolve; });
+    wrapper.createResource = () => assert.fail('revoked authorization must be checked before resolving a source');
+    try {
+        const seeking = manager.seekTo(queue.guildId, 40, queue.currentTrack.id, { authorize: async () => authorized });
+        authorized = false;
+        release();
+        assert.equal(await seeking, false);
+    } finally { wrapper.createResource = originalCreate; release(); }
+});
+
+test('session versions distinguish cancellation from normal playback transitions', () => {
+    const manager = modules.queueModule.queueManager as any;
+    const queue = createQueue('guild-session-version', new FakeAudioPlayer(true));
+    const initial = manager.getQueueSessionVersion(queue.guildId);
+    manager.bumpTransitionNonce(queue.guildId);
+    assert.equal(manager.getQueueSessionVersion(queue.guildId), initial);
+    manager.stop(queue.guildId);
+    assert.notEqual(manager.getQueueSessionVersion(queue.guildId), initial);
 });

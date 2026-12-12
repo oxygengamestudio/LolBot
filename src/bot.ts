@@ -22,6 +22,8 @@ import { queueManager } from './services/QueueManager.js';
 import { nowPlayingManager } from './services/NowPlayingManager.js';
 import { queueRecoveryManager } from './services/QueueRecoveryManager.js';
 import { queueViewManager } from './services/QueueViewManager.js';
+import { startRemoteControl } from './services/RemoteControlBridge.js';
+import type { RemoteControlService } from './services/RemoteControlService.js';
 import { guildSettingsManager, MAX_CROSSFADE_SECONDS } from './services/GuildSettingsManager.js';
 import { handleLyricsDelete } from './utils/lyrics.js';
 import { canJoinVoiceChannel, canManageSettings } from './utils/permissions.js';
@@ -44,7 +46,7 @@ import { logger } from './utils/Logger.js';
 import { runtimeReadiness } from './runtimeReadiness.js';
 import { acquireProcessLock } from './utils/processLock.js';
 import { getDiscordErrorCode, isKnownInteractionResponseError } from './utils/discordApiErrors.js';
-import { loginDiscordWithRetry } from './utils/discordLogin.js';
+import { getDiscordLoginErrorCode, loginDiscordWithRetry } from './utils/discordLogin.js';
 import { resolveLocale, t } from './utils/i18n.js';
 import { getInviteLink } from './utils/invite.js';
 import { clearStaleGuildCommands } from './utils/commandCleanup.js';
@@ -229,6 +231,80 @@ client.on(Events.ShardReconnecting, markDiscordRuntimeUnavailable);
 client.on(Events.ShardReady, refreshDiscordRuntimeReady);
 client.on(Events.ShardResume, refreshDiscordRuntimeReady);
 
+const gatewayOutages = new Map<number, number>();
+const gatewayReconnectCounts = new Map<number, number>();
+const gatewayCloseCodes = new Map<number, number>();
+const observedGatewayShards = new WeakSet<object>();
+const gatewayCloseReasons: Record<number, string> = {
+    1000: 'NormalClosure', 1001: 'GoingAway', 1006: 'AbnormalClosure',
+    4000: 'UnknownError', 4001: 'UnknownOpcode', 4002: 'DecodeError',
+    4003: 'NotAuthenticated', 4004: 'AuthenticationFailed', 4005: 'AlreadyAuthenticated',
+    4007: 'InvalidSequence', 4008: 'RateLimited', 4009: 'SessionTimedOut',
+    4010: 'InvalidShard', 4011: 'ShardingRequired', 4012: 'InvalidAPIVersion',
+    4013: 'InvalidIntents', 4014: 'DisallowedIntents', 4200: 'Resuming',
+};
+
+function observeGatewayShard(shardId: number): void {
+    const shard = client.ws.shards.get(shardId);
+    if (!shard || observedGatewayShards.has(shard)) return;
+    observedGatewayShards.add(shard);
+    // shardDisconnect is emitted only for fatal close codes in discord.js.
+    // The shard's close event also covers the transient outages we need to diagnose.
+    shard.on('close', (event) => {
+        if (isShuttingDown) return;
+        markDiscordRuntimeUnavailable();
+        if (!gatewayOutages.has(shardId)) gatewayOutages.set(shardId, performance.now());
+        if (event) gatewayCloseCodes.set(shardId, event.code);
+        log.warn('gateway_disconnected', {
+            shardId,
+            code: event?.code ?? null,
+            reason: event ? gatewayCloseReasons[event.code] ?? event.reason.slice(0, 256) : 'Unknown',
+            reconnectCount: gatewayReconnectCounts.get(shardId) ?? 0,
+        });
+    });
+}
+
+function recordGatewayRecovered(shardId: number, resumed: boolean, replayedEvents = 0): void {
+    observeGatewayShard(shardId);
+    const outageStartedAt = gatewayOutages.get(shardId);
+    if (outageStartedAt !== undefined || resumed) {
+        log.info(resumed ? 'gateway_resumed' : 'gateway_ready_after_reconnect', {
+            shardId,
+            outageMs: outageStartedAt === undefined ? null : Math.round(performance.now() - outageStartedAt),
+            reconnectCount: gatewayReconnectCounts.get(shardId) ?? 0,
+            lastCloseCode: gatewayCloseCodes.get(shardId) ?? null,
+            replayedEvents,
+        });
+    }
+    gatewayOutages.delete(shardId);
+    gatewayCloseCodes.delete(shardId);
+}
+
+client.on(Events.ShardReconnecting, (shardId) => {
+    if (isShuttingDown) return;
+    observeGatewayShard(shardId);
+    if (!gatewayOutages.has(shardId)) gatewayOutages.set(shardId, performance.now());
+    const reconnectCount = (gatewayReconnectCounts.get(shardId) ?? 0) + 1;
+    gatewayReconnectCounts.set(shardId, reconnectCount);
+    log.warn('gateway_reconnecting', {
+        shardId, reconnectCount, lastCloseCode: gatewayCloseCodes.get(shardId) ?? null,
+    });
+});
+client.on(Events.ShardReady, (shardId) => recordGatewayRecovered(shardId, false));
+client.on(Events.ShardResume, (shardId, replayedEvents) => recordGatewayRecovered(shardId, true, replayedEvents));
+client.on(Events.ShardDisconnect, (event, shardId) => {
+    if (isShuttingDown) return;
+    log.error('gateway_fatal: configuration Discord à corriger, aucune reconnexion automatique', {
+        shardId, code: event.code, reason: gatewayCloseReasons[event.code] ?? event.reason.slice(0, 256),
+    });
+    // EX_CONFIG lets a supervisor distinguish credentials/intents errors from a crash.
+    void gracefulShutdown('gatewayFatal', 78);
+});
+client.on(Events.ShardError, (error, shardId) => log.warn('gateway_error', { shardId, error }));
+client.on(Events.Error, (error) => log.error('discord_client_error', error));
+client.on(Events.Warn, (message) => log.warn('discord_warning', message));
+client.on(Events.Debug, (message) => log.trace('discord_debug', message));
+
 log.info('Client Discord créé');
 log.info(`Node runtime: ${process.version}`);
 if (typeof dns.getDefaultResultOrder === 'function') {
@@ -259,6 +335,8 @@ const idleStatuses = [
 let currentStatusIndex = 0;
 let idleStatusInterval: NodeJS.Timeout | null = null;
 let isShuttingDown = false;
+let remoteControl: RemoteControlService | null = null;
+let remoteControlStartup: Promise<RemoteControlService> | null = null;
 
 // Collection des commandes
 const commandsMap = new Collection<string, CommandDefinition>();
@@ -285,7 +363,19 @@ client.once(Events.ClientReady, async (readyClient) => {
 
     // Enregistrer les commandes au démarrage
     await registerCommands();
+    if (isShuttingDown) return;
     await queueRecoveryManager.start(client);
+    if (isShuttingDown) return;
+    remoteControlStartup = startRemoteControl(client);
+    try {
+        remoteControl = await remoteControlStartup;
+        if (isShuttingDown) {
+            await remoteControl.stop();
+            return;
+        }
+    } catch {
+        log.warn('Contrôle distant indisponible : vérifier sa configuration.');
+    }
 
     // Définir le status initial
     updateIdleStatus();
@@ -1138,7 +1228,7 @@ process.on('uncaughtException', (error) => {
 });
 
 // Gestion de l'arrêt propre
-async function gracefulShutdown(reason: NodeJS.Signals | 'unhandledRejection' | 'uncaughtException' | 'loginFailed', exitCode = 0): Promise<void> {
+async function gracefulShutdown(reason: NodeJS.Signals | 'unhandledRejection' | 'uncaughtException' | 'loginFailed' | 'gatewayFatal', exitCode = 0): Promise<void> {
     if (isShuttingDown) {
         log.warn(`${reason} reçu pendant l'arrêt, arrêt déjà en cours.`);
         return;
@@ -1162,6 +1252,13 @@ async function gracefulShutdown(reason: NodeJS.Signals | 'unhandledRejection' | 
     }
     settingsPromptStates.clear();
     settingsPromptByUser.clear();
+
+    try {
+        const control = remoteControl ?? await remoteControlStartup;
+        await control?.stop();
+    } catch {
+        log.warn('Le contrôle distant n’a pas pu terminer son arrêt.');
+    }
 
     await queueRecoveryManager.shutdown().catch(error => {
         log.error('Queue recovery flush failed:', error);
@@ -1213,6 +1310,10 @@ void loginDiscordWithRetry(
         },
     }
 ).catch((error) => {
-    log.error('Connexion Discord impossible:', error);
-    void gracefulShutdown('loginFailed', 1);
+    const code = getDiscordLoginErrorCode(error);
+    const invalidCredentials = code === 'TokenInvalid' || /(?:invalid token|authentication failed)/i.test((error as Error)?.message ?? '');
+    log.error(invalidCredentials
+        ? 'Connexion Discord refusée : token à corriger, aucun nouvel essai automatique.'
+        : 'Connexion Discord impossible après la politique de retry.', { code, error });
+    void gracefulShutdown('loginFailed', invalidCredentials ? 78 : 1);
 });

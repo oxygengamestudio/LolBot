@@ -20,6 +20,32 @@ Bot Discord TypeScript de musique, bilingue FR/EN, deployable avec Docker, GitHu
 - FFmpeg
 - yt-dlp
 
+## Installation et vérification
+
+Depuis une copie propre du dépôt, garder `package-lock.json` et le dossier
+`compat/opus-tar/` ensemble. L’installateur du module natif Opus utilise cet
+adaptateur local pour extraire les archives avec `tar` 8. Les deux étapes de
+l’image Docker en ont également besoin.
+
+```bash
+npm ci
+npm run audit:high
+npm run typecheck
+npm test
+npm run build
+npm run doctor
+```
+
+Les tests utilisent des identifiants fictifs et un répertoire temporaire.
+Pour obtenir la couverture comme dans la CI, remplacer `npm test` par
+`npm run test:coverage`. Après compilation, `doctor` vérifie Node.js, les
+modules vocaux et les exécutables `ffmpeg` et `yt-dlp` accessibles dans le `PATH`.
+
+Pour connecter le bot à Discord, créer un fichier local `.env` à partir de
+`.env.example`, renseigner `DISCORD_TOKEN` et `DISCORD_CLIENT_ID`, puis lancer
+`npm start`. Conserver les identifiants hors du dépôt. Le [contrôle distant et
+les diagnostics](docs/remote-control.md) sont facultatifs.
+
 ## Environment Variables
 
 Use `.env.example` as template for local and preprod runs.
@@ -37,6 +63,16 @@ Use `.env.example` as template for local and preprod runs.
 | `DATA_DIR` | No | Base path for persistent bot data. Default: `./data` locally, `/home/container/data` in Pterodactyl. |
 | `YTDLP_PATH` | No | Custom path to an installed `yt-dlp` binary. |
 | `LOG_LEVEL` | No | Log verbosity (`ERROR`, `WARN`, `INFO`, `DEBUG`, `TRACE`). |
+| `BOT_ENV_FILE` | Non | Fichier de configuration chargé avant `.env`. Les valeurs du processus restent prioritaires. |
+| `GENIUS_ACCESS_TOKEN` | Non | Jeton d’accès au service de paroles. |
+| `CACHE_DIR`, `GUILDS_DIR` | Non | Répertoires du cache audio et des paramètres des serveurs, par défaut sous `DATA_DIR`. |
+| `CACHE_AHEAD`, `CACHE_MAX_MB`, `CACHE_MAX_AGE_HOURS` | Non | Nombre de pistes préparées, limite de taille et durée de conservation du cache. |
+| `CACHE_DOWNLOAD_TIMEOUT_MS`, `CACHE_DOWNLOAD_CONCURRENCY` | Non | Délai par téléchargement en millisecondes et nombre de téléchargements simultanés. |
+| `NOW_PLAYING_UPDATE_INTERVAL_MS` | Non | Intervalle d’actualisation de la piste en cours, en millisecondes. |
+| `YTDLP_ALLOW_UNSAFE_EXTRA_ARGS` | Non | Autorise des arguments supplémentaires sensibles de yt-dlp. Garder `false` par défaut. |
+| `REMOTE_CONTROL_URL` | Non | Origine HTTPS du tableau de bord de confiance. |
+| `REMOTE_CONTROL_TOKEN` | Non | Secret partagé avec ce tableau de bord. Laisser vide pour désactiver la passerelle. |
+| `REMOTE_CONTROL_SITE_TOKEN` | Non | Jeton de service si le site privé exige une authentification supplémentaire. |
 
 Legacy compatibility is kept temporarily:
 

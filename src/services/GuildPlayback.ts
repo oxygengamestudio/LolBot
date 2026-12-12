@@ -69,6 +69,13 @@ export interface PendingPlaybackStart {
     resource: AudioResource;
 }
 
+export interface VolumeRebuild {
+    queue: GuildQueue;
+    revision: number;
+    cancelled: boolean;
+    promise?: Promise<void>;
+}
+
 /**
  * État d'exécution d'une guilde : tout ce qui n'est pas la file elle-même
  * (timers, ressource active, verrous, jetons d'annulation).
@@ -91,11 +98,14 @@ export interface GuildRuntime {
     crossfadedTrack: Track | null;
     /** Piste déjà relancée une fois après une coupure de flux : pas de seconde reprise. */
     recoveredTrack: Track | null;
+    recoveringSource: AudioResource | null;
+    volumeRebuild: VolumeRebuild | null;
     lastTrackEnd: { trackId: string | null; at: number } | null;
 
     transitionNonce: number;
     transitionLock: Promise<void> | null;
     sessionAbort: AbortController | null;
+    sessionVersion: number;
 
     voiceChannelMonitor: NodeJS.Timeout | null;
     bufferingWatchdog: NodeJS.Timeout | null;
@@ -115,10 +125,13 @@ export function createGuildRuntime(): GuildRuntime {
         crossfadeNext: null,
         crossfadedTrack: null,
         recoveredTrack: null,
+        recoveringSource: null,
+        volumeRebuild: null,
         lastTrackEnd: null,
         transitionNonce: 0,
         transitionLock: null,
         sessionAbort: null,
+        sessionVersion: 0,
         voiceChannelMonitor: null,
         bufferingWatchdog: null,
         connectionAttempt: null,

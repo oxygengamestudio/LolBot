@@ -47,6 +47,8 @@ before(async () => {
     await mkdir(testDataDir, { recursive: true });
     ({ SoundCloudService } = await import('../src/services/SoundCloudService.js'));
     playCommand = await import('../src/commands/play.js');
+    const { audioWrapper } = await import('../src/audio/AudioWrapper.js');
+    await audioWrapper['dependenciesReady'];
     ({ classifyPlayInput } = playCommand);
     ({ mediaCacheManager } = await import('../src/audio/MediaCacheManager.js'));
     ({ youtubeService } = await import('../src/services/YouTubeService.js'));
