@@ -1,4 +1,5 @@
 import { SlashCommandBuilder, ChatInputCommandInteraction, GuildMember } from 'discord.js';
+import { captureTrackControl } from '../services/PendingPlaybackCommands.js';
 import { queueManager } from '../services/QueueManager.js';
 import { commandDescriptionLocalizations, t } from '../utils/i18n.js';
 import { ensureCanUseBot, ensureSameVoiceChannel, ensureVoiceMembership, getInteractionLocale, replyEphemeral } from '../utils/commandHelpers.js';
@@ -20,6 +21,7 @@ export async function execute(interaction: ChatInputCommandInteraction): Promise
     }
 
     const member = interaction.member as GuildMember;
+    const { queue, track, isCurrent } = captureTrackControl(interaction.guildId, member);
     const locale = await getInteractionLocale(interaction);
 
     log.debug(`Commande skip par ${member.user.tag}`);
@@ -27,17 +29,20 @@ export async function execute(interaction: ChatInputCommandInteraction): Promise
     if (!(await ensureCanUseBot(interaction, member))) return;
     if (!(await ensureVoiceMembership(interaction, member))) return;
 
-    const queue = queueManager.getQueue(interaction.guildId!);
     if (!queue) {
         await replyEphemeral(interaction, `❌ ${t(locale, 'error.noQueue')}`);
         return;
     }
     if (!(await ensureSameVoiceChannel(interaction, member, queue.voiceChannel.id))) return;
+    if (!track || !isCurrent()) {
+        await replyEphemeral(interaction, t(locale, 'error.noTrack'));
+        return;
+    }
 
-    const skippedTrack = safeContent(queue.currentTrack?.title ?? '');
-    const nextTrack = queue.tracks[0] ? safeContent(queue.tracks[0].title) : null;
+    const skippedTrack = safeContent(track.title);
+    const next = queue.tracks[queue.currentTrack ? 0 : 1];
+    const nextTrack = next ? safeContent(next.title) : null;
 
-    log.info(`Skip: ${queue.currentTrack?.title}`);
     if (!queueManager.skip(interaction.guildId!)) {
         await replyEphemeral(interaction, `❌ ${t(locale, 'skip.failed')}`);
         return;

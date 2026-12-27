@@ -1,51 +1,127 @@
 import { monitorEventLoopDelay } from 'node:perf_hooks';
 import { logger } from '../utils/Logger.js';
+import { botVersion } from '../utils/version.js';
+import { incidentJournal } from './IncidentJournal.js';
 
 const log = logger.createModuleLogger('Telemetry');
+const build = /^[a-f0-9]{7,40}$/i.test(process.env.BOT_BUILD_SHA ?? '') ? process.env.BOT_BUILD_SHA!.slice(0, 8) : 'local';
+export const LATENCY_WINDOW_SIZE = 200;
 
-export interface RuntimeTelemetrySnapshot {
+interface IntervalSample {
     cpuPercent: number;
     rssMb: number;
-    eventLoopP95Ms: number;
+    eventLoopP95Ms: number | null;
+    eventLoopSamples: number;
     mediaKbps: number;
+    activePlaybacks: number | null;
+}
+
+export interface RuntimeTelemetrySnapshot extends IntervalSample {
+    version: string;
+    build: string;
     mediaBytes: number;
     cacheHits: number;
     cacheMisses: number;
+    sourceRetries: number;
     playbackRetries: number;
     reconnectAttempts: number;
-    startLatencyP95Ms: number;
-    joinLatencyP95Ms: number;
-    resolutionLatencyP95Ms: number;
+    droppedIncidents: number;
+    searchLatencyP95Ms: number | null;
+    searchSamples: number;
+    startLatencyP95Ms: number | null;
+    startSamples: number;
+    joinLatencyP95Ms: number | null;
+    joinSamples: number;
+    resolutionLatencyP95Ms: number | null;
+    resolutionSamples: number;
+    commandStartLatencyP95Ms: number | null;
+    commandStartSamples: number;
+}
+
+function round(value: number): number {
+    return Math.round(value * 10) / 10;
+}
+
+function percentile95(values: number[]): number | null {
+    if (!values.length) return null;
+    const sorted = [...values].sort((a, b) => a - b);
+    return round(sorted[Math.ceil(sorted.length * 0.95) - 1]);
+}
+
+class LatencyWindow {
+    private readonly values: number[] = [];
+    private sinceLog = 0;
+
+    record(ms: number | null): void {
+        if (ms === null || !Number.isFinite(ms) || ms < 0) return;
+        this.values.push(ms);
+        if (this.values.length > LATENCY_WINDOW_SIZE) this.values.shift();
+        this.sinceLog++;
+    }
+
+    get samples(): number { return this.values.length; }
+    get p95Ms(): number | null { return percentile95(this.values); }
+
+    // Only the new tail belongs to this minute. Keep the rolling window for /stats.
+    takeMinute() {
+        const total = this.sinceLog;
+        this.sinceLog = 0;
+        const values = this.values.slice(Math.max(0, this.values.length - total));
+        return {
+            samples: values.length,
+            p95Ms: percentile95(values),
+            ...(total > values.length ? { total } : {}),
+        };
+    }
+}
+
+function peak(values: (number | null)[]): number | null {
+    const measured = values.filter((value): value is number => value !== null);
+    return measured.length ? Math.max(...measured) : null;
 }
 
 class RuntimeTelemetry {
     private readonly eventLoop = monitorEventLoopDelay({ resolution: 20 });
-    private readonly startLatencies: number[] = [];
-    private readonly joinLatencies: number[] = [];
-    private readonly resolutionLatencies: number[] = [];
+    private readonly intervals: IntervalSample[] = [];
+    private readonly search = new LatencyWindow();
+    private readonly start = new LatencyWindow();
+    private readonly join = new LatencyWindow();
+    private readonly resource = new LatencyWindow();
+    private readonly commandStart = new LatencyWindow();
+    private activePlaybackProbe?: () => number;
     private mediaBytes = 0;
     private cacheHits = 0;
     private cacheMisses = 0;
+    private sourceRetries = 0;
     private playbackRetries = 0;
     private reconnectAttempts = 0;
     private previousCpu = process.cpuUsage();
     private previousSampleAt = process.hrtime.bigint();
     private previousMediaBytes = 0;
-    private latest: RuntimeTelemetrySnapshot;
-    private samplesSinceLog = 0;
+    private latest: IntervalSample;
 
     constructor() {
         this.eventLoop.enable();
         this.latest = this.sample();
         const timer = setInterval(() => {
             this.latest = this.sample();
-            this.samplesSinceLog += 1;
-            if (this.samplesSinceLog >= 4) {
-                this.samplesSinceLog = 0;
-                log.info('runtime_metrics', this.latest);
-            }
+            this.intervals.push(this.latest);
+            if (this.intervals.length === 4) this.logMinute();
         }, 15_000);
         timer.unref?.();
+    }
+
+    setActivePlaybackProbe(probe: () => number): void {
+        this.activePlaybackProbe = probe;
+    }
+
+    private activePlaybacks(): number | null {
+        try {
+            const count = this.activePlaybackProbe?.();
+            return count !== undefined && Number.isSafeInteger(count) && count >= 0 ? count : null;
+        } catch {
+            return null;
+        }
     }
 
     recordMediaBytes(bytes: number): void {
@@ -57,6 +133,10 @@ class RuntimeTelemetry {
         else this.cacheMisses += 1;
     }
 
+    recordSourceRetry(): void {
+        this.sourceRetries += 1;
+    }
+
     recordPlaybackRetry(): void {
         this.playbackRetries += 1;
     }
@@ -65,36 +145,88 @@ class RuntimeTelemetry {
         this.reconnectAttempts += 1;
     }
 
-    recordPlaybackStart(totalMs: number, joinMs: number | null, resolutionMs: number | null): void {
-        this.pushLatency(this.startLatencies, totalMs);
-        if (joinMs !== null) this.pushLatency(this.joinLatencies, joinMs);
-        if (resolutionMs !== null) this.pushLatency(this.resolutionLatencies, resolutionMs);
+    recordSearch(durationMs: number): void {
+        this.search.record(durationMs);
+    }
+
+    recordCommandStart(durationMs: number): void {
+        this.commandStart.record(durationMs);
+    }
+
+    recordPlaybackStart(totalMs: number | null, joinMs: number | null, resolutionMs: number | null): void {
+        this.start.record(totalMs);
+        this.join.record(joinMs);
+        this.resource.record(resolutionMs);
+    }
+
+    private counters() {
+        return {
+            mediaBytes: this.mediaBytes,
+            cacheHits: this.cacheHits,
+            cacheMisses: this.cacheMisses,
+            sourceRetries: this.sourceRetries,
+            playbackRetries: this.playbackRetries,
+            reconnectAttempts: this.reconnectAttempts,
+            droppedIncidents: incidentJournal.droppedCount,
+        };
     }
 
     getSnapshot(): RuntimeTelemetrySnapshot {
         return {
+            version: botVersion,
+            build,
             ...this.latest,
-            mediaBytes: this.mediaBytes,
-            cacheHits: this.cacheHits,
-            cacheMisses: this.cacheMisses,
-            playbackRetries: this.playbackRetries,
-            reconnectAttempts: this.reconnectAttempts,
-            startLatencyP95Ms: this.percentile95(this.startLatencies),
-            joinLatencyP95Ms: this.percentile95(this.joinLatencies),
-            resolutionLatencyP95Ms: this.percentile95(this.resolutionLatencies),
+            activePlaybacks: this.activePlaybacks(),
+            ...this.counters(),
+            searchLatencyP95Ms: this.search.p95Ms,
+            searchSamples: this.search.samples,
+            startLatencyP95Ms: this.start.p95Ms,
+            startSamples: this.start.samples,
+            joinLatencyP95Ms: this.join.p95Ms,
+            joinSamples: this.join.samples,
+            resolutionLatencyP95Ms: this.resource.p95Ms,
+            resolutionSamples: this.resource.samples,
+            commandStartLatencyP95Ms: this.commandStart.p95Ms,
+            commandStartSamples: this.commandStart.samples,
         };
     }
 
-    private sample(): RuntimeTelemetrySnapshot {
+    private logMinute(): void {
+        const intervals = this.intervals.splice(0);
+        const summary = {
+            version: botVersion,
+            build,
+            intervals: intervals.length,
+            activePlaybacks: this.latest.activePlaybacks,
+            eventLoopSamples: intervals.reduce((sum, sample) => sum + sample.eventLoopSamples, 0),
+            peaks: {
+                cpuPercent: peak(intervals.map(s => s.cpuPercent)),
+                rssMb: peak(intervals.map(s => s.rssMb)),
+                mediaKbps: peak(intervals.map(s => s.mediaKbps)),
+                eventLoopP95Ms: peak(intervals.map(s => s.eventLoopP95Ms)),
+                activePlaybacks: peak(intervals.map(s => s.activePlaybacks)),
+            },
+            totals: this.counters(),
+            latency: {
+                search: this.search.takeMinute(),
+                resource: this.resource.takeMinute(),
+                join: this.join.takeMinute(),
+                internalStart: this.start.takeMinute(),
+                immediatePlay: this.commandStart.takeMinute(),
+            },
+        };
+        log.info('runtime_metrics', JSON.stringify(summary));
+    }
+
+    private sample(): IntervalSample {
         const now = process.hrtime.bigint();
         const elapsedMicros = Math.max(1, Number(now - this.previousSampleAt) / 1_000);
         const cpu = process.cpuUsage(this.previousCpu);
         const cpuPercent = ((cpu.user + cpu.system) / elapsedMicros) * 100;
         const elapsedSeconds = elapsedMicros / 1_000_000;
         const mediaDelta = Math.max(0, this.mediaBytes - this.previousMediaBytes);
-        const eventLoopP95Ms = Number.isFinite(this.eventLoop.percentile(95))
-            ? this.eventLoop.percentile(95) / 1_000_000
-            : 0;
+        const eventLoopSamples = this.eventLoop.count;
+        const eventLoopP95Ms = eventLoopSamples ? round(this.eventLoop.percentile(95) / 1_000_000) : null;
 
         this.previousCpu = process.cpuUsage();
         this.previousSampleAt = now;
@@ -102,35 +234,13 @@ class RuntimeTelemetry {
         this.eventLoop.reset();
 
         return {
-            cpuPercent: this.round(cpuPercent),
-            rssMb: this.round(process.memoryUsage().rss / 1024 / 1024),
-            eventLoopP95Ms: this.round(eventLoopP95Ms),
-            mediaKbps: this.round((mediaDelta * 8) / Math.max(0.001, elapsedSeconds) / 1000),
-            mediaBytes: this.mediaBytes,
-            cacheHits: this.cacheHits,
-            cacheMisses: this.cacheMisses,
-            playbackRetries: this.playbackRetries,
-            reconnectAttempts: this.reconnectAttempts,
-            startLatencyP95Ms: this.percentile95(this.startLatencies),
-            joinLatencyP95Ms: this.percentile95(this.joinLatencies),
-            resolutionLatencyP95Ms: this.percentile95(this.resolutionLatencies),
+            cpuPercent: round(cpuPercent),
+            rssMb: round(process.memoryUsage().rss / 1024 / 1024),
+            eventLoopP95Ms,
+            eventLoopSamples,
+            mediaKbps: round((mediaDelta * 8) / Math.max(0.001, elapsedSeconds) / 1000),
+            activePlaybacks: this.activePlaybacks(),
         };
-    }
-
-    private pushLatency(target: number[], value: number): void {
-        if (!Number.isFinite(value) || value < 0) return;
-        target.push(value);
-        if (target.length > 200) target.shift();
-    }
-
-    private percentile95(values: number[]): number {
-        if (values.length === 0) return 0;
-        const sorted = [...values].sort((a, b) => a - b);
-        return this.round(sorted[Math.min(sorted.length - 1, Math.ceil(sorted.length * 0.95) - 1)] ?? 0);
-    }
-
-    private round(value: number): number {
-        return Math.round(value * 10) / 10;
     }
 }
 

@@ -122,6 +122,62 @@ test('warmups are globally bounded and stale guild work is cancelled before publ
     assert.equal(wrapper.isTrackWarm('guild-leave', 'leave'), false);
 });
 
+test('an immediate retry of a cancelled warmup for the same track starts once and publishes fresh data', async (t) => {
+    const guildId = 'guild-same-track';
+    const song = track('retry');
+    const started = Promise.withResolvers<void>();
+    const closed = Promise.withResolvers<void>();
+    const signals: AbortSignal[] = [];
+    t.mock.method(wrapper, 'fetchDirectStreamUrl', async (
+        _guild: string, _url: string, _cookies: boolean, _timeout: number, signal: AbortSignal
+    ) => {
+        signals.push(signal);
+        if (signals.length === 1) {
+            started.resolve();
+            await closed.promise;
+            return { url: 'https://example.invalid/old', ytdlpErrors: '' };
+        }
+        return { url: 'https://example.invalid/new', ytdlpErrors: '' };
+    });
+
+    const old = wrapper.warmTrack(guildId, song);
+    await started.promise;
+    const cancel = wrapper.cancelGuildWarmups(guildId);
+    const retry = wrapper.warmTrack(guildId, song);
+    const duplicate = wrapper.warmTrack(guildId, song);
+    assert.equal(signals[0].aborted, true);
+    closed.resolve();
+    await Promise.all([old, cancel, retry, duplicate]);
+
+    assert.equal(signals.length, 2);
+    assert.equal(signals[1].aborted, false);
+    assert.equal(wrapper.cache.get(`${guildId}:retry`)?.streamUrl, 'https://example.invalid/new');
+    assert.equal(wrapper.isTrackWarm(guildId, song.id), true);
+    assert.equal(wrapper.activeWarmupSlots, 0);
+    assert.equal(wrapper.warmupInFlight.size, 0);
+    assert.equal(wrapper.warmupAbortControllers.size, 0);
+});
+
+test('a queued replacement can be cancelled while the previous warmup is closing', async (t) => {
+    const guildId = 'guild-queued-cancel';
+    const started = Promise.withResolvers<void>();
+    const closed = Promise.withResolvers<void>();
+    const fetch = t.mock.method(wrapper, 'fetchDirectStreamUrl', async () => {
+        started.resolve();
+        await closed.promise;
+        return { url: 'https://example.invalid/old', ytdlpErrors: '' };
+    });
+    const old = wrapper.warmTrack(guildId, track('old'));
+    await started.promise;
+    const queued = wrapper.warmTrack(guildId, track('queued'));
+    wrapper.clearWarmResource(guildId, 'queued');
+    closed.resolve();
+    await Promise.all([old, queued]);
+    assert.equal(fetch.mock.callCount(), 1);
+    assert.equal(wrapper.isTrackWarm(guildId, 'queued'), false);
+    assert.equal(wrapper.activeWarmupSlots, 0);
+});
+
 test('SoundCloud direct streams are trusted only on sndcdn and never use SponsorBlock', () => {
     const soundCloudTrack: Track = {
         ...track('soundcloud:2011421339'),

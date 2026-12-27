@@ -13,16 +13,20 @@
     TextChannel,
     VoiceChannel,
 } from 'discord.js';
+import { randomUUID } from 'node:crypto';
 import { youtubeService } from '../services/YouTubeService.js';
 import { soundCloudService } from '../services/SoundCloudService.js';
+import { PendingPlaybackCommand, preferredVoiceChannel } from '../services/PendingPlaybackCommands.js';
 import { queueManager } from '../services/QueueManager.js';
+import { runtimeTelemetry } from '../services/RuntimeTelemetry.js';
+import { incidentJournal } from '../services/IncidentJournal.js';
 import { canBeginPlayback } from '../services/GuildPlayback.js';
 import { canUseBot, canJoinVoiceChannel, isBotOwner } from '../utils/permissions.js';
 import { guildSettingsManager } from '../services/GuildSettingsManager.js';
 import { config } from '../config.js';
 import { logger } from '../utils/Logger.js';
 import { isKnownInteractionResponseError } from '../utils/discordApiErrors.js';
-import type { SearchResult, Track } from '../types/index.js';
+import type { GuildQueue, SearchResult, Track } from '../types/index.js';
 import { commandDescriptionLocalizations, resolveLocale, t } from '../utils/i18n.js';
 import { safeContent, truncate } from '../utils/text.js';
 import { ensureCanUseBot, ensureVoiceMembership, getFreshInteractionMember, replyEphemeral } from '../utils/commandHelpers.js';
@@ -38,6 +42,16 @@ const PLAY_PLAYLIST_PREFIX = 'play_playlist';
 
 type AutocompleteOption = { name: string; value: string };
 type PlayInteraction = ChatInputCommandInteraction | StringSelectMenuInteraction | ButtonInteraction;
+type PlayRequest = {
+    interaction: PlayInteraction;
+    guildId: string;
+    member: GuildMember;
+    voiceChannel: VoiceChannel | StageChannel;
+    textChannel: TextChannel;
+    locale: 'en' | 'fr';
+    command: PendingPlaybackCommand;
+    startedAt: number;
+};
 export type PlayInputKind = 'youtube' | 'soundcloud' | 'unsupported-soundcloud' | 'unsupported-url' | 'search';
 type AutocompleteState = {
     lastApiCallAt: number;
@@ -45,14 +59,11 @@ type AutocompleteState = {
     lastOptions: AutocompleteOption[];
 };
 type PendingPlaylistChoice = {
-    createdAt: number;
+    command: PendingPlaybackCommand;
     guildId: string;
     userId: string;
     textChannelId: string;
     voiceChannelId: string;
-    requestedBy: string;
-    requestedById: string;
-    url: string;
     playlistId: string;
     videoId: string;
 };
@@ -85,6 +96,16 @@ export async function execute(interaction: ChatInputCommandInteraction): Promise
     }
 
     const member = interaction.member as GuildMember;
+    const command = new PendingPlaybackCommand(interaction.guildId, member.voice.channelId);
+    try {
+        await play(interaction, member, command);
+    } finally {
+        command.release();
+    }
+}
+
+async function play(interaction: ChatInputCommandInteraction, member: GuildMember, command: PendingPlaybackCommand) {
+    const startedAt = Date.now();
     const voiceChannel = member.voice.channel;
     const locale = await resolveLocale(interaction.guildId, interaction.locale);
 
@@ -111,17 +132,7 @@ export async function execute(interaction: ChatInputCommandInteraction): Promise
         return;
     }
 
-    const guildId = interaction.guildId;
-    if (!guildId) {
-        await interaction.reply({
-            content: `❌ ${t(locale, 'error.generic')}`,
-            flags: MessageFlags.Ephemeral,
-            allowedMentions: { parse: [] },
-        });
-        deleteEphemeralAfterDelay(interaction);
-        return;
-    }
-
+    const { guildId } = command;
     const query = interaction.options.getString('query', true);
     if (isAutocompleteHintValue(query)) {
         await interaction.reply({
@@ -136,17 +147,12 @@ export async function execute(interaction: ChatInputCommandInteraction): Promise
     const textChannel = interaction.channel as TextChannel;
 
     const settings = await guildSettingsManager.getSettings(guildId);
-    let targetChannel: VoiceChannel | StageChannel = voiceChannel;
-
-    if (settings.preferredVoiceChannel) {
-        const preferredChannel = member.guild.channels.cache.get(settings.preferredVoiceChannel);
-        if (preferredChannel && preferredChannel.isVoiceBased()) {
-            targetChannel = preferredChannel as VoiceChannel | StageChannel;
-        } else {
-            log.warn(`Preferred channel ${settings.preferredVoiceChannel} introuvable ou invalide`);
-        }
+    const preferred = preferredVoiceChannel(member, settings.preferredVoiceChannel);
+    if (settings.preferredVoiceChannel && !preferred) {
+        log.warn(`Preferred channel ${settings.preferredVoiceChannel} introuvable ou invalide`);
     }
-
+    const targetChannel = preferred ?? voiceChannel;
+    command.targetId = targetChannel.id;
     if (!(await canJoinVoiceChannel(targetChannel, guildId))) {
         await interaction.reply({
             content: `❌ ${t(locale, 'error.voiceJoinDenied', { channel: `<#${targetChannel.id}>` })}`,
@@ -156,8 +162,6 @@ export async function execute(interaction: ChatInputCommandInteraction): Promise
         deleteEphemeralAfterDelay(interaction);
         return;
     }
-
-    log.info(`Query: ${query}`);
 
     try {
         await interaction.deferReply({ flags: MessageFlags.Ephemeral });
@@ -169,15 +173,17 @@ export async function execute(interaction: ChatInputCommandInteraction): Promise
         throw error;
     }
 
+    const request = { interaction, guildId, member, voiceChannel: targetChannel, textChannel, locale, command, startedAt };
     try {
+        if (!isCurrent(request)) return await rejectPlayInput(interaction, locale, 'play.cancelled');
         switch (classifyPlayInput(query)) {
             case 'youtube':
                 log.debug('Detecte comme URL YouTube');
-                await handleYouTubeUrl(interaction, query, member, targetChannel, textChannel, locale);
+                await handleYouTubeUrl(request, query);
                 break;
             case 'soundcloud':
                 log.debug('Detecte comme URL SoundCloud');
-                await handleSoundCloudUrl(interaction, query, member, targetChannel, textChannel, locale);
+                await handleSoundCloudUrl(request, query);
                 break;
             case 'unsupported-soundcloud':
                 await rejectPlayInput(interaction, locale, 'play.soundcloudTrackOnly');
@@ -187,13 +193,13 @@ export async function execute(interaction: ChatInputCommandInteraction): Promise
                 break;
             case 'search':
                 log.debug('Detecte comme recherche YouTube (auto)');
-                await handleSearchAuto(interaction, query, member, targetChannel, textChannel, locale);
+                await handleSearchAuto(request, query);
                 break;
         }
-    } catch (error) {
-        log.error('Erreur:', error);
+    } catch {
+        if (isCurrent(request)) log.error('Impossible de traiter la commande de lecture');
         await interaction.editReply({
-            content: t(locale, 'error.generic'),
+            content: t(locale, isCurrent(request) ? 'error.generic' : 'play.cancelled'),
             allowedMentions: { parse: [] },
         });
         deleteEphemeralAfterDelay(interaction);
@@ -224,7 +230,7 @@ function looksLikeWebUrl(value: string): boolean {
 }
 
 async function rejectPlayInput(
-    interaction: ChatInputCommandInteraction,
+    interaction: PlayInteraction,
     locale: 'en' | 'fr',
     key: string
 ): Promise<void> {
@@ -238,14 +244,11 @@ async function rejectPlayInput(
 
 
 export async function handlePlaylistChoice(interaction: ButtonInteraction): Promise<void> {
+    const startedAt = Date.now();
     const parsed = parsePlaylistChoiceId(interaction.customId);
     const payload = parsed ? pendingPlaylistChoices.get(parsed.id) : null;
     if (!parsed || !payload) {
-        await interaction.update({
-            content: 'Cette confirmation a expiré. Relance `/play`.',
-            components: [],
-            allowedMentions: { parse: [] },
-        });
+        await replyEphemeral(interaction, 'Cette confirmation a expiré. Relance `/play`.');
         return;
     }
 
@@ -272,7 +275,7 @@ export async function handlePlaylistChoice(interaction: ButtonInteraction): Prom
     const textChannel = guild?.channels.cache.get(payload.textChannelId) as TextChannel | undefined;
     const voiceChannel = guild?.channels.cache.get(payload.voiceChannelId);
     if (!guild || !textChannel || !voiceChannel?.isVoiceBased()) {
-        pendingPlaylistChoices.delete(parsed.id);
+        expireChoice(parsed.id);
         await interaction.update({
             content: 'Salon introuvable. Relance `/play`.',
             components: [],
@@ -285,7 +288,7 @@ export async function handlePlaylistChoice(interaction: ButtonInteraction): Prom
     // Keep using the channel selected when /play ran (including a preferred channel),
     // but never resolve media or enqueue tracks for a member who is no longer in voice.
     if (!member.voice.channel && !isBotOwner(member.user.id)) {
-        pendingPlaylistChoices.delete(parsed.id);
+        expireChoice(parsed.id);
         await interaction.update({
             content: `❌ ${t(interaction.locale, 'error.mustBeInVoice')}`,
             components: [],
@@ -295,6 +298,7 @@ export async function handlePlaylistChoice(interaction: ButtonInteraction): Prom
     }
 
     if (!(await canJoinVoiceChannel(voiceChannel, guild.id))) {
+        expireChoice(parsed.id);
         await interaction.update({
             content: `Je n'ai pas l'autorisation de rejoindre <#${voiceChannel.id}>.`,
             components: [],
@@ -305,36 +309,45 @@ export async function handlePlaylistChoice(interaction: ButtonInteraction): Prom
 
     if (!(await ensurePlayAccess(interaction, voiceChannel as VoiceChannel | StageChannel, false))) return;
 
-    pendingPlaylistChoices.delete(parsed.id);
-    await interaction.update({
-        content: parsed.choice === 'video'
-            ? 'Chargement de la vidéo...'
-            : 'Chargement de la playlist...',
-        components: [],
-        allowedMentions: { parse: [] },
-    });
-
     const locale = await resolveLocale(guild.id, interaction.locale);
-    if (parsed.choice === 'video') {
-        await addVideoUrlToQueue(
-            interaction,
-            `https://www.youtube.com/watch?v=${payload.videoId}`,
-            member,
-            voiceChannel as VoiceChannel | StageChannel,
-            textChannel,
-            locale
-        );
+    const request: PlayRequest = {
+        interaction, guildId: guild.id, member, voiceChannel: voiceChannel as VoiceChannel | StageChannel,
+        textChannel, locale, command: payload.command, startedAt,
+    };
+    // Deux clics peuvent tous les deux avoir franchi les contrôles d'accès.
+    if (!pendingPlaylistChoices.delete(parsed.id)) {
+        await replyEphemeral(interaction, t(locale, 'play.cancelled'));
         return;
     }
+    try {
+        if (!isCurrent(request)) {
+            await interaction.update({
+                content: t(locale, 'play.cancelled'), components: [], allowedMentions: { parse: [] },
+            });
+            return;
+        }
+        await interaction.update({
+            content: parsed.choice === 'video'
+                ? 'Chargement de la vidéo...'
+                : 'Chargement de la playlist...',
+            components: [],
+            allowedMentions: { parse: [] },
+        });
 
-    await addPlaylistToQueue(
-        interaction,
-        payload.playlistId,
-        member,
-        voiceChannel as VoiceChannel | StageChannel,
-        textChannel,
-        locale
-    );
+        if (!isCurrent(request)) return rejectPlayInput(interaction, locale, 'play.cancelled');
+        if (parsed.choice === 'video') {
+            await addVideoUrlToQueue(request, `https://www.youtube.com/watch?v=${payload.videoId}`);
+        } else {
+            await addPlaylistToQueue(request, payload.playlistId);
+        }
+    } finally {
+        payload.command.release();
+    }
+}
+
+function expireChoice(id: string): void {
+    const choice = pendingPlaylistChoices.get(id);
+    if (choice && pendingPlaylistChoices.delete(id)) choice.command.release();
 }
 
 
@@ -351,14 +364,25 @@ function parsePlaylistChoiceId(customId: string): { id: string; choice: 'video' 
     return { id, choice };
 }
 
-async function handleYouTubeUrl(
-    interaction: ChatInputCommandInteraction,
-    url: string,
-    member: GuildMember,
-    voiceChannel: VoiceChannel | StageChannel,
-    textChannel: TextChannel,
-    locale: 'en' | 'fr'
-): Promise<void> {
+function isCurrent(request: PlayRequest): boolean {
+    return request.command.current;
+}
+
+/** Mesurer uniquement le fournisseur, sans le temps de saisie, de confirmation ni de réponse Discord. */
+async function lookup<T>(request: PlayRequest, fetch: () => Promise<T>): Promise<T> {
+    const start = Date.now();
+    try {
+        return await fetch();
+    } catch (error) {
+        incidentJournal.record(randomUUID(), 'search', isCurrent(request) ? 'failed' : 'cancelled', 'unexpected');
+        throw error;
+    } finally {
+        runtimeTelemetry.recordSearch(Date.now() - start);
+    }
+}
+
+async function handleYouTubeUrl(request: PlayRequest, url: string): Promise<void> {
+    const { interaction, locale } = request;
     if (youtubeService.isPlaylistUrl(url)) {
         log.debug('URL de playlist detectee');
         const playlistId = youtubeService.extractPlaylistId(url);
@@ -374,45 +398,20 @@ async function handleYouTubeUrl(
 
         const videoId = youtubeService.extractVideoId(url);
         if (videoId) {
-            await promptPlaylistChoice(interaction, url, playlistId, videoId, member, voiceChannel, textChannel, locale);
+            await promptPlaylistChoice(request, playlistId, videoId);
             return;
         }
 
-        await addPlaylistToQueue(interaction, playlistId, member, voiceChannel, textChannel, locale);
+        await addPlaylistToQueue(request, playlistId);
         return;
     }
 
-    await addVideoUrlToQueue(interaction, url, member, voiceChannel, textChannel, locale);
+    await addVideoUrlToQueue(request, url);
 }
 
-async function promptPlaylistChoice(
-    interaction: ChatInputCommandInteraction,
-    url: string,
-    playlistId: string,
-    videoId: string,
-    member: GuildMember,
-    voiceChannel: VoiceChannel | StageChannel,
-    textChannel: TextChannel,
-    locale: 'en' | 'fr'
-): Promise<void> {
+async function promptPlaylistChoice(request: PlayRequest, playlistId: string, videoId: string): Promise<void> {
+    const { interaction, guildId, voiceChannel, textChannel, locale, command } = request;
     const selectionId = createPendingId();
-    pendingPlaylistChoices.set(selectionId, {
-        createdAt: Date.now(),
-        guildId: interaction.guildId!,
-        userId: interaction.user.id,
-        textChannelId: textChannel.id,
-        voiceChannelId: voiceChannel.id,
-        requestedBy: member.displayName,
-        requestedById: member.id,
-        url,
-        playlistId,
-        videoId,
-    });
-
-    setTimeout(() => {
-        pendingPlaylistChoices.delete(selectionId);
-    }, config.audio.ephemeralInteractiveDeleteDelay).unref?.();
-
     const row = new ActionRowBuilder<ButtonBuilder>().addComponents(
         new ButtonBuilder()
             .setCustomId(`${PLAY_PLAYLIST_PREFIX}:${selectionId}:video`)
@@ -424,183 +423,79 @@ async function promptPlaylistChoice(
             .setStyle(ButtonStyle.Secondary)
     );
 
-    await interaction.editReply({
-        content: t(locale, 'play.playlistChoicePrompt'),
-        components: [row],
-        allowedMentions: { parse: [] },
+    command.retain();
+    pendingPlaylistChoices.set(selectionId, {
+        command, guildId, userId: interaction.user.id, textChannelId: textChannel.id,
+        voiceChannelId: voiceChannel.id, playlistId, videoId,
     });
+    try {
+        await interaction.editReply({
+            content: t(locale, 'play.playlistChoicePrompt'),
+            components: [row],
+            allowedMentions: { parse: [] },
+        });
+        setTimeout(() => expireChoice(selectionId), config.audio.ephemeralInteractiveDeleteDelay).unref?.();
+    } catch (error) {
+        expireChoice(selectionId);
+        throw error;
+    }
 }
 
-async function addPlaylistToQueue(
-    interaction: PlayInteraction,
-    playlistId: string,
-    member: GuildMember,
-    voiceChannel: VoiceChannel | StageChannel,
-    textChannel: TextChannel,
-    locale: 'en' | 'fr'
-): Promise<void> {
+async function addPlaylistToQueue(request: PlayRequest, playlistId: string): Promise<void> {
+    const { interaction, member, locale, guildId } = request;
     await interaction.editReply({
         content: t(locale, 'play.playlistLoading'),
         components: [],
         allowedMentions: { parse: [] },
     });
-
-    log.debug(`Chargement playlist: ${playlistId}`);
-    const playlist = await youtubeService.getPlaylistTracks(
-        playlistId,
-        member.displayName,
-        member.id,
-        { scopeKey: interaction.guildId! }
-    );
-
-    if (!playlist || playlist.tracks.length === 0) {
-        log.warn('Playlist introuvable ou vide');
-        await interaction.editReply({
-            content: t(locale, 'play.playlistEmpty'),
-            components: [],
-            allowedMentions: { parse: [] },
-        });
-        deleteEphemeralAfterDelay(interaction);
-        return;
+    if (!isCurrent(request)) return rejectPlayInput(interaction, locale, 'play.cancelled');
+    const playlist = await lookup(request, () => youtubeService.getPlaylistTracks(
+        playlistId, member.displayName, member.id, { scopeKey: guildId }
+    ));
+    if (!isCurrent(request)) return rejectPlayInput(interaction, locale, 'play.cancelled');
+    if (!playlist?.tracks.length) {
+        incidentJournal.record(randomUUID(), 'search', 'failed', 'no_result');
+        return rejectPlayInput(interaction, locale, 'play.playlistEmpty');
     }
-
-    log.info(`Playlist chargee: ${playlist.title} (${playlist.tracks.length} pistes)`);
-
-    const tracks = playlist.tracks.slice(0, config.audio.maxPlaylistTracks);
-    const queue = await ensureQueueForPlayback(interaction, voiceChannel, textChannel, locale);
-    if (!queue) {
-        deleteEphemeralAfterDelay(interaction);
-        return;
-    }
-
-    const addedCount = queueManager.addTracks(interaction.guildId!, tracks);
-
-    if (addedCount <= 0) {
-        await interaction.editReply({
-            content: t(locale, 'play.queueFull'),
-            components: [],
-            allowedMentions: { parse: [] },
-        });
-        deleteEphemeralAfterDelay(interaction);
-        return;
-    }
-
-    const shouldStart = canBeginPlayback(queue);
-    if (shouldStart && addedCount > 0) {
-        log.debug('Queue etait vide, demarrage de la lecture');
-        const playNextStart = Date.now();
-        const startResult = await queueManager.playNext(interaction.guildId!);
-        log.debug(`request_to_playNext_ms=${Date.now() - playNextStart} (playlist)`);
-        if (startResult.status !== 'started') {
-            log.warn(`Impossible de demarrer la playlist: ${startResult.status === 'failed' ? startResult.code : startResult.status}`);
-            await interaction.editReply({
-                content: t(locale, 'play.mediaLoadFailed'),
-                components: [],
-                allowedMentions: { parse: [] },
-            });
-            deleteEphemeralAfterDelay(interaction);
-            return;
-        }
-    }
-
-    await interaction.editReply({
-        content: t(locale, 'play.playlistAdded', {
-            title: safeContent(playlist.title),
-            count: addedCount,
-        }),
-        components: [],
-        allowedMentions: { parse: [] },
-    });
-    deleteEphemeralAfterDelay(interaction);
+    await enqueue(request, playlist.tracks.slice(0, config.audio.maxPlaylistTracks), playlist.title);
 }
 
-async function addVideoUrlToQueue(
-    interaction: PlayInteraction,
-    url: string,
-    member: GuildMember,
-    voiceChannel: VoiceChannel | StageChannel,
-    textChannel: TextChannel,
-    locale: 'en' | 'fr'
-): Promise<void> {
-    log.debug('URL de video simple');
+async function addVideoUrlToQueue(request: PlayRequest, url: string): Promise<void> {
+    const { member, guildId } = request;
     const videoId = youtubeService.extractVideoId(url);
     if (videoId) {
-        queueManager.prewarmSource(interaction.guildId!, {
-            id: videoId,
-            url: `https://www.youtube.com/watch?v=${videoId}`,
-        });
+        queueManager.prewarmSource(guildId, { id: videoId, url: `https://www.youtube.com/watch?v=${videoId}` });
     }
-    const track = await youtubeService.createTrackFromUrl(
-        url,
-        member.displayName,
-        member.id,
-        { scopeKey: interaction.guildId! }
-    );
-
-    if (!track) {
-        log.error('Impossible de charger la video');
-        await interaction.editReply({
-            content: t(locale, 'play.mediaLoadFailed'),
-            components: [],
-            allowedMentions: { parse: [] },
-        });
-        deleteEphemeralAfterDelay(interaction);
-        return;
-    }
-
-    log.info(`Track cree: ${track.title}`);
-    await addTrackToQueue(interaction, track, voiceChannel, textChannel, locale);
+    const track = await lookup(request, () => youtubeService.createTrackFromUrl(
+        url, member.displayName, member.id, { scopeKey: guildId }
+    ));
+    await addTrackToQueue(request, track);
 }
 
-async function handleSoundCloudUrl(
-    interaction: ChatInputCommandInteraction,
-    url: string,
-    member: GuildMember,
-    voiceChannel: VoiceChannel | StageChannel,
-    textChannel: TextChannel,
-    locale: 'en' | 'fr'
-): Promise<void> {
-    const track = await soundCloudService.createTrackFromUrl(
-        url,
-        member.displayName,
-        member.id,
-        { scopeKey: interaction.guildId! }
-    );
-
-    if (!track) {
-        log.warn('Impossible de charger la piste SoundCloud');
-        await interaction.editReply({
-            content: t(locale, 'play.mediaLoadFailed'),
-            components: [],
-            allowedMentions: { parse: [] },
-        });
-        deleteEphemeralAfterDelay(interaction);
-        return;
-    }
-
-    log.info(`Piste SoundCloud creee: ${track.title}`);
-    await addTrackToQueue(interaction, track, voiceChannel, textChannel, locale);
+// SoundCloud lance une requête indépendante. YouTube mutualise ses recherches et
+// ses métadonnées par serveur : interrompre le fournisseur annulerait aussi les autres appels.
+async function handleSoundCloudUrl(request: PlayRequest, url: string): Promise<void> {
+    const { member, guildId } = request;
+    const track = await lookup(request, () => soundCloudService.createTrackFromUrl(
+        url, member.displayName, member.id, { scopeKey: guildId, signal: request.command.signal }
+    ));
+    await addTrackToQueue(request, track);
 }
 
-async function ensureQueueForPlayback(
-    interaction: PlayInteraction,
-    voiceChannel: VoiceChannel | StageChannel,
-    textChannel: TextChannel,
-    locale: 'en' | 'fr'
-) {
-    if (!(await ensurePlayAccess(interaction, voiceChannel, true))) return null;
+async function ensureQueueForPlayback(request: PlayRequest): Promise<GuildQueue | null> {
+    const { interaction, voiceChannel, textChannel, locale, guildId } = request;
+    if (!(await ensurePlayAccess(interaction, voiceChannel, true)) || !isCurrent(request)) return null;
 
-    let queue = queueManager.getQueue(interaction.guildId!);
+    const queue = queueManager.getQueue(guildId);
     if (!queue) {
-        log.debug('Creation d\'une nouvelle queue');
-        return queueManager.createQueue(interaction.guildId!, textChannel, voiceChannel);
+        const created = queueManager.createQueue(guildId, textChannel, voiceChannel);
+        request.command.bindQueue(created);
+        return created;
     }
-
-    if (queue.voiceChannel.id === voiceChannel.id) {
-        return queue;
-    }
+    if (queue.voiceChannel.id === voiceChannel.id) return queue;
 
     const moved = await queueManager.moveToChannel(queue, voiceChannel);
+    if (!isCurrent(request) || queueManager.getQueue(guildId) !== queue) return null;
     if (!moved) {
         await interaction.editReply({
             content: `❌ ${t(locale, 'settings.preferredMoveFailed')}`,
@@ -609,7 +504,6 @@ async function ensureQueueForPlayback(
         });
         return null;
     }
-
     if (!(await ensurePlayAccess(interaction, voiceChannel, true))) return null;
     return queue;
 }
@@ -637,97 +531,72 @@ async function ensurePlayAccess(
     return true;
 }
 
-async function handleSearchAuto(
-    interaction: ChatInputCommandInteraction,
-    query: string,
-    member: GuildMember,
-    voiceChannel: VoiceChannel | StageChannel,
-    textChannel: TextChannel,
-    locale: 'en' | 'fr'
-): Promise<void> {
+async function handleSearchAuto(request: PlayRequest, query: string): Promise<void> {
+    const { interaction, member, locale, guildId } = request;
     await interaction.editReply({
         content: t(locale, 'play.searching', { query: safeContent(query) }),
         allowedMentions: { parse: [] },
     });
-
-    log.debug(`Recherche YouTube (auto): ${query}`);
-    const rankedResults = await youtubeService.searchWithRanking(query, config.audio.searchResults, {
-        scopeKey: interaction.guildId ?? undefined,
+    if (!isCurrent(request)) return rejectPlayInput(interaction, locale, 'play.cancelled');
+    const track = await lookup(request, async () => {
+        const [selected] = await youtubeService.searchWithRanking(query, config.audio.searchResults, { scopeKey: guildId });
+        if (!selected || !isCurrent(request)) return null;
+        return youtubeService.createTrackFromSearch(selected, member.displayName, member.id);
     });
-    const results = rankedResults.map((result) => {
-        const { score: _score, ...searchResult } = result;
-        return searchResult;
-    });
-
-    if (results.length === 0) {
-        log.debug('Aucun resultat (auto)');
-        await interaction.editReply({
-            content: t(locale, 'play.noResults'),
-            allowedMentions: { parse: [] },
-        });
-        deleteEphemeralAfterDelay(interaction);
-        return;
+    if (!isCurrent(request)) return rejectPlayInput(interaction, locale, 'play.cancelled');
+    if (!track) {
+        incidentJournal.record(randomUUID(), 'search', 'failed', 'no_result');
+        return rejectPlayInput(interaction, locale, 'play.noResults');
     }
-
-    const selectedResult = rankedResults[0];
-    log.info(`Auto-selectionne: ${selectedResult.title}`);
-
-    const track = await youtubeService.createTrackFromSearch(
-        selectedResult,
-        member.displayName,
-        member.id
-    );
-
-    await addTrackToQueue(interaction, track, voiceChannel, textChannel, locale);
+    await enqueue(request, [track]);
 }
 
-async function addTrackToQueue(
-    interaction: PlayInteraction,
-    track: Track,
-    voiceChannel: VoiceChannel | StageChannel,
-    textChannel: TextChannel,
-    locale: 'en' | 'fr'
-): Promise<void> {
-    const queue = await ensureQueueForPlayback(interaction, voiceChannel, textChannel, locale);
+async function addTrackToQueue(request: PlayRequest, track: Track | null): Promise<void> {
+    const { interaction, locale } = request;
+    if (!isCurrent(request)) return rejectPlayInput(interaction, locale, 'play.cancelled');
+    if (!track) {
+        incidentJournal.record(randomUUID(), 'search', 'failed', 'no_result');
+        return rejectPlayInput(interaction, locale, 'play.mediaLoadFailed');
+    }
+    await enqueue(request, [track]);
+}
+
+async function enqueue(request: PlayRequest, tracks: Track[], playlistTitle?: string): Promise<void> {
+    const { interaction, locale, guildId } = request;
+    const queue = await ensureQueueForPlayback(request);
+    if (!isCurrent(request) || (queue && (queueManager.getQueue(guildId) !== queue ||
+        queue.voiceChannel.id !== request.voiceChannel.id || queueManager.isMoving(queue)))) {
+        return rejectPlayInput(interaction, locale, 'play.cancelled');
+    }
     if (!queue) {
         deleteEphemeralAfterDelay(interaction);
         return;
     }
+    const added = playlistTitle !== undefined
+        ? queueManager.addTracks(guildId, tracks)
+        : queueManager.addTrack(guildId, tracks[0]);
+    if (added <= 0) return rejectPlayInput(interaction, locale, 'play.queueFull');
+    request.command.bindTracks(tracks, added);
 
-    const added = queueManager.addTrack(interaction.guildId!, track);
-    if (added <= 0) {
-        await interaction.editReply({
-            content: t(locale, 'play.queueFull'),
-            components: [],
-            allowedMentions: { parse: [] },
-        });
-        deleteEphemeralAfterDelay(interaction);
-        return;
-    }
-
-    const shouldStart = canBeginPlayback(queue);
-    if (shouldStart) {
-        log.debug('Queue etait vide, demarrage de la lecture');
-        const playNextStart = Date.now();
-        const startResult = await queueManager.playNext(interaction.guildId!);
-        log.debug(`request_to_playNext_ms=${Date.now() - playNextStart}`);
-        if (startResult.status !== 'started') {
-            log.warn(`Impossible de demarrer la piste: ${startResult.status === 'failed' ? startResult.code : startResult.status}`);
-            await interaction.editReply({
-                content: t(locale, 'play.mediaLoadFailed'),
-                components: [],
-                allowedMentions: { parse: [] },
-            });
-            deleteEphemeralAfterDelay(interaction);
-            return;
+    let content = playlistTitle !== undefined
+        ? t(locale, 'play.playlistAdded', { title: safeContent(playlistTitle), count: added })
+        : t(locale, 'play.trackAdded', { title: safeContent(tracks[0].title) });
+    if (canBeginPlayback(queue)) {
+        const result = await queueManager.playNext(guildId);
+        if (result.status === 'failed' && result.code === 'cancelled') {
+            return rejectPlayInput(interaction, locale, 'play.cancelled');
         }
+        const continued = result.status === 'failed' ? result.continuedWith : undefined;
+        if (result.status !== 'started' && !continued) {
+            return rejectPlayInput(interaction, locale, 'play.mediaLoadFailed');
+        }
+        const started = result.status === 'started' ? result.track : continued;
+        if (started && tracks.slice(0, added).includes(started)) {
+            runtimeTelemetry.recordCommandStart(Date.now() - request.startedAt);
+        }
+        if (continued) content = t(locale, 'play.continued', { title: safeContent(continued.title) });
     }
-
-    await interaction.editReply({
-        content: t(locale, 'play.trackAdded', { title: safeContent(track.title) }),
-        components: [],
-        allowedMentions: { parse: [] },
-    });
+    await interaction.editReply({ content, components: [], allowedMentions: { parse: [] } });
     deleteEphemeralAfterDelay(interaction);
 }
 

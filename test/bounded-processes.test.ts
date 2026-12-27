@@ -35,28 +35,67 @@ async function processExists(pid: number): Promise<boolean> {
     }
 }
 
-test('a stuck yt-dlp receives SIGTERM and is force-killed after the grace period', async () => {
+test('media subprocesses never inherit the test runner coverage directory', async () => {
+    const { getSafeChildEnv } = await import('../src/utils/mediaProcess.js');
+    const previous = process.env.NODE_V8_COVERAGE;
+    try {
+        process.env.NODE_V8_COVERAGE = join(testDataDir, 'parent-coverage');
+        const env = getSafeChildEnv();
+        assert.equal(env.NODE_V8_COVERAGE, '');
+        assert.equal(await manager.runYtdlpText(['-e',
+            "console.log(process.env.NODE_V8_COVERAGE ? 'inherited' : 'isolated')"]), 'isolated');
+    } finally {
+        if (previous === undefined) delete process.env.NODE_V8_COVERAGE;
+        else process.env.NODE_V8_COVERAGE = previous;
+    }
+});
+
+test('a stuck yt-dlp receives SIGTERM and is force-killed after the grace period', async t => {
     const originalTimeout = config.audio.ytDlpTimeoutMs;
     config.audio.ytDlpTimeoutMs = 300;
     const pidPath = join(testDataDir, 'stuck-ytdlp.pid');
+    const termPath = join(testDataDir, 'stuck-ytdlp.signal');
     const script = [
         "const fs = require('node:fs')",
+        `process.on('SIGTERM', () => fs.writeFileSync(${JSON.stringify(termPath)}, 'SIGTERM'))`,
         `fs.writeFileSync(${JSON.stringify(pidPath)}, String(process.pid))`,
-        "process.on('SIGTERM', () => {})",
         'setInterval(() => {}, 1000)',
     ].join(';');
 
+    // The real child must have installed its handler before we advance the parent's clock.
+    const realTimeout = setTimeout;
+    async function readMarker(path: string) {
+        const deadline = Date.now() + 5_000;
+        do {
+            const value = await readFile(path, 'utf8').catch((error: NodeJS.ErrnoException) => {
+                if (error.code !== 'ENOENT') throw error;
+            });
+            if (value) return value;
+            await new Promise(resolve => realTimeout(resolve, 10));
+        } while (Date.now() < deadline);
+        assert.fail(`Child did not publish ${path}`);
+    }
+
+    t.mock.timers.enable({ apis: ['setTimeout'] });
+    const run = manager.runYtdlpText(['-e', script]);
     try {
-        const startedAt = Date.now();
-        assert.equal(await manager.runYtdlpText(['-e', script]), null);
-        const childPid = Number(await readFile(pidPath, 'utf8'));
+        const childPid = Number(await readMarker(pidPath));
+        t.mock.timers.tick(299);
+        assert.equal(await processExists(childPid), true);
+        t.mock.timers.tick(1);
+        // Windows terminates immediately. POSIX executes the installed handler.
+        if (process.platform !== 'win32') {
+            assert.equal(await readMarker(termPath), 'SIGTERM');
+            t.mock.timers.tick(1_999);
+            assert.equal(await processExists(childPid), true);
+            t.mock.timers.tick(1);
+        }
+        assert.equal(await run, null);
         assert.equal(await processExists(childPid), false);
-        // Windows terminates the process immediately on SIGTERM; POSIX honors the handler.
-        assert.ok(Date.now() - startedAt >= (process.platform === 'win32' ? 300 : 2_150),
-            'le permit reste détenu jusqu’à la terminaison effective');
-        assert.ok(Date.now() - startedAt < 4_500, 'l’arrêt forcé reste borné');
     } finally {
         config.audio.ytDlpTimeoutMs = originalTimeout;
+        t.mock.timers.tick(2_300);
+        await run;
     }
 });
 

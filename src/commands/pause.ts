@@ -1,4 +1,5 @@
 import { SlashCommandBuilder, ChatInputCommandInteraction, GuildMember } from 'discord.js';
+import { captureTrackControl } from '../services/PendingPlaybackCommands.js';
 import { queueManager } from '../services/QueueManager.js';
 import { commandDescriptionLocalizations, t } from '../utils/i18n.js';
 import { ensureCanUseBot, ensureSameVoiceChannel, ensureVoiceMembership, getInteractionLocale, replyEphemeral } from '../utils/commandHelpers.js';
@@ -20,6 +21,7 @@ export async function execute(interaction: ChatInputCommandInteraction): Promise
     }
 
     const member = interaction.member as GuildMember;
+    const { queue, track, isCurrent } = captureTrackControl(interaction.guildId, member);
     const locale = await getInteractionLocale(interaction);
 
     log.debug(`Commande pause par ${member.user.tag}`);
@@ -27,12 +29,15 @@ export async function execute(interaction: ChatInputCommandInteraction): Promise
     if (!(await ensureCanUseBot(interaction, member))) return;
     if (!(await ensureVoiceMembership(interaction, member))) return;
 
-    const queue = queueManager.getQueue(interaction.guildId!);
     if (!queue) {
         await replyEphemeral(interaction, `❌ ${t(locale, 'error.noQueue')}`);
         return;
     }
     if (!(await ensureSameVoiceChannel(interaction, member, queue.voiceChannel.id))) return;
+    if (!track || !isCurrent()) {
+        await replyEphemeral(interaction, t(locale, 'error.noTrack'));
+        return;
+    }
 
     if (queue.playback === 'paused') {
         await replyEphemeral(interaction, `⏸️ ${t(locale, 'pause.alreadyPaused')}`);
@@ -41,8 +46,7 @@ export async function execute(interaction: ChatInputCommandInteraction): Promise
 
     const success = queueManager.pause(interaction.guildId!);
     if (success) {
-        log.info(`Pause: ${queue.currentTrack?.title}`);
-        await replyEphemeral(interaction, `⏸️ ${t(locale, 'pause.success', { title: safeContent(queue.currentTrack?.title ?? '') })}`);
+        await replyEphemeral(interaction, `⏸️ ${t(locale, 'pause.success', { title: safeContent(track.title) })}`);
         return;
     }
 

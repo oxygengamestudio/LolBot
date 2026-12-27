@@ -1,5 +1,5 @@
 import { mkdtempSync, readdirSync, rmSync } from 'node:fs';
-import { tmpdir } from 'node:os';
+import { availableParallelism, tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { spawnSync } from 'node:child_process';
@@ -8,6 +8,11 @@ const testDir = fileURLToPath(new URL('../test/', import.meta.url));
 const tests = readdirSync(testDir).filter(name => name.endsWith('.test.ts')).sort();
 if (!tests.length) throw new Error('No regression tests found');
 const isolatedDir = mkdtempSync(join(tmpdir(), 'lolbot-tests-'));
+// Each worker loads Discord and may start media subprocesses. Limit the burst
+// on developer machines and CI hosts with many logical cores.
+const workers = Math.min(4, availableParallelism());
+const coverage = process.argv.includes('--coverage')
+    ? ['--experimental-test-coverage', '--test-coverage-include=**/src/**/*.ts'] : [];
 
 // Run outside the checkout so dotenv cannot read real bot credentials.
 const env = {};
@@ -21,9 +26,9 @@ Object.assign(env, {
 });
 try {
     const result = spawnSync(process.execPath, [
-        '--import', import.meta.resolve('tsx'), ...(process.argv.includes('--coverage') ? ['--experimental-test-coverage'] : []), '--test',
-        ...tests.map(name => join(testDir, name)),
-    ], { cwd: isolatedDir, env, stdio: 'inherit', timeout: 60_000 });
+        '--import', import.meta.resolve('tsx'), ...coverage, '--test',
+        `--test-concurrency=${workers}`, ...tests.map(name => join(testDir, name)),
+    ], { cwd: isolatedDir, env, stdio: 'inherit', timeout: 120_000 });
     if (result.error) throw result.error;
     process.exitCode = result.status ?? 1;
 } finally {

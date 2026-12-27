@@ -1,6 +1,7 @@
 import { SlashCommandBuilder, ChatInputCommandInteraction, GuildMember } from 'discord.js';
 import { queueManager } from '../services/QueueManager.js';
 import { commandDescriptionLocalizations, t } from '../utils/i18n.js';
+import { isBotOwner } from '../utils/permissions.js';
 import { ensureCanUseBot, ensureCanControlPlayback, getInteractionLocale, replyEphemeral, scheduleDeleteReply } from '../utils/commandHelpers.js';
 
 export const data = new SlashCommandBuilder()
@@ -22,6 +23,11 @@ export async function execute(interaction: ChatInputCommandInteraction): Promise
         return;
     }
 
+    const guildId = interaction.guildId;
+    const epoch = queueManager.getCommandEpoch(guildId);
+    const queue = queueManager.getQueue(guildId);
+    const expectedTrack = queue?.currentTrack;
+    const voiceChannelId = queue?.voiceChannel.id;
     const member = interaction.member as GuildMember;
     const locale = await getInteractionLocale(interaction);
 
@@ -30,15 +36,12 @@ export async function execute(interaction: ChatInputCommandInteraction): Promise
     }
 
     const seconds = interaction.options.getInteger('seconds', true);
-    const guildId = interaction.guildId!;
-    const queue = queueManager.getQueue(guildId);
-
-    if (!queue?.currentTrack) {
+    if (!queue || !expectedTrack) {
         await replyEphemeral(interaction, `❌ ${t(locale, 'error.noTrack')}`);
         return;
     }
 
-    if (!Number.isFinite(queue.currentTrack.duration) || queue.currentTrack.duration <= 0) {
+    if (!Number.isFinite(expectedTrack.duration) || expectedTrack.duration <= 0) {
         await replyEphemeral(interaction, `❌ ${t(locale, 'seek.unavailable')}`);
         return;
     }
@@ -47,15 +50,20 @@ export async function execute(interaction: ChatInputCommandInteraction): Promise
         return;
     }
 
-    const current = queueManager.getCurrentTime(guildId);
-    const duration = queue.currentTrack.duration;
-    // Même borne que QueueManager.seekTo : la réponse annonce la position réellement atteinte.
-    const target = Math.max(0, Math.min(current + seconds, duration - 1));
+    // Deux lectures du même titre peuvent partager son identifiant.
+    const stillCurrent = () => queueManager.getCommandEpoch(guildId) === epoch &&
+        queueManager.getQueue(guildId) === queue && queue.currentTrack === expectedTrack &&
+        queue.voiceChannel.id === voiceChannelId && !queueManager.isMoving(queue) &&
+        (isBotOwner(member.user.id) || member.voice.channelId === voiceChannelId);
+    if (!stillCurrent()) {
+        await replyEphemeral(interaction, `❌ ${t(locale, 'seek.failed')}`);
+        return;
+    }
 
     await interaction.deferReply({ flags: 64 });
 
-    const ok = await queueManager.seekTo(guildId, target);
-    if (!ok) {
+    const target = stillCurrent() ? await queueManager.seekBy(guildId, seconds, expectedTrack) : null;
+    if (target === null || !stillCurrent()) {
         await interaction.editReply({
             content: `❌ ${t(locale, 'seek.failed')}`,
             allowedMentions: { parse: [] },

@@ -6,6 +6,8 @@ Bot Discord TypeScript de musique, bilingue FR/EN, deployable avec Docker, GitHu
 
 ## Reprise et diagnostic
 
+Le [bilan des tests de fiabilité et de performance](docs/fiabilite-performance-locale.md) détaille les scénarios, les mesures et les limites des essais hors ligne. La commande `npm run test:audio` vérifie le gain, le fondu et les trames Opus avec FFmpeg, sans connexion à Discord.
+
 - Dans `/settings`, le bouton **Reprise** active une sauvegarde de la file par serveur, desactivee par defaut.
 - Apres un redemarrage ou une deconnexion vocale durable, le bot propose **Reprendre** ou **Ignorer** dans le salon texte de la session. Il ne rejoint pas le vocal et ne lance aucune piste avant confirmation.
 - La sauvegarde expire apres 24 heures. La piste interrompue reprend depuis le debut ; les liens YouTube et SoundCloud publics sont conserves, pas les URL temporaires de flux.

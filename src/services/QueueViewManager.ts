@@ -9,6 +9,7 @@ import {
     Message,
     MessageFlags,
     ModalBuilder,
+    type ModalMessageModalSubmitInteraction,
     ModalSubmitInteraction,
     StringSelectMenuBuilder,
     StringSelectMenuInteraction,
@@ -23,6 +24,28 @@ import type { GuildQueue } from '../types/index.js';
 import { safeContent } from '../utils/text.js';
 import { ensureCanUseBot, ensureCanControlPlayback } from '../utils/commandHelpers.js';
 
+// Deux ajouts du même titre peuvent avoir le même identifiant de catalogue.
+function snapshot(queue: GuildQueue) {
+    return {
+        queue,
+        voiceId: queue.voiceChannel.id,
+        currentTrack: queue.currentTrack,
+        trackList: queue.tracks,
+        tracks: queue.tracks.slice(),
+    };
+}
+
+function matchesQueue(displayed: ReturnType<typeof snapshot>, queue: GuildQueue): boolean {
+    return displayed.queue === queue &&
+        displayed.voiceId === queue.voiceChannel.id &&
+        displayed.currentTrack === queue.currentTrack &&
+        displayed.trackList === queue.tracks &&
+        displayed.tracks.length === queue.tracks.length &&
+        displayed.tracks.every((track, i) => track === queue.tracks[i]);
+}
+
+type ViewInteraction = ButtonInteraction | StringSelectMenuInteraction | ModalMessageModalSubmitInteraction;
+
 interface QueueViewState {
     messageId: string;
     guildId: string;
@@ -30,6 +53,10 @@ interface QueueViewState {
     locale: 'en' | 'fr';
     page: number;
     selectedIndex: number | null;
+    displayed: ReturnType<typeof snapshot>;
+    revision: number;
+    updating?: boolean;
+    moveModalId?: string;
     timeout?: NodeJS.Timeout;
     deleteReply?: () => Promise<void>;
 }
@@ -58,6 +85,7 @@ interface QueueReplyPayload {
 class QueueViewManager {
     private views: Map<string, QueueViewState> = new Map();
     private activeByUser: Map<string, string> = new Map();
+    private pendingShows = new Map<string, symbol>();
     private readonly pageSize = 10;
     private readonly maxPages = 10;
 
@@ -69,161 +97,154 @@ class QueueViewManager {
             return;
         }
 
-        if (!(await ensureCanUseBot(interaction, interaction.member as GuildMember))) return;
-
-        const locale = await resolveLocale(guildId, interaction.locale);
-        const queue = queueManager.getQueue(guildId);
-        if (!queue) {
-            await this.replyInfo(interaction, t(locale, 'queue.noQueue'));
-            return;
-        }
-
         const userId = interaction.user.id;
         const userKey = this.getUserKey(guildId, userId);
-        await this.clearExistingView(userKey);
+        const request = Symbol();
+        this.pendingShows.set(userKey, request);
+        try {
+            if (!(await ensureCanUseBot(interaction, interaction.member as GuildMember))) return;
+            const locale = await resolveLocale(guildId, interaction.locale);
+            if (this.pendingShows.get(userKey) !== request) {
+                await this.replyInfo(interaction, t(locale, 'queue.invalidAction'));
+                return;
+            }
+            const existing = this.activeByUser.get(userKey);
+            if (existing) this.closeView(existing);
 
-        const state: QueueViewState = {
-            messageId: '',
-            guildId,
-            userId,
-            locale,
-            page: 1,
-            selectedIndex: null,
-        };
-
-        const payload = this.buildPayload(queue, state);
-        const reply = await this.sendEphemeral(interaction, payload);
-        if (reply.message) {
+            const queue = queueManager.getQueue(guildId);
+            if (!queue) {
+                await this.replyInfo(interaction, t(locale, 'queue.noQueue'));
+                return;
+            }
+            const state: QueueViewState = {
+                messageId: '', guildId, userId, locale,
+                page: 1, selectedIndex: null, displayed: snapshot(queue), revision: 1,
+            };
+            const reply = await this.sendEphemeral(interaction, this.buildPayload(queue, state));
+            if (!reply.message || this.pendingShows.get(userKey) !== request) {
+                await reply.deleteReply?.();
+                return;
+            }
             state.messageId = reply.message.id;
             state.deleteReply = reply.deleteReply ?? undefined;
             this.views.set(state.messageId, state);
             this.activeByUser.set(userKey, state.messageId);
             this.scheduleDelete(state);
+        } finally {
+            if (this.pendingShows.get(userKey) === request) this.pendingShows.delete(userKey);
         }
     }
 
     async handleComponentInteraction(
         interaction: ButtonInteraction | StringSelectMenuInteraction
     ): Promise<void> {
-        const member = interaction.member as GuildMember;
-        if (!interaction.inCachedGuild() || !(await ensureCanUseBot(interaction, member))) return;
-        const messageId = interaction.message.id;
-        const state = await this.getState(messageId, interaction);
-        if (!state) {
-            const locale = await resolveLocale(interaction.guildId, interaction.locale);
-            await this.replyInfo(interaction, t(locale, 'queue.invalidAction'));
-            return;
-        }
-
-        const queue = queueManager.getQueue(state.guildId);
-        if (!queue) {
-            await this.replyInfo(interaction, t(state.locale, 'queue.noQueue'));
-            this.views.delete(messageId);
-            return;
-        }
-
-        if (interaction.isStringSelectMenu() && interaction.customId === 'queue_select') {
-            const selected = Number.parseInt(interaction.values[0] ?? '', 10);
-            state.selectedIndex = Number.isNaN(selected) ? null : selected;
-            await this.updateView(interaction, queue, state);
-            return;
-        }
-
-        if (!interaction.isButton()) {
-            return;
-        }
-
-        const { customId } = interaction;
-        if (customId.startsWith('queue_page_')) {
-            const page = Number.parseInt(customId.replace('queue_page_', ''), 10);
-            state.page = Number.isNaN(page) ? state.page : page;
-            await this.updateView(interaction, queue, state);
-            return;
-        }
-
-        if (!(await ensureCanControlPlayback(interaction, interaction.member as GuildMember, queue.voiceChannel.id))) {
-            return;
-        }
-
-        switch (customId) {
-            case 'queue_delete_selected':
-                if (state.selectedIndex === null) {
-                    await this.replyInfo(interaction, t(state.locale, 'queue.noSelection'));
-                    return;
-                }
-                queueManager.removeTrackAt(state.guildId, state.selectedIndex);
-                state.selectedIndex = null;
-                await this.updateView(interaction, queue, state);
-                return;
-            case 'queue_delete_page': {
-                const { startIndex, endIndex } = this.getPageInfo(queue, state.page);
-                queueManager.removeTracksRange(state.guildId, startIndex, endIndex);
-                state.selectedIndex = null;
-                await this.updateView(interaction, queue, state);
-                return;
-            }
-            case 'queue_delete_all':
-                queueManager.clearUpcoming(state.guildId);
-                state.selectedIndex = null;
-                state.page = 1;
-                await this.updateView(interaction, queue, state);
-                return;
-            case 'queue_move':
-                if (state.selectedIndex === null) {
-                    await this.replyInfo(interaction, t(state.locale, 'queue.noSelection'));
-                    return;
-                }
-                await this.showMoveModal(interaction, state.locale);
-                return;
-            default:
-                return;
-        }
+        await this.handleView(interaction);
     }
 
     async handleModalSubmit(interaction: ModalSubmitInteraction): Promise<void> {
-        if (!interaction.customId.startsWith('queue_move:')) {
-            return;
-        }
-
-        const messageId = interaction.customId.split(':')[1];
-        const state = messageId ? this.views.get(messageId) : null;
-        if (!state || state.userId !== interaction.user.id || state.guildId !== interaction.guildId) {
+        if (!interaction.customId.startsWith('queue_move:')) return;
+        if (!interaction.isFromMessage()) {
             const locale = await resolveLocale(interaction.guildId, interaction.locale);
             await this.replyInfo(interaction, t(locale, 'queue.invalidAction'));
             return;
         }
+        await this.handleView(interaction);
+    }
 
-        state.locale = await resolveLocale(state.guildId, interaction.locale);
+    private async handleView(interaction: ViewInteraction): Promise<void> {
+        const member = interaction.member as GuildMember;
+        if (!interaction.inCachedGuild() || !(await ensureCanUseBot(interaction, member))) return;
 
-        const queue = queueManager.getQueue(state.guildId);
+        const messageId = interaction.message.id;
+        const locale = await resolveLocale(interaction.guildId, interaction.locale);
+        const state = this.views.get(messageId);
+        if (!state || state.userId !== interaction.user.id || state.guildId !== interaction.guildId) {
+            await this.replyInfo(interaction, t(locale, 'queue.invalidAction'));
+            return;
+        }
+
+        const [action] = interaction.customId.split(':');
+        const page = /^queue_page_([1-9]\d*)$/.exec(action);
+        const browse = interaction.isStringSelectMenu() || page !== null;
+        let queue = queueManager.getQueue(state.guildId);
+        if (!browse && queue && queue.voiceChannel.id === state.displayed.voiceId) {
+            if (!(await ensureCanControlPlayback(interaction, member, queue.voiceChannel.id))) return;
+            queue = queueManager.getQueue(state.guildId);
+        }
+
+        // Après le dernier contrôle asynchrone, valider la vue et la file
+        // sans laisser d'autre interaction s'intercaler avant la mutation.
+        if (this.views.get(messageId) !== state || state.updating) {
+            await this.replyInfo(interaction, t(locale, 'queue.invalidAction'));
+            return;
+        }
         if (!queue) {
-            await this.replyInfo(interaction, t(state.locale, 'queue.noQueue'));
-            this.views.delete(messageId);
+            this.closeView(messageId);
+            await this.replyInfo(interaction, t(locale, 'queue.noQueue'));
             return;
         }
 
-        if (state.selectedIndex === null) {
-            await this.replyInfo(interaction, t(state.locale, 'queue.noSelection'));
+        state.locale = locale;
+        const matchesControl = interaction.isModalSubmit()
+            ? interaction.customId === state.moveModalId
+            : interaction.customId === `${action}:${state.revision}`;
+        if (!matchesControl || !matchesQueue(state.displayed, queue)) {
+            await this.updateView(interaction, queue, state, true);
             return;
         }
 
-        if (!(await ensureCanControlPlayback(interaction, interaction.member as GuildMember, queue.voiceChannel.id))) {
+        if (interaction.isStringSelectMenu()) {
+            const value = interaction.values[0];
+            const index = Number(value);
+            const { startIndex, pageTracks } = this.getPageInfo(queue, state.page);
+            if (action !== 'queue_select' || interaction.values.length !== 1 ||
+                !Number.isInteger(index) || String(index) !== value ||
+                index < startIndex || index >= startIndex + pageTracks.length) {
+                await this.updateView(interaction, queue, state, true);
+                return;
+            }
+            state.selectedIndex = index;
+        } else if (page) {
+            const target = Number(page[1]);
+            if (target > this.getTotalPages(queue)) {
+                await this.updateView(interaction, queue, state, true);
+                return;
+            }
+            state.page = target;
+            state.selectedIndex = null;
+        } else if (action === 'queue_delete_page') {
+            const { startIndex, pageTracks } = this.getPageInfo(queue, state.page);
+            queueManager.removeTracksRange(state.guildId, startIndex, startIndex + pageTracks.length);
+            state.selectedIndex = null;
+        } else if (action === 'queue_delete_all') {
+            queueManager.clearUpcoming(state.guildId);
+            state.selectedIndex = null;
+            state.page = 1;
+        } else if (state.selectedIndex === null) {
+            await this.replyInfo(interaction, t(locale, 'queue.noSelection'));
+            return;
+        } else if (interaction.isModalSubmit()) {
+            const input = interaction.fields.getTextInputValue('queue_move_position').trim().toLowerCase();
+            const target = this.parseMoveTarget(input, queue.tracks.length);
+            if (target === null) {
+                await this.replyInfo(interaction, t(locale, 'queue.invalidMove'));
+                return;
+            }
+            queueManager.moveTrack(state.guildId, state.selectedIndex, target);
+            state.selectedIndex = null;
+            state.page = 1;
+        } else if (action === 'queue_move') {
+            state.moveModalId = `queue_move:${messageId}:${interaction.id}`;
+            await this.showMoveModal(interaction, locale, state.moveModalId);
+            return;
+        } else if (action === 'queue_delete_selected') {
+            queueManager.removeTrackAt(state.guildId, state.selectedIndex);
+            state.selectedIndex = null;
+        } else {
+            await this.replyInfo(interaction, t(locale, 'queue.invalidAction'));
             return;
         }
-
-        const input = interaction.fields.getTextInputValue('queue_move_position').trim().toLowerCase();
-        const target = this.parseMoveTarget(input, queue.tracks.length);
-        if (target === null) {
-            await this.replyInfo(interaction, t(state.locale, 'queue.invalidMove'));
-            return;
-        }
-
-        queueManager.moveTrack(state.guildId, state.selectedIndex, target);
-        state.selectedIndex = target;
-        state.page = Math.floor(target / this.pageSize) + 1;
-
-        await this.clearExistingView(this.getUserKey(state.guildId, state.userId));
-        await this.show(interaction);
+        await this.updateView(interaction, queue, state);
     }
 
     private parseMoveTarget(input: string, length: number): number | null {
@@ -238,9 +259,9 @@ class QueueViewManager {
         return clamped - 1;
     }
 
-    private async showMoveModal(interaction: ButtonInteraction, locale: 'en' | 'fr'): Promise<void> {
+    private async showMoveModal(interaction: ButtonInteraction, locale: 'en' | 'fr', modalId: string): Promise<void> {
         const modal = new ModalBuilder()
-            .setCustomId(`queue_move:${interaction.message.id}`)
+            .setCustomId(modalId)
             .setTitle(t(locale, 'queue.moveTitle'));
 
         const input = new TextInputBuilder()
@@ -254,47 +275,30 @@ class QueueViewManager {
         await interaction.showModal(modal);
     }
 
-    private async getState(
-        messageId: string,
-        interaction: ButtonInteraction | StringSelectMenuInteraction
-    ): Promise<QueueViewState | null> {
-        const existing = this.views.get(messageId);
-        if (!existing || existing.userId !== interaction.user.id || existing.guildId !== interaction.guildId) {
-            return null;
-        }
-        existing.locale = await resolveLocale(existing.guildId, interaction.locale);
-        return existing;
-    }
-
     private async updateView(
-        interaction: ButtonInteraction | StringSelectMenuInteraction,
+        interaction: ViewInteraction,
         queue: GuildQueue,
-        state: QueueViewState
+        state: QueueViewState,
+        stale = false
     ): Promise<void> {
-        this.normalizeState(queue, state);
-        const payload = this.buildPayload(queue, state);
-        await interaction.update({
-            ...payload,
-            allowedMentions: { parse: [] },
-        });
-        state.messageId = interaction.message.id;
-        state.deleteReply = async () => {
-            try {
-                await interaction.deleteReply();
-            } catch {
-                // Ignore
-            }
-        };
-        this.views.set(state.messageId, state);
-        this.activeByUser.set(this.getUserKey(state.guildId, state.userId), state.messageId);
-        this.scheduleDelete(state);
-    }
-
-    private normalizeState(queue: GuildQueue, state: QueueViewState): void {
-        const totalPages = this.getTotalPages(queue);
-        state.page = Math.max(1, Math.min(state.page, totalPages));
-        if (state.selectedIndex !== null && state.selectedIndex >= queue.tracks.length) {
-            state.selectedIndex = null;
+        if (stale) state.selectedIndex = null;
+        state.page = Math.max(1, Math.min(state.page, this.getTotalPages(queue)));
+        state.moveModalId = undefined;
+        state.displayed = snapshot(queue);
+        // Invalider les anciens boutons même si Discord refuse ensuite la mise à jour.
+        state.revision++;
+        state.updating = true;
+        try {
+            await interaction.update({
+                ...this.buildPayload(queue, state),
+                content: stale ? t(state.locale, 'queue.staleView') : null,
+                allowedMentions: { parse: [] },
+            });
+            if (this.views.get(state.messageId) !== state) return;
+            state.deleteReply = () => interaction.deleteReply().catch(() => {});
+            this.scheduleDelete(state);
+        } finally {
+            state.updating = false;
         }
     }
 
@@ -349,7 +353,7 @@ class QueueViewManager {
 
         if (pageTracks.length > 0) {
             const menu = new StringSelectMenuBuilder()
-                .setCustomId('queue_select')
+                .setCustomId(`queue_select:${state.revision}`)
                 .setPlaceholder(t(state.locale, 'queue.selectPlaceholder'))
                 .addOptions(
                     pageTracks.map((track, index) => {
@@ -372,7 +376,7 @@ class QueueViewManager {
             const buttons: ButtonBuilder[] = [];
             for (let page = 1; page <= totalPages; page += 1) {
                 const button = new ButtonBuilder()
-                    .setCustomId(`queue_page_${page}`)
+                    .setCustomId(`queue_page_${page}:${state.revision}`)
                     .setLabel(`${page}`)
                     .setStyle(page === safePage ? ButtonStyle.Primary : ButtonStyle.Secondary);
                 buttons.push(button);
@@ -384,28 +388,28 @@ class QueueViewManager {
         }
 
         const deleteSelected = new ButtonBuilder()
-            .setCustomId('queue_delete_selected')
+            .setCustomId(`queue_delete_selected:${state.revision}`)
             .setEmoji('🗑️')
             .setLabel(t(state.locale, 'queue.btnDeleteSelected'))
             .setStyle(ButtonStyle.Danger)
             .setDisabled(state.selectedIndex === null);
 
         const deletePage = new ButtonBuilder()
-            .setCustomId('queue_delete_page')
+            .setCustomId(`queue_delete_page:${state.revision}`)
             .setEmoji('🧹')
             .setLabel(t(state.locale, 'queue.btnDeletePage'))
             .setStyle(ButtonStyle.Danger)
             .setDisabled(pageTracks.length === 0);
 
         const deleteAll = new ButtonBuilder()
-            .setCustomId('queue_delete_all')
+            .setCustomId(`queue_delete_all:${state.revision}`)
             .setEmoji('💥')
             .setLabel(t(state.locale, 'queue.btnDeleteAll'))
             .setStyle(ButtonStyle.Danger)
             .setDisabled(queue.tracks.length === 0);
 
         const move = new ButtonBuilder()
-            .setCustomId('queue_move')
+            .setCustomId(`queue_move:${state.revision}`)
             .setEmoji('↕️')
             .setLabel(t(state.locale, 'queue.btnMove'))
             .setStyle(ButtonStyle.Secondary)
@@ -422,7 +426,7 @@ class QueueViewManager {
         const startIndex = (safePage - 1) * this.pageSize;
         const endIndex = startIndex + this.pageSize;
         const pageTracks = queue.tracks.slice(startIndex, endIndex);
-        return { totalPages, safePage, startIndex, endIndex, pageTracks };
+        return { totalPages, safePage, startIndex, pageTracks };
     }
 
     private getTotalPages(queue: GuildQueue): number {
@@ -445,37 +449,16 @@ class QueueViewManager {
             clearTimeout(state.timeout);
         }
         const delayMs = Math.max(1, config.audio.ephemeralInteractiveDeleteDelay);
-        state.timeout = setTimeout(async () => {
-            if (state.deleteReply) {
-                try {
-                    await state.deleteReply();
-                } catch {
-                    // Ignore
-                }
-            }
-            this.views.delete(state.messageId);
-            this.activeByUser.delete(this.getUserKey(state.guildId, state.userId));
-        }, delayMs);
+        state.timeout = setTimeout(() => this.closeView(state.messageId), delayMs);
     }
 
-    private async clearExistingView(userKey: string): Promise<void> {
-        const existingId = this.activeByUser.get(userKey);
-        if (!existingId) {
-            return;
-        }
-        const existing = this.views.get(existingId);
-        if (existing?.timeout) {
-            clearTimeout(existing.timeout);
-        }
-        if (existing?.deleteReply) {
-            try {
-                await existing.deleteReply();
-            } catch {
-                // Ignore
-            }
-        }
-        this.views.delete(existingId);
-        this.activeByUser.delete(userKey);
+    private closeView(messageId: string): void {
+        const state = this.views.get(messageId);
+        if (!state) return;
+        clearTimeout(state.timeout);
+        this.views.delete(messageId);
+        this.activeByUser.delete(this.getUserKey(state.guildId, state.userId));
+        void state.deleteReply?.().catch(() => {});
     }
 
     private getUserKey(guildId: string, userId: string): string {

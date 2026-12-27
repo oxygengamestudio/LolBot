@@ -3,6 +3,7 @@ import { after, afterEach, before, test } from 'node:test';
 import { mkdir, rm } from 'node:fs/promises';
 import { join } from 'node:path';
 import { tmpdir } from 'node:os';
+import { setImmediate as flushUpdates } from 'node:timers/promises';
 import type { GuildQueue, Track } from '../src/types/index.js';
 
 const testDataDir = join(tmpdir(), `lolbot-now-playing-${process.pid}`);
@@ -33,7 +34,7 @@ function currentTrack(id: string): Track {
 
 function createQueue(
     guildId: string,
-    edit: () => Promise<unknown>,
+    edit: (payload: { components: any[] }) => Promise<unknown>,
     deleteMessage: () => Promise<unknown> = async () => undefined
 ): GuildQueue {
     const queue = {
@@ -47,7 +48,7 @@ function createQueue(
         playback: 'playing',
         pauseReason: null,
         volume: 100,
-        nowPlayingMessage: { edit, delete: deleteMessage },
+        nowPlayingMessage: { id: `card-${guildId}`, edit, delete: deleteMessage },
         lyricsMessages: [],
         lyricsTrackId: null,
         startedAt: Date.now() - 10_000,
@@ -73,14 +74,15 @@ async function waitFor(predicate: () => boolean, timeoutMs = 500): Promise<void>
 
 function resetManager(): void {
     for (const timer of nowPlayingManager.updateIntervals.values()) clearInterval(timer);
-    for (const timer of nowPlayingManager.retryTimers.values()) clearTimeout(timer);
+    for (const { timer } of nowPlayingManager.retryTimers.values()) clearTimeout(timer);
     nowPlayingManager.updateIntervals.clear();
     nowPlayingManager.retryTimers.clear();
     nowPlayingManager.retryAttempts.clear();
     nowPlayingManager.pendingUpdates.clear();
     nowPlayingManager.nowPlayingDeletes.clear();
     nowPlayingManager.renders = new WeakMap();
-    nowPlayingManager.renderDirty = new WeakSet();
+    nowPlayingManager.controls = new WeakMap();
+    nowPlayingManager.confirmedCards = new WeakMap();
     nowPlayingManager.generations = new WeakMap();
     nowPlayingManager.retryBaseDelayMs = 1_000;
     nowPlayingManager.retryMaxDelayMs = 30_000;
@@ -108,7 +110,8 @@ after(async () => {
     await rm(testDataDir, { recursive: true, force: true });
 });
 
-test('periodic updates stay suppressed while a Now Playing retry backoff is active', async () => {
+test('periodic updates stay suppressed while a Now Playing retry backoff is active', async t => {
+    t.mock.timers.enable({ apis: ['setTimeout'] });
     nowPlayingManager.retryBaseDelayMs = 60;
     nowPlayingManager.retryMaxDelayMs = 60;
     nowPlayingManager.retryJitterMs = 0;
@@ -118,17 +121,21 @@ test('periodic updates stay suppressed while a Now Playing retry backoff is acti
         throw new Error('temporary Discord failure');
     });
 
-    nowPlayingManager.scheduleUpdate(queue);
-    await waitFor(() => nowPlayingManager.retryTimers.has(queue.guildId));
+    await nowPlayingManager.updateNowPlaying(queue);
+    assert.ok(nowPlayingManager.retryTimers.has(queue.guildId));
     assert.equal(editCalls, 1);
 
     for (let index = 0; index < 5; index += 1) {
         nowPlayingManager.scheduleUpdate(queue);
     }
-    await new Promise((resolve) => setTimeout(resolve, 20));
+    t.mock.timers.tick(59);
+    await flushUpdates();
     assert.equal(editCalls, 1, 'les ticks périodiques ne doivent pas contourner le backoff');
 
-    await waitFor(() => editCalls === 2);
+    t.mock.timers.tick(1);
+    await flushUpdates();
+    assert.equal(editCalls, 2);
+    nowPlayingManager.stopUpdateInterval(queue.guildId);
 });
 
 test('permanent Discord errors disable updates without scheduling retries', async () => {
@@ -249,6 +256,196 @@ test('concurrent player refreshes coalesce without overlapping Discord edits', a
     await Promise.all(Array.from({ length: 20 }, () => nowPlayingManager.updateNowPlaying(queue)));
     assert.equal(maximum, 1);
     assert.ok(calls <= 2);
+});
+
+test('a slow guild keeps one slot and renders its latest state after another guild starts', async (t) => {
+    t.mock.method(queueManager, 'getCurrentTime', () => 10);
+    let release!: () => void;
+    const gate = new Promise<void>(resolve => { release = resolve; });
+    const edits: string[] = [];
+    let otherEdits = 0;
+    const slow = createQueue('guild-slow', async ({ components }) => {
+        edits.push(components[0].components[0].content);
+        await gate;
+    });
+    const other = createQueue('guild-other', async () => { otherEdits += 1; });
+
+    try {
+        nowPlayingManager.scheduleUpdate(slow);
+        await flushUpdates();
+        assert.equal(edits.length, 1);
+        slow.volume = 80;
+        nowPlayingManager.scheduleUpdate(slow);
+        slow.volume = 45;
+        slow.playback = 'paused';
+        queueManager.emit('trackPaused', slow);
+        const slots = nowPlayingManager.updatesInFlight;
+        nowPlayingManager.scheduleUpdate(other);
+        await flushUpdates();
+        assert.deepEqual({ slots, otherEdits, slowEdits: edits.length }, { slots: 1, otherEdits: 1, slowEdits: 1 });
+    } finally {
+        release();
+        await flushUpdates();
+    }
+
+    assert.equal(edits.length, 2);
+    assert.match(edits[1], /⏸️/);
+    assert.match(edits[1], /45%/);
+    assert.equal(otherEdits, 1);
+});
+
+test('two busy guilds defer a third and stopping one cancels its pending refresh', async () => {
+    let release!: () => void;
+    const gate = new Promise<void>(resolve => { release = resolve; });
+    const calls: string[] = [];
+    const first = createQueue('guild-first', async () => {
+        calls.push('first');
+        await gate;
+        throw new Error('late failure after stop');
+    });
+    const second = createQueue('guild-second', async () => { calls.push('second'); await gate; });
+    const third = createQueue('guild-third', async () => { calls.push('third'); });
+    try {
+        nowPlayingManager.scheduleUpdate(first);
+        nowPlayingManager.scheduleUpdate(second);
+        await flushUpdates();
+        first.volume = 25;
+        nowPlayingManager.scheduleUpdate(first);
+        nowPlayingManager.scheduleUpdate(third);
+        await flushUpdates();
+        assert.deepEqual(calls, ['first', 'second']);
+        first.playback = 'stopping';
+        const stopped = nowPlayingManager.deleteNowPlaying(first);
+        release();
+        await stopped;
+        await flushUpdates();
+        assert.deepEqual(calls, ['first', 'second', 'third']);
+        assert.equal(first.nowPlayingMessage, null);
+        assert.equal(nowPlayingManager.retryTimers.has(first.guildId), false);
+        assert.equal(nowPlayingManager.pendingUpdates.size, 0);
+    } finally {
+        release();
+    }
+});
+
+test('periodic refreshes only edit changed content on the same confirmed card', async (t) => {
+    let seconds = 10;
+    t.mock.method(queueManager, 'getCurrentTime', () => seconds);
+    let edits = 0;
+    const queue = createQueue('guild-unchanged', async () => { edits += 1; });
+    const refresh = async () => {
+        nowPlayingManager.scheduleUpdate(queue);
+        await flushUpdates();
+    };
+    for (let tick = 0; tick < 10; tick += 1) await refresh();
+    assert.equal(edits, 1);
+    seconds += 1;
+    await refresh();
+    queue.tracks.push(currentTrack('queued'));
+    await refresh();
+    queue.currentTrack!.thumbnail = 'https://example.org/cover.jpg';
+    await refresh();
+    await refresh();
+    assert.equal(edits, 4);
+
+    const replacement = { edit: async () => { edits += 1; } };
+    queue.nowPlayingMessage = replacement as never;
+    await refresh();
+    assert.equal(edits, 5);
+});
+
+test('a failed edit waits for retry_after and retries the latest state even if it matches the previous card', async (t) => {
+    t.mock.timers.enable({ apis: ['setTimeout'] });
+    t.mock.method(queueManager, 'getCurrentTime', () => 10);
+    const edits: string[] = [];
+    const queue = createQueue('guild-retry-latest', async ({ components }) => {
+        edits.push(components[0].components[0].content);
+        if (edits.length === 2) throw { status: 429, retry_after: 3 };
+    });
+    await nowPlayingManager.updateNowPlaying(queue);
+    queue.volume = 50;
+    nowPlayingManager.scheduleUpdate(queue);
+    await flushUpdates();
+    queue.volume = 100;
+    nowPlayingManager.scheduleUpdate(queue);
+    await nowPlayingManager.updateNowPlaying(queue);
+    t.mock.timers.tick(2_999);
+    await flushUpdates();
+    assert.equal(edits.length, 2);
+    t.mock.timers.tick(1);
+    await flushUpdates();
+    assert.equal(edits.length, 3);
+    assert.equal(edits[2], edits[0]);
+    assert.match(edits[1], /50%/);
+    assert.equal(nowPlayingManager.retryAttempts.has(queue.guildId), false);
+    await nowPlayingManager.updateNowPlaying(queue);
+    assert.equal(edits.length, 3);
+});
+
+test('a deleted Discord card is recreated once and the new send confirms its contents', async (t) => {
+    t.mock.method(queueManager, 'getCurrentTime', () => 10);
+    let edits = 0;
+    let sends = 0;
+    const queue = createQueue('guild-missing-message', async () => {
+        edits += 1;
+        if (edits === 2) throw { code: 10008 };
+    });
+    const replacement = { edit: async () => { edits += 1; } };
+    queue.textChannel.send = (async () => { sends += 1; return replacement; }) as never;
+    await nowPlayingManager.updateNowPlaying(queue);
+    queue.volume = 42;
+    await nowPlayingManager.updateNowPlaying(queue);
+    assert.equal(queue.nowPlayingMessage, replacement);
+    nowPlayingManager.scheduleUpdate(queue);
+    await flushUpdates();
+    assert.deepEqual({ sends, edits }, { sends: 1, edits: 2 });
+});
+
+test('a pause during the first send is displayed once and stable pause skips interval work', async (t) => {
+    const { config } = await import('../src/config.js');
+    t.mock.timers.enable({ apis: ['setInterval'] });
+    const getTime = t.mock.method(queueManager, 'getCurrentTime', () => 10);
+    let release!: () => void;
+    const gate = new Promise<void>(resolve => { release = resolve; });
+    const edits: string[] = [];
+    const queue = createQueue('guild-pause-during-send', async ({ components }) => {
+        edits.push(components[0].components[0].content);
+    });
+    const message = queue.nowPlayingMessage;
+    queue.nowPlayingMessage = null;
+    queue.textChannel.send = (async () => { await gate; return message; }) as never;
+    const creation = nowPlayingManager.onTrackStart(queue);
+    await flushUpdates();
+    queue.playback = 'paused';
+    queueManager.emit('trackPaused', queue);
+    release();
+    await creation;
+    await flushUpdates();
+    assert.equal(edits.length, 1);
+    assert.match(edits[0], /⏸️/);
+    const renders = getTime.mock.callCount();
+    t.mock.timers.tick(config.audio.updateInterval * 3);
+    await flushUpdates();
+    assert.equal(getTime.mock.callCount(), renders);
+    queue.playback = 'playing';
+    await nowPlayingManager.onTrackStart(queue);
+    assert.equal(edits.length, 2);
+    assert.match(edits[1], /▶️/);
+    nowPlayingManager.onTrackEnd(queue);
+});
+
+test('a replacement session does not inherit the previous retry delay', async (t) => {
+    t.mock.method(queueManager, 'getCurrentTime', () => 10);
+    const old = createQueue('guild-replaced-backoff', async () => { throw new Error('offline'); });
+    await nowPlayingManager.updateNowPlaying(old);
+    assert.equal(nowPlayingManager.retryTimers.has(old.guildId), true);
+    let edits = 0;
+    const replacement = createQueue(old.guildId, async () => { edits += 1; });
+    nowPlayingManager.scheduleUpdate(replacement);
+    await flushUpdates();
+    assert.equal(edits, 1);
+    assert.equal(nowPlayingManager.retryTimers.has(old.guildId), false);
+    assert.equal(nowPlayingManager.retryAttempts.has(old.guildId), false);
 });
 
 test('stop during slow message creation removes the late message and leaves no timer', async () => {
@@ -443,9 +640,20 @@ test('an old edit failure cannot clear or delete a newer track card', async () =
     assert.equal(queue.nowPlayingMessage, replacementMessage);
 });
 
-function makeStopButton(guildId: string, events: string[]) {
+function createGate() {
+    let resolve!: () => void;
+    const promise = new Promise<void>(finish => { resolve = finish; });
+    return { promise, resolve };
+}
+
+function makeButton(queue: GuildQueue, action: string, events: string[] = []) {
+    const { guildId } = queue;
+    const card = nowPlayingManager.createNowPlayingComponents(queue, 'fr')[0];
+    const button = card.components.at(-1).components.find((item: any) => item.custom_id.startsWith(action));
+    assert.ok(button, action);
     const interaction: Record<string, any> = {
-        customId: 'np_stop',
+        customId: button.custom_id,
+        message: { id: queue.nowPlayingMessage!.id },
         guildId,
         locale: 'fr',
         deferred: false,
@@ -482,7 +690,7 @@ async function verifyStopButtonOrder(stayConnected: boolean): Promise<void> {
             events.push('cleanup-end');
         }
     );
-    const interaction = makeStopButton(guildId, events);
+    const interaction = makeButton(queue, 'np_stop', events);
     const originalGetSettings = guildSettingsManager.getSettings;
     const originalStop = queueManager.stop;
     const originalDeleteQueue = queueManager.deleteQueue;
@@ -529,6 +737,26 @@ async function verifyStopButtonOrder(stayConnected: boolean): Promise<void> {
 
 test('Stop button defers, cleans once, then edits when the bot stays connected', async () => {
     await verifyStopButtonOrder(true);
+});
+
+test('a deferred Stop button preserves the newer play command and cancels the previous one', async t => {
+    const { PendingPlaybackCommand } = await import('../src/services/PendingPlaybackCommands.js');
+    const queue = createQueue('guild-order-stop', async () => undefined);
+    const button = makeButton(queue, 'np_stop');
+    const early = new PendingPlaybackCommand(queue.guildId, queue.voiceChannel.id);
+    const gate = createGate();
+    t.mock.method(button, 'deferReply', async () => { button.deferred = true; await gate.promise; });
+    t.mock.method(guildSettingsManager, 'getSettings', async () => ({
+        ...guildSettingsManager.getDefaults(queue.guildId), stayConnected: true,
+    }));
+    const stopping = nowPlayingManager.handleButtonInteraction(button);
+    const later = new PendingPlaybackCommand(queue.guildId, queue.voiceChannel.id);
+    t.after(() => { early.release(); later.release(); });
+    gate.resolve();
+    await stopping;
+    assert.equal(early.signal.aborted, true);
+    assert.equal(later.current, true);
+    assert.equal(queue.currentTrack, null);
 });
 
 test('Stop button defers, cleans once, then edits when the bot leaves voice', async () => {
@@ -599,3 +827,250 @@ test('/stop defers before locale/settings work and waits for slow Now Playing cl
         queueManager.stop = originalStop;
     }
 });
+
+test('Stop cannot destroy a replacement session while awaiting the final settings read', async (t) => {
+    const queue = createQueue('guild-stale-stop', async () => undefined);
+    const events: string[] = [];
+    const button = makeButton(queue, 'np_stop', events);
+    const gate = createGate();
+    let reads = 0;
+    t.mock.method(guildSettingsManager, 'isLocaleConfigured', async () => false);
+    t.mock.method(guildSettingsManager, 'getSettings', async () => {
+        if (++reads === 2) await gate.promise;
+        return { ...guildSettingsManager.getDefaults(queue.guildId), stayConnected: true };
+    });
+
+    const handling = nowPlayingManager.handleButtonInteraction(button);
+    await flushUpdates();
+    assert.equal(reads, 2);
+    const replacement = createQueue(queue.guildId, async () => undefined);
+    const track = replacement.currentTrack;
+    gate.resolve();
+    await handling;
+    assert.equal(queueManager.getQueue(queue.guildId), replacement);
+    assert.equal(replacement.currentTrack, track);
+    assert.deepEqual(events, ['defer', 'edit']);
+});
+
+for (const action of ['np_pause', 'np_resume', 'np_skip', 'np_stop']) {
+    test(`${action} rejects a changed command epoch during locale lookup`, async (t) => {
+        const queue = createQueue(`guild-epoch-${action}`, async () => undefined);
+        if (action === 'np_resume') queue.playback = 'paused';
+        let epoch = 5;
+        t.mock.method(queueManager, 'getCommandEpoch', () => epoch);
+        const mutation = t.mock.method(queueManager, action.slice(3), () => true);
+        const leave = t.mock.method(queueManager, 'deleteQueue', () => undefined);
+        const events: string[] = [];
+        const button = makeButton(queue, action, events);
+        const gate = createGate();
+        t.mock.method(guildSettingsManager, 'getSettings', async () => {
+            await gate.promise;
+            return guildSettingsManager.getDefaults(queue.guildId);
+        });
+        const handling = nowPlayingManager.handleButtonInteraction(button);
+        await flushUpdates();
+        epoch++;
+        gate.resolve();
+        await handling;
+        assert.equal(mutation.mock.callCount() + leave.mock.callCount(), 0);
+        assert.deepEqual(events, ['np_stop', 'np_resume'].includes(action) ? ['defer', 'edit'] : ['reply']);
+    });
+}
+
+test('Skip rejects another message, legacy controls and a second click on a repeated track', async (t) => {
+    const queue = createQueue('guild-repeat-skip', async () => undefined);
+    const button = makeButton(queue, 'np_skip');
+    const skip = t.mock.method(queueManager, 'skip', () => {
+        nowPlayingManager.onTrackEnd(queue);
+        // Even a replay of the exact same Track on the same message is a new occurrence.
+        return true;
+    });
+    await nowPlayingManager.handleButtonInteraction({ ...button, message: { id: 'old-card' } });
+    await nowPlayingManager.handleButtonInteraction({ ...button, customId: 'np_skip' });
+    await nowPlayingManager.handleButtonInteraction({ ...button, customId: `${button.customId}:unexpected` });
+    assert.equal(skip.mock.callCount(), 0);
+    await Promise.all([button, { ...button }].map(click => nowPlayingManager.handleButtonInteraction(click)));
+    assert.equal(skip.mock.callCount(), 1);
+    await nowPlayingManager.onTrackStart(queue);
+    const next = makeButton(queue, 'np_skip');
+    assert.notEqual(next.customId, button.customId);
+    await nowPlayingManager.handleButtonInteraction({ ...button });
+    assert.equal(skip.mock.callCount(), 1);
+    await nowPlayingManager.handleButtonInteraction(next);
+    assert.equal(skip.mock.callCount(), 2);
+});
+
+test('Pause acknowledges a replacement queue while both edit slots are busy and refreshes it later', async (t) => {
+    const gate = createGate();
+    const block = async () => gate.promise;
+    const first = createQueue('guild-slot-a', block);
+    const second = createQueue('guild-slot-b', block);
+    const edits: string[] = [];
+    const events: string[] = [];
+    t.mock.method(queueManager, 'pause', (guildId: string) => {
+        queueManager.getQueue(guildId).playback = 'paused';
+        return true;
+    });
+    try {
+        nowPlayingManager.scheduleUpdate(first);
+        nowPlayingManager.scheduleUpdate(second);
+        await flushUpdates();
+        assert.equal(nowPlayingManager.updatesInFlight, 2);
+        const replacement = createQueue(first.guildId, async ({ components }) => {
+            edits.push(components[0].components[0].content);
+        });
+        const handling = nowPlayingManager.handleButtonInteraction(makeButton(replacement, 'np_pause', events));
+        await flushUpdates();
+        assert.equal(replacement.playback, 'paused');
+        assert.equal(edits.length, 0);
+        assert.deepEqual(events, ['reply']);
+        gate.resolve();
+        await handling;
+        await flushUpdates();
+        assert.equal(edits.length, 1);
+        assert.match(edits[0], /⏸️/);
+    } finally {
+        gate.resolve();
+    }
+});
+
+for (const missing of [false, true]) {
+    test(`temporary send failure retries creation ${missing ? 'after 10008' : 'on track start'} and restores progress`, async (t) => {
+        const { config } = await import('../src/config.js');
+        t.mock.timers.enable({ apis: ['setTimeout', 'setInterval'] });
+        t.mock.method(queueManager, 'getCurrentTime', () => 10);
+        nowPlayingManager.retryJitterMs = 0;
+        const queue = createQueue(`guild-retry-send-${missing}`, async () => { throw { code: 10008 }; });
+        if (!missing) queue.nowPlayingMessage = null;
+        const edits: string[] = [];
+        const message = { edit: async ({ components }: any) => { edits.push(components[0].components[0].content); } };
+        let sends = 0;
+        queue.textChannel.send = (async () => {
+            if (++sends === 1) throw { status: 503 };
+            return message;
+        }) as never;
+        await nowPlayingManager.onTrackStart(queue);
+        assert.equal(nowPlayingManager.retryTimers.has(queue.guildId), true);
+        assert.equal(nowPlayingManager.updateIntervals.has(queue.guildId), false);
+        nowPlayingManager.scheduleUpdate(queue);
+        t.mock.timers.tick(999);
+        await flushUpdates();
+        assert.equal(sends, 1);
+        t.mock.timers.tick(1);
+        await flushUpdates();
+        assert.equal(sends, 2);
+        assert.equal(queue.nowPlayingMessage, message);
+        assert.equal(nowPlayingManager.retryAttempts.has(queue.guildId), false);
+        queue.volume = 43;
+        t.mock.timers.tick(config.audio.updateInterval);
+        await flushUpdates();
+        assert.equal(edits.length, 1);
+        assert.match(edits[0], /43%/);
+        nowPlayingManager.onTrackEnd(queue);
+    });
+}
+
+test('lyrics cleanup followed by card recreation restarts the progress interval', async (t) => {
+    const { config } = await import('../src/config.js');
+    t.mock.timers.enable({ apis: ['setInterval'] });
+    let seconds = 10;
+    t.mock.method(queueManager, 'getCurrentTime', () => seconds);
+    const queue = createQueue('guild-lyrics-progress', async () => undefined);
+    await nowPlayingManager.onTrackStart(queue);
+    await nowPlayingManager.deleteNowPlaying(queue);
+    const edits: string[] = [];
+    queue.textChannel.send = (async () => ({
+        edit: async ({ components }: any) => { edits.push(components[0].components[0].content); },
+    })) as never;
+    await nowPlayingManager.createOrUpdateNowPlaying(queue);
+    seconds = 25;
+    t.mock.timers.tick(config.audio.updateInterval);
+    await flushUpdates();
+    assert.equal(edits.length, 1);
+    assert.match(edits[0], /0:25/);
+    nowPlayingManager.onTrackEnd(queue);
+});
+
+test('a different track with the same video id invalidates Pause even before the next edit', async (t) => {
+    const queue = createQueue('guild-pause-replay', async () => undefined);
+    const button = makeButton(queue, 'np_pause');
+    const pause = t.mock.method(queueManager, 'pause', () => true);
+    queue.currentTrack = currentTrack(queue.guildId);
+    await nowPlayingManager.handleButtonInteraction(button);
+    assert.equal(pause.mock.callCount(), 0);
+});
+
+test('a replacement session with its own card takes over the progress interval', async (t) => {
+    const { config } = await import('../src/config.js');
+    t.mock.timers.enable({ apis: ['setInterval'] });
+    let seconds = 10;
+    t.mock.method(queueManager, 'getCurrentTime', () => seconds);
+    const first = createQueue('guild-existing-interval', async () => undefined);
+    await nowPlayingManager.onTrackStart(first);
+    let edits = 0;
+    const replacement = createQueue(first.guildId, async () => { edits++; });
+    await nowPlayingManager.onTrackStart(replacement);
+    await nowPlayingManager.deleteNowPlaying(first);
+    seconds = 15;
+    t.mock.timers.tick(config.audio.updateInterval);
+    await flushUpdates();
+    assert.equal(edits, 2);
+    nowPlayingManager.onTrackEnd(replacement);
+});
+
+test('repeated send failures stop after five retries and leave no progress timer', async (t) => {
+    t.mock.timers.enable({ apis: ['setTimeout'] });
+    nowPlayingManager.retryJitterMs = 0;
+    const queue = createQueue('guild-send-retry-cap', async () => undefined);
+    queue.nowPlayingMessage = null;
+    let sends = 0;
+    queue.textChannel.send = (async () => { sends++; throw { status: 503 }; }) as never;
+    await nowPlayingManager.onTrackStart(queue);
+    for (const delay of [1000, 2000, 4000, 8000, 16000, 30000]) {
+        t.mock.timers.tick(delay);
+        await flushUpdates();
+    }
+    assert.equal(sends, 6);
+    assert.equal(nowPlayingManager.retryTimers.has(queue.guildId), false);
+    assert.equal(nowPlayingManager.retryAttempts.has(queue.guildId), false);
+    assert.equal(nowPlayingManager.updateIntervals.has(queue.guildId), false);
+});
+
+for (const outcome of ['resumed', 'failed', 'replaced']) {
+    test(`Resume waits for the audio transition and rechecks its card (${outcome})`, async (t) => {
+        const gate = createGate();
+        const edits: string[] = [];
+        const queue = createQueue(`guild-resume-${outcome}`, async ({ components }) => {
+            edits.push(components[0].components[0].content);
+        });
+        queue.playback = 'paused';
+        const events: string[] = [];
+        const button = makeButton(queue, 'np_resume', events);
+        const reply = t.mock.method(button, 'editReply');
+        const resume = t.mock.method(queueManager, 'resume', async () => {
+            await gate.promise;
+            if (outcome === 'failed') return false;
+            queue.playback = 'playing';
+            return true;
+        });
+        const handling = nowPlayingManager.handleButtonInteraction(button);
+        await flushUpdates();
+        assert.equal(resume.mock.callCount(), 1);
+        assert.deepEqual(events, ['defer']);
+        assert.equal(edits.length, 0);
+        if (outcome === 'replaced') queue.currentTrack = currentTrack(queue.guildId);
+        gate.resolve();
+        await handling;
+        await flushUpdates();
+        assert.deepEqual(events, ['defer', 'edit']);
+        const content = reply.mock.calls[0].arguments[0].content;
+        if (outcome === 'resumed') {
+            assert.equal(content, '▶️');
+            assert.equal(edits.length, 1);
+            assert.match(edits[0], /▶️/);
+        } else {
+            assert.match(content, outcome === 'failed' ? /Impossible de reprendre/ : /sélection a changé/);
+            assert.equal(edits.length, 0);
+        }
+    });
+}

@@ -1,4 +1,6 @@
-import { SlashCommandBuilder, ChatInputCommandInteraction, GuildMember, MessageFlags, StageChannel, VoiceChannel } from 'discord.js';
+import { SlashCommandBuilder, ChatInputCommandInteraction, GuildMember, MessageFlags, TextChannel } from 'discord.js';
+import type { GuildQueue } from '../types/index.js';
+import { PendingPlaybackCommand, preferredVoiceChannel } from '../services/PendingPlaybackCommands.js';
 import { queueManager } from '../services/QueueManager.js';
 import { guildSettingsManager } from '../services/GuildSettingsManager.js';
 import { canJoinVoiceChannel } from '../utils/permissions.js';
@@ -21,6 +23,20 @@ export async function execute(interaction: ChatInputCommandInteraction): Promise
     }
 
     const member = interaction.member as GuildMember;
+    const command = new PendingPlaybackCommand(interaction.guildId, member.voice.channelId);
+    try {
+        await join(interaction, member, command);
+    } finally {
+        command.release();
+    }
+}
+
+async function join(interaction: ChatInputCommandInteraction, member: GuildMember, command: PendingPlaybackCommand) {
+    const { guildId } = command;
+    const voiceChannel = member.voice.channel;
+    const existingQueue = queueManager.getQueue(guildId);
+    const isCurrent = (expected: GuildQueue | undefined) =>
+        command.current && queueManager.getQueue(guildId) === expected;
     const locale = await getInteractionLocale(interaction);
     log.debug(`Commande join par ${member.user.tag}`);
 
@@ -28,32 +44,30 @@ export async function execute(interaction: ChatInputCommandInteraction): Promise
         return;
     }
 
-    const settings = await guildSettingsManager.getSettings(interaction.guildId!);
-    let targetChannel: VoiceChannel | StageChannel | null = null;
-
-    if (settings.preferredVoiceChannel) {
-        const preferredChannel = member.guild.channels.cache.get(settings.preferredVoiceChannel);
-        if (preferredChannel?.isVoiceBased()) {
-            targetChannel = preferredChannel as VoiceChannel | StageChannel;
-        } else {
-            log.warn(`Preferred channel ${settings.preferredVoiceChannel} introuvable ou invalide`);
-        }
+    const settings = await guildSettingsManager.getSettings(guildId);
+    const preferred = preferredVoiceChannel(member, settings.preferredVoiceChannel);
+    if (settings.preferredVoiceChannel && !preferred) {
+        log.warn(`Preferred channel ${settings.preferredVoiceChannel} introuvable ou invalide`);
     }
-
+    const targetChannel = preferred ?? voiceChannel;
     if (!targetChannel) {
-        if (!member.voice.channel) {
-            await replyEphemeral(interaction, t(locale, 'join.requirePreferredOrVoice'));
-            return;
-        }
-        targetChannel = member.voice.channel as VoiceChannel | StageChannel;
+        await replyEphemeral(interaction, t(locale, 'join.requirePreferredOrVoice'));
+        return;
     }
-
-    if (!(await canJoinVoiceChannel(targetChannel, interaction.guildId!))) {
+    command.targetId = targetChannel.id;
+    if (!(await canJoinVoiceChannel(targetChannel, guildId))) {
         await replyEphemeral(interaction, t(locale, 'error.voiceJoinDenied', { channel: `<#${targetChannel.id}>` }));
         return;
     }
 
-    const existingQueue = queueManager.getQueue(interaction.guildId!);
+    await interaction.deferReply({ flags: MessageFlags.Ephemeral });
+
+    // joinChannel peut remplacer une connexion. Revérifier la session après Discord.
+    if (!isCurrent(existingQueue) || (!preferred && member.voice.channelId !== targetChannel.id)) {
+        await replyEphemeral(interaction, t(locale, 'error.voiceJoinFailed'));
+        return;
+    }
+
     if (existingQueue?.isReconnecting) {
         await replyEphemeral(
             interaction,
@@ -67,43 +81,42 @@ export async function execute(interaction: ChatInputCommandInteraction): Promise
         return;
     }
 
-    await interaction.deferReply({
-        flags: MessageFlags.Ephemeral,
-    });
+    if (existingQueue && existingQueue.voiceChannel.id !== targetChannel.id) {
+        await replyEphemeral(interaction, t(locale, 'error.voiceJoinFailed'));
+        return;
+    }
 
-    const queue = queueManager.createQueue(
-        interaction.guildId!,
-        interaction.channel as any,
-        targetChannel
-    );
-
+    const queue = existingQueue ?? queueManager.createQueue(guildId, interaction.channel as TextChannel, targetChannel);
+    if (!existingQueue) command.bindQueue(queue);
+    let connection: GuildQueue['connection'] = null;
     try {
-        const connection = await queueManager.joinChannel(queue);
-        if (!connection) {
-            await interaction.editReply({
-                content: t(locale, 'error.voiceJoinFailed'),
-                allowedMentions: { parse: [] },
-            });
-            queueManager.deleteQueue(interaction.guildId!, true);
-            return;
-        }
+        connection = await queueManager.joinChannel(queue);
+    } catch (error) {
+        log.error('Erreur lors de la connexion:', error);
+    }
 
-        log.info(`Bot rejoint le canal: ${targetChannel.name}`);
+    const sameSession = isCurrent(queue);
+    // Ne nettoyer que la file créée ici, encore inutilisée, avant tout envoi Discord.
+    if (
+        !connection && !existingQueue && sameSession &&
+        queue.voiceChannel.id === targetChannel.id && !queue.connection &&
+        !queue.isReconnecting && !queue.shouldKeepConnection &&
+        queue.playback === 'idle' && !queue.currentTrack && queue.tracks.length === 0
+    ) {
+        // Cet échec de connexion ne doit pas annuler un /play concurrent.
+        queueManager.deleteQueue(guildId, false, { preserveRecovery: true });
+    }
+
+    const connected = connection && sameSession && queue.connection === connection;
+    try {
         await interaction.editReply({
-            content: t(locale, 'join.connected', { channel: `<#${targetChannel.id}>` }),
+            content: connected
+                ? t(locale, 'join.connected', { channel: `<#${queue.voiceChannel.id}>` })
+                : t(locale, 'error.voiceJoinFailed'),
             allowedMentions: { parse: [] },
         });
         scheduleDeleteReply(interaction);
     } catch (error) {
-        log.error('Erreur lors de la connexion:', error);
-        if (interaction.deferred || interaction.replied) {
-            await interaction.editReply({
-                content: t(locale, 'error.voiceJoinFailed'),
-                allowedMentions: { parse: [] },
-            });
-        } else {
-            await replyEphemeral(interaction, t(locale, 'error.voiceJoinFailed'));
-        }
-        queueManager.deleteQueue(interaction.guildId!, true);
+        log.warn('Impossible d’afficher le résultat de /join', error);
     }
 }

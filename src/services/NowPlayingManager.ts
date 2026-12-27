@@ -17,19 +17,34 @@ import { guildSettingsManager } from './GuildSettingsManager.js';
 import type { GuildQueue, Track } from '../types/index.js';
 import { safeContent } from '../utils/text.js';
 import { ensureCanUseBot, ensureSameVoiceChannel, replyEphemeral } from '../utils/commandHelpers.js';
+import { capturePlaybackControl } from './PendingPlaybackCommands.js';
 
 const log = logger.createModuleLogger('NowPlaying');
 
+type RenderRequest = 'createOrUpdate' | 'refresh';
+
+interface PendingUpdate {
+    request: RenderRequest;
+    done: Promise<void>;
+    resolve: () => void;
+}
+
 class NowPlayingManager {
     private updateIntervals: Map<string, NodeJS.Timeout> = new Map();
-    private pendingUpdates: Map<string, GuildQueue> = new Map();
-    private retryTimers: Map<string, NodeJS.Timeout> = new Map();
+    private pendingUpdates = new Map<GuildQueue, PendingUpdate>();
+    private retryTimers = new Map<string, { queue: GuildQueue; timer: NodeJS.Timeout; request: RenderRequest }>();
     private retryAttempts: Map<string, number> = new Map();
     private nowPlayingDeletes: Map<string, Promise<void>> = new Map();
     private renders = new WeakMap<GuildQueue, Promise<void>>();
-    private renderDirty = new WeakSet<GuildQueue>();
+    private controls = new WeakMap<GuildQueue, { token: string; track: Track; epoch: number }>();
+    private nextToken = 0;
+    private confirmedCards = new WeakMap<GuildQueue, {
+        message: NonNullable<GuildQueue['nowPlayingMessage']>;
+        components: string;
+    }>();
     private generations = new WeakMap<GuildQueue, number>();
     private updatesInFlight = 0;
+    private editingGuilds = new Set<string>();
     private readonly maxConcurrentUpdates = 2;
     private readonly maxRetryAttempts = 5;
     private readonly retryBaseDelayMs = 1_000;
@@ -58,9 +73,11 @@ class NowPlayingManager {
     private async onTrackStart(queue: GuildQueue): Promise<void> {
         log.debug(`Track start: ${queue.currentTrack?.title}`);
         const track = queue.currentTrack;
+        const message = queue.nowPlayingMessage;
         const generation = this.generations.get(queue) ?? 0;
         await this.createOrUpdateNowPlaying(queue);
-        if (track && this.isRenderCurrent(queue, generation, track) && queue.nowPlayingMessage) {
+        // New sends start their own interval, including retries and lyrics reposts.
+        if (message && queue.nowPlayingMessage === message && track && this.isRenderCurrent(queue, generation, track)) {
             this.startUpdateInterval(queue);
         }
     }
@@ -78,7 +95,9 @@ class NowPlayingManager {
 
     private invalidateRender(queue: GuildQueue): void {
         this.generations.set(queue, (this.generations.get(queue) ?? 0) + 1);
-        this.renderDirty.delete(queue);
+        this.cancelPendingUpdate(queue);
+        this.confirmedCards.delete(queue);
+        this.controls.delete(queue);
     }
 
     private stopQueueUpdates(queue: GuildQueue): void {
@@ -86,82 +105,137 @@ class NowPlayingManager {
         if (!activeQueue || activeQueue === queue) this.stopUpdateInterval(queue.guildId);
     }
 
-    async createOrUpdateNowPlaying(queue: GuildQueue): Promise<void> {
-        if (!queue.currentTrack || queue.playback === 'stopping' || queueManager.getQueue(queue.guildId) !== queue) return;
-        const pending = this.renders.get(queue);
-        if (pending) {
-            this.renderDirty.add(queue);
-            return pending;
-        }
-        const work = Promise.resolve().then(async () => {
-            do {
-                this.renderDirty.delete(queue);
-                await this.renderNowPlaying(queue, this.generations.get(queue) ?? 0);
-            } while (this.renderDirty.has(queue) && !this.retryTimers.has(queue.guildId) &&
-                queueManager.getQueue(queue.guildId) === queue && queue.currentTrack && queue.playback !== 'stopping');
-        });
-        this.renders.set(queue, work);
-        try { await work; }
-        finally { this.renders.delete(queue); this.renderDirty.delete(queue); }
+    createOrUpdateNowPlaying(queue: GuildQueue): Promise<void> {
+        return this.requestRender(queue, 'createOrUpdate');
     }
 
-    private async renderNowPlaying(queue: GuildQueue, generation: number): Promise<void> {
+    async updateNowPlaying(queue: GuildQueue): Promise<void> {
+        // A pause during the initial send must refresh the card once it exists.
+        if (!queue.nowPlayingMessage && !this.renders.has(queue)) return;
+        await this.requestRender(queue, 'refresh');
+    }
+
+    private async requestRender(queue: GuildQueue, request: RenderRequest): Promise<void> {
+        if (!queue.currentTrack || queue.playback === 'stopping' || queueManager.getQueue(queue.guildId) !== queue) return;
+        const retry = this.retryTimers.get(queue.guildId);
+        if (retry?.queue === queue) {
+            if (request === 'createOrUpdate') retry.request = request;
+            return;
+        }
+        if (retry) this.clearRetryState(queue.guildId);
+
+        const pending = this.pendingUpdates.get(queue);
+        if (pending) {
+            if (request === 'createOrUpdate') pending.request = request;
+            return pending.done;
+        }
+
+        let resolve!: () => void;
+        const done = new Promise<void>(finish => { resolve = finish; });
+        this.pendingUpdates.set(queue, { request, done, resolve });
+        this.pumpUpdates();
+        return done;
+    }
+
+    private cancelPendingUpdate(queue: GuildQueue): void {
+        const pending = this.pendingUpdates.get(queue);
+        this.pendingUpdates.delete(queue);
+        pending?.resolve();
+    }
+
+    private scheduleUpdate(queue: GuildQueue): void {
+        void this.updateNowPlaying(queue);
+    }
+
+    private pumpUpdates(): void {
+        for (const [queue, pending] of this.pendingUpdates) {
+            if (this.updatesInFlight >= this.maxConcurrentUpdates) break;
+            const { guildId } = queue;
+            if (queueManager.getQueue(guildId) !== queue) {
+                this.cancelPendingUpdate(queue);
+                continue;
+            }
+            // An obsolete send may finish alongside a replacement session, but edits
+            // for the same guild never overlap. Leave busy queues in FIFO order.
+            const editing = !!queue.nowPlayingMessage;
+            if (this.renders.has(queue) || (editing && this.editingGuilds.has(guildId))) continue;
+            this.pendingUpdates.delete(queue);
+            this.renders.set(queue, pending.done);
+            this.updatesInFlight++;
+            if (editing) this.editingGuilds.add(guildId);
+            const generation = this.generations.get(queue) ?? 0;
+            void this.renderNowPlaying(queue, generation, pending.request).finally(() => {
+                if (editing) this.editingGuilds.delete(guildId);
+                this.updatesInFlight--;
+                this.renders.delete(queue);
+                pending.resolve();
+                this.pumpUpdates();
+            });
+        }
+    }
+
+    private async renderNowPlaying(queue: GuildQueue, generation: number, request: RenderRequest): Promise<void> {
         const track = queue.currentTrack;
         if (!track || !this.isRenderCurrent(queue, generation, track)) {
             log.trace('Pas de track actuel, skip');
             return;
         }
 
-        let messageAtStart = queue.nowPlayingMessage;
+        const messageAtStart = queue.nowPlayingMessage;
+        if (!messageAtStart && request === 'refresh') return;
+        const isCurrent = () => queue.nowPlayingMessage === messageAtStart &&
+            this.isRenderCurrent(queue, generation, track);
         try {
             const locale = await resolveLocale(queue.guildId);
-            if (!this.isRenderCurrent(queue, generation, track)) return;
+            if (!isCurrent()) return;
             const components = this.createNowPlayingComponents(queue, locale);
-            messageAtStart = queue.nowPlayingMessage;
-            if (messageAtStart) {
+            const serialized = JSON.stringify(components);
+            let message = messageAtStart;
+            if (message) {
+                const confirmed = this.confirmedCards.get(queue);
+                if (request === 'refresh' && confirmed?.message === message && confirmed.components === serialized) {
+                    return;
+                }
                 log.trace('Mise a jour du message Now Playing existant');
-                await messageAtStart.edit({
+                await message.edit({
                     embeds: [],
                     components,
                     flags: MessageFlags.IsComponentsV2,
                     allowedMentions: { parse: [] },
                 });
+                if (!isCurrent()) return;
             } else {
                 log.debug('Creation d\'un nouveau message Now Playing');
-                const message = await queue.textChannel.send({
+                message = await queue.textChannel.send({
                     components,
                     flags: MessageFlags.IsComponentsV2,
                     allowedMentions: { parse: [] },
                 });
-                if (!this.isRenderCurrent(queue, generation, track)) {
+                if (!isCurrent()) {
                     await message.delete().catch(() => undefined);
                     return;
                 }
                 queue.nowPlayingMessage = message;
+                this.startUpdateInterval(queue);
                 log.info('Message Now Playing cree');
             }
-            if (this.isRenderCurrent(queue, generation, track)) this.clearRetryState(queue.guildId);
+            this.confirmedCards.set(queue, { message, components: serialized });
+            this.clearRetryState(queue.guildId);
         } catch (error) {
-            if (!this.isRenderCurrent(queue, generation, track)) return;
+            if (!isCurrent()) return;
+            this.confirmedCards.delete(queue);
             log.error('Erreur lors de la mise a jour:', error);
-            if (this.getDiscordErrorCode(error) === '10008' && messageAtStart && queue.nowPlayingMessage === messageAtStart) {
+            if (this.getDiscordErrorCode(error) === '10008' && messageAtStart) {
                 queue.nowPlayingMessage = null;
-                this.renderDirty.add(queue);
-                return;
+                this.clearUpdateInterval(queue.guildId);
+                return this.renderNowPlaying(queue, generation, 'createOrUpdate');
             }
             if (this.isPermanentDiscordError(error)) {
                 this.abandonNowPlayingUpdates(queue, error);
                 return;
             }
-            if (queue.nowPlayingMessage) {
-                this.scheduleRetry(queue, error);
-            }
+            this.scheduleRetry(queue, error, request);
         }
-    }
-
-    async updateNowPlaying(queue: GuildQueue): Promise<void> {
-        if (!queue.nowPlayingMessage || !queue.currentTrack) return;
-        await this.createOrUpdateNowPlaying(queue);
     }
 
     async deleteNowPlaying(queue: GuildQueue): Promise<void> {
@@ -268,32 +342,40 @@ class NowPlayingManager {
     }
 
     private createButtons(queue: GuildQueue, locale: 'en' | 'fr'): ActionRowBuilder<ButtonBuilder> {
+        const epoch = queueManager.getCommandEpoch(queue.guildId);
+        const track = queue.currentTrack!;
+        let controls = this.controls.get(queue);
+        if (!controls || controls.track !== track || controls.epoch !== epoch) {
+            controls = { token: String(++this.nextToken), track, epoch };
+            this.controls.set(queue, controls);
+        }
+        const id = (action: string) => `np_${action}:${controls.token}`;
         const playPauseButton = new ButtonBuilder()
-            .setCustomId(queue.playback === 'paused' ? 'np_resume' : 'np_pause')
+            .setCustomId(id(queue.playback === 'paused' ? 'resume' : 'pause'))
             .setEmoji(queue.playback === 'paused' ? '▶️' : '⏸️')
             .setLabel(queue.playback === 'paused' ? t(locale, 'nowPlaying.button.resume') : t(locale, 'nowPlaying.button.pause'))
             .setStyle(queue.playback === 'paused' ? ButtonStyle.Success : ButtonStyle.Secondary);
 
         const skipButton = new ButtonBuilder()
-            .setCustomId('np_skip')
+            .setCustomId(id('skip'))
             .setEmoji('⏭️')
             .setLabel(t(locale, 'nowPlaying.button.skip'))
             .setStyle(ButtonStyle.Primary);
 
         const queueButton = new ButtonBuilder()
-            .setCustomId('np_queue')
+            .setCustomId(id('queue'))
             .setEmoji('📋')
             .setLabel(t(locale, 'nowPlaying.button.queue'))
             .setStyle(ButtonStyle.Secondary);
 
         const lyricsButton = new ButtonBuilder()
-            .setCustomId('np_lyrics')
+            .setCustomId(id('lyrics'))
             .setEmoji('🎤')
             .setLabel(t(locale, 'nowPlaying.button.lyrics'))
             .setStyle(ButtonStyle.Secondary);
 
         const stopButton = new ButtonBuilder()
-            .setCustomId('np_stop')
+            .setCustomId(id('stop'))
             .setEmoji('⏹️')
             .setLabel(t(locale, 'nowPlaying.button.stop'))
             .setStyle(ButtonStyle.Danger);
@@ -371,47 +453,21 @@ class NowPlayingManager {
         this.updateIntervals.set(queue.guildId, interval);
     }
 
-    private stopUpdateInterval(guildId: string): void {
+    private clearUpdateInterval(guildId: string): void {
         const interval = this.updateIntervals.get(guildId);
         if (interval) {
             log.debug('Arret de l\'intervalle de mise a jour');
             clearInterval(interval);
             this.updateIntervals.delete(guildId);
         }
-        this.pendingUpdates.delete(guildId);
+    }
+
+    private stopUpdateInterval(guildId: string): void {
+        this.clearUpdateInterval(guildId);
         this.clearRetryState(guildId);
     }
 
-    private scheduleUpdate(queue: GuildQueue, allowRetryDispatch = false): void {
-        if (queueManager.getQueue(queue.guildId) !== queue) {
-            return;
-        }
-        if (this.retryTimers.has(queue.guildId) && !allowRetryDispatch) {
-            log.trace(`Mise à jour périodique ignorée pendant le backoff: ${queue.guildId}`);
-            return;
-        }
-        this.pendingUpdates.set(queue.guildId, queue);
-        this.pumpUpdates();
-    }
-
-    private pumpUpdates(): void {
-        while (this.updatesInFlight < this.maxConcurrentUpdates && this.pendingUpdates.size > 0) {
-            const next = this.pendingUpdates.entries().next().value as [string, GuildQueue] | undefined;
-            if (!next) return;
-            const [guildId, queue] = next;
-            this.pendingUpdates.delete(guildId);
-            if (this.retryTimers.has(guildId) || queueManager.getQueue(guildId) !== queue) {
-                continue;
-            }
-            this.updatesInFlight += 1;
-            void this.updateNowPlaying(queue).finally(() => {
-                this.updatesInFlight -= 1;
-                this.pumpUpdates();
-            });
-        }
-    }
-
-    private scheduleRetry(queue: GuildQueue, error: unknown): void {
+    private scheduleRetry(queue: GuildQueue, error: unknown, request: RenderRequest = 'refresh'): void {
         if (this.retryTimers.has(queue.guildId) || queueManager.getQueue(queue.guildId) !== queue) {
             return;
         }
@@ -428,7 +484,8 @@ class NowPlayingManager {
 
         const attempt = previousAttempts + 1;
         this.retryAttempts.set(queue.guildId, attempt);
-        this.pendingUpdates.delete(queue.guildId);
+        if (this.pendingUpdates.get(queue)?.request === 'createOrUpdate') request = 'createOrUpdate';
+        this.cancelPendingUpdate(queue);
         const retryAfterSeconds = Number((error as { retry_after?: unknown })?.retry_after);
         const retryAfterMs = Number.isFinite(retryAfterSeconds) ? retryAfterSeconds * 1000 : 0;
         const exponentialMs = Math.min(this.retryMaxDelayMs, this.retryBaseDelayMs * 2 ** (attempt - 1));
@@ -440,13 +497,17 @@ class NowPlayingManager {
             attempt,
         });
         const timer = setTimeout(() => {
+            const retry = this.retryTimers.get(queue.guildId);
+            if (retry?.timer !== timer) return;
             this.retryTimers.delete(queue.guildId);
             if (queueManager.getQueue(queue.guildId) === queue) {
-                this.scheduleUpdate(queue, true);
+                void this.requestRender(queue, retry.request);
+            } else {
+                this.retryAttempts.delete(queue.guildId);
             }
         }, delayMs);
         timer.unref?.();
-        this.retryTimers.set(queue.guildId, timer);
+        this.retryTimers.set(queue.guildId, { queue, timer, request });
     }
 
     private getDiscordErrorCode(error: unknown): string | null {
@@ -472,7 +533,7 @@ class NowPlayingManager {
     private clearRetryState(guildId: string): void {
         const retryTimer = this.retryTimers.get(guildId);
         if (retryTimer) {
-            clearTimeout(retryTimer);
+            clearTimeout(retryTimer.timer);
             this.retryTimers.delete(guildId);
         }
         this.retryAttempts.delete(guildId);
@@ -484,7 +545,7 @@ class NowPlayingManager {
             code: this.getDiscordErrorCode(error),
         });
         queue.nowPlayingMessage = null;
-        this.pendingUpdates.delete(queue.guildId);
+        this.invalidateRender(queue);
         this.stopUpdateInterval(queue.guildId);
     }
 
@@ -496,110 +557,102 @@ class NowPlayingManager {
             return;
         }
 
-        if (interaction.customId === 'np_stop') {
+        const [action] = interaction.customId.split(':');
+        const queue = queueManager.getQueue(guildId);
+        const controls = queue && this.controls.get(queue);
+        const message = queue?.nowPlayingMessage;
+        const member = interaction.member as GuildMember;
+        const stop = action === 'np_stop' && queue && member?.voice ? capturePlaybackControl(guildId, member) : null;
+        if (action === 'np_stop' || action === 'np_resume') {
             await interaction.deferReply({ flags: MessageFlags.Ephemeral });
         }
 
         const locale = await resolveLocale(guildId, interaction.locale);
-        const queue = queueManager.getQueue(guildId);
         if (!queue) {
             await replyEphemeral(interaction, t(locale, 'queue.noQueue'));
             return;
         }
 
-        const member = interaction.member as GuildMember;
+        if (!message?.id || message.id !== interaction.message.id || !controls ||
+            interaction.customId !== `${action}:${controls.token}`) {
+            await replyEphemeral(interaction, t(locale, 'queue.staleView'));
+            return;
+        }
+
         if (!(await ensureCanUseBot(interaction, member))) {
             return;
         }
 
-        const requiresSameVoiceChannel = ['np_pause', 'np_resume', 'np_skip', 'np_stop'].includes(interaction.customId);
+        const requiresSameVoiceChannel = ['np_pause', 'np_resume', 'np_skip', 'np_stop'].includes(action);
         if (requiresSameVoiceChannel && !(await ensureSameVoiceChannel(interaction, member, queue.voiceChannel.id))) {
             return;
         }
 
-        switch (interaction.customId) {
+        const settings = action === 'np_stop' ? await guildSettingsManager.getSettings(guildId) : null;
+
+        // No await between validating the card and mutating the player. A track
+        // can repeat on the same message, even with the very same Track object.
+        const isCurrent = () => queueManager.getQueue(guildId) === queue &&
+            queueManager.getCommandEpoch(guildId) === controls.epoch && this.controls.get(queue) === controls &&
+            queue.nowPlayingMessage === message && queue.currentTrack === controls.track && queue.playback !== 'stopping';
+        if (!isCurrent() ||
+            (action === 'np_pause' && queue.playback !== 'playing') ||
+            (action === 'np_resume' && queue.playback !== 'paused')) {
+            await replyEphemeral(interaction, t(locale, 'queue.staleView'));
+            return;
+        }
+
+        switch (action) {
             case 'np_pause':
                 log.info('Pause via bouton');
                 queueManager.pause(guildId);
-                await this.updateNowPlaying(queue);
-                await interaction.reply({
-                    content: '⏸️',
-                    flags: MessageFlags.Ephemeral,
-                    allowedMentions: { parse: [] },
-                });
-                this.deleteEphemeralAfterDelay(interaction);
+                this.scheduleUpdate(queue);
+                await replyEphemeral(interaction, '⏸️');
                 break;
 
-            case 'np_resume':
+            case 'np_resume': {
                 log.info('Resume via bouton');
-                queueManager.resume(guildId);
-                await this.updateNowPlaying(queue);
-                await interaction.reply({
-                    content: '▶️',
-                    flags: MessageFlags.Ephemeral,
-                    allowedMentions: { parse: [] },
-                });
-                this.deleteEphemeralAfterDelay(interaction);
+                const resumed = await queueManager.resume(guildId);
+                if (!isCurrent()) {
+                    await replyEphemeral(interaction, t(locale, 'queue.staleView'));
+                } else if (!resumed) {
+                    await replyEphemeral(interaction, t(locale, 'resume.failed'));
+                } else {
+                    this.scheduleUpdate(queue);
+                    await replyEphemeral(interaction, '▶️');
+                }
                 break;
+            }
 
             case 'np_skip':
-                log.info(`Skip via bouton: ${queue.currentTrack?.title}`);
-                queueManager.skip(guildId);
-                await interaction.reply({
-                    content: '⏭️',
-                    flags: MessageFlags.Ephemeral,
-                    allowedMentions: { parse: [] },
-                });
-                this.deleteEphemeralAfterDelay(interaction);
+                log.info('Skip via bouton');
+                if (queueManager.skip(guildId) && this.controls.get(queue) === controls) {
+                    this.controls.delete(queue);
+                }
+                await replyEphemeral(interaction, '⏭️');
                 break;
 
-            case 'np_stop':
+            case 'np_stop': {
                 log.info('Stop via bouton');
-                {
-                    const settings = await guildSettingsManager.getSettings(guildId);
-                    const shouldStay = settings.stayConnected || settings.stayConnectedAlways;
-                    if (shouldStay) {
-                        queueManager.stop(guildId);
-                    } else {
-                        queueManager.deleteQueue(guildId, true);
-                    }
-                    await this.deleteNowPlaying(queue);
+                const result = settings && stop?.(settings.stayConnected || settings.stayConnectedAlways,
+                    settings.preferredVoiceChannel);
+                if (!result?.queue) {
+                    await replyEphemeral(interaction, t(locale, result?.cancelled ? 'play.pendingCancelled' : 'queue.staleView'));
+                    return;
                 }
-                await interaction.editReply({
-                    content: '⏹️',
-                    allowedMentions: { parse: [] },
-                });
-                this.deleteEphemeralAfterDelay(interaction);
+                await this.deleteNowPlaying(queue);
+                await replyEphemeral(interaction, '⏹️');
                 break;
+            }
 
             case 'np_queue':
                 await queueViewManager.show(interaction);
                 break;
 
             case 'np_lyrics':
-                if (!queue.currentTrack) {
-                    await interaction.reply({
-                        content: t(locale, 'lyrics.noTrack'),
-                        flags: MessageFlags.Ephemeral,
-                        allowedMentions: { parse: [] },
-                    });
-                    this.deleteEphemeralAfterDelay(interaction);
-                    break;
-                }
-                await sendLyrics(interaction, buildTrackLyricsQuery(queue.currentTrack), queue);
+                await sendLyrics(interaction, buildTrackLyricsQuery(controls.track), queue);
                 break;
         }
-    }
-
-    private async deleteEphemeralAfterDelay(interaction: ButtonInteraction): Promise<void> {
-        const delayMs = Math.max(1, config.audio.ephemeralInfoDeleteDelay);
-        setTimeout(async () => {
-            try {
-                await interaction.deleteReply();
-            } catch {
-                // Ignore
-            }
-        }, delayMs);
     }
 }
 

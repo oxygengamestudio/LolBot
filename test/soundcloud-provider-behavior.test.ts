@@ -60,6 +60,8 @@ before(async () => {
 after(async () => {
     await mediaCacheManager.ready;
     await mediaCacheManager.manifestWrite;
+    const { incidentJournal } = await import('../src/services/IncidentJournal.js');
+    await incidentJournal.flush();
     await rm(testDataDir, { recursive: true, force: true });
 });
 

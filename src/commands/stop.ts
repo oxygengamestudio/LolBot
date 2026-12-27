@@ -1,9 +1,9 @@
 import { SlashCommandBuilder, ChatInputCommandInteraction, GuildMember, MessageFlags } from 'discord.js';
-import { queueManager } from '../services/QueueManager.js';
+import { capturePlaybackControl } from '../services/PendingPlaybackCommands.js';
 import { guildSettingsManager } from '../services/GuildSettingsManager.js';
 import { nowPlayingManager } from '../services/NowPlayingManager.js';
 import { commandDescriptionLocalizations, t } from '../utils/i18n.js';
-import { deleteEphemeralAfterDelay, ensureCanUseBot, ensureSameVoiceChannel, ensureVoiceMembership, getInteractionLocale, replyEphemeral } from '../utils/commandHelpers.js';
+import { ensureCanUseBot, ensureVoiceMembership, getInteractionLocale, replyEphemeral } from '../utils/commandHelpers.js';
 import { logger } from '../utils/Logger.js';
 
 const log = logger.createModuleLogger('StopCmd');
@@ -20,8 +20,10 @@ export async function execute(interaction: ChatInputCommandInteraction): Promise
         return;
     }
 
-    await interaction.deferReply({ flags: MessageFlags.Ephemeral });
+    const guildId = interaction.guildId;
     const member = interaction.member as GuildMember;
+    const applyControl = capturePlaybackControl(guildId, member);
+    await interaction.deferReply({ flags: MessageFlags.Ephemeral });
     const locale = await getInteractionLocale(interaction);
 
     log.debug(`Commande stop par ${member.user.tag}`);
@@ -29,28 +31,15 @@ export async function execute(interaction: ChatInputCommandInteraction): Promise
     if (!(await ensureCanUseBot(interaction, member))) return;
     if (!(await ensureVoiceMembership(interaction, member))) return;
 
-    const queue = queueManager.getQueue(interaction.guildId!);
-    if (!queue) {
-        await replyEphemeral(interaction, `❌ ${t(locale, 'error.noQueue')}`);
-        return;
-    }
-    if (!(await ensureSameVoiceChannel(interaction, member, queue.voiceChannel.id))) return;
-
-    const settings = await guildSettingsManager.getSettings(interaction.guildId!);
+    const settings = await guildSettingsManager.getSettings(guildId);
     const shouldStay = settings.stayConnected || settings.stayConnectedAlways;
-
-    if (shouldStay) {
-        log.info('Arrêt de la lecture (bot reste connecté)');
-        queueManager.stop(interaction.guildId!);
-        await nowPlayingManager.deleteNowPlaying(queue);
-        await interaction.editReply({ content: `⏹️ ${t(locale, 'stop.stay')}`, allowedMentions: { parse: [] } });
-        deleteEphemeralAfterDelay(interaction);
+    const result = applyControl(shouldStay, settings.preferredVoiceChannel);
+    if (!result.queue) {
+        const content = result.cancelled ? `⏹️ ${t(locale, 'play.pendingCancelled')}`
+            : `❌ ${t(locale, result.error ?? 'error.noQueue')}`;
+        await replyEphemeral(interaction, content);
         return;
     }
-
-    log.info('Arrêt de la lecture et déconnexion');
-    queueManager.deleteQueue(interaction.guildId!, true);
-    await nowPlayingManager.deleteNowPlaying(queue);
-    await interaction.editReply({ content: `⏹️ ${t(locale, 'stop.leave')}`, allowedMentions: { parse: [] } });
-    deleteEphemeralAfterDelay(interaction);
+    await nowPlayingManager.deleteNowPlaying(result.queue);
+    await replyEphemeral(interaction, `⏹️ ${t(locale, shouldStay ? 'stop.stay' : 'stop.leave')}`);
 }

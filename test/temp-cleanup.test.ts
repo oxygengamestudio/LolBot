@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { existsSync } from 'node:fs';
-import { mkdir, writeFile } from 'node:fs/promises';
+import { mkdir, utimes, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { test } from 'node:test';
 
@@ -45,4 +45,59 @@ test('ending a guild session wipes its temp folder and its in-memory playback st
     assert.equal(wrapper.unreliableDirectStreams.has(`${guildId}:track`), false);
     assert.equal(wrapper.unreliableDirectStreams.has('other-guild:track'), true, 'les autres guildes ne sont pas touchées');
     wrapper.unreliableDirectStreams.clear();
+});
+
+test('a late startup sweep and the periodic sweep both skip active run directories', async () => {
+    const { audioWrapper } = await import('../src/audio/AudioWrapper.js');
+    const guildId = 'guild-temp-active';
+    const runDir = await (audioWrapper as any).createRunDirectory(guildId);
+    await utimes(runDir, 1, 1);
+    await audioWrapper.cleanupAllStaleTemp(0);
+    await audioWrapper.cleanupAllStaleTemp();
+    assert.equal(existsSync(runDir), true);
+    await audioWrapper.cleanupGuildTemp(guildId);
+    assert.equal(existsSync(runDir), false);
+});
+
+test('a delayed guild cleanup only removes files and playback state from the stopped session', async (t) => {
+    const { audioWrapper } = await import('../src/audio/AudioWrapper.js');
+    const wrapper = audioWrapper as any;
+    const guildId = 'guild-temp-restart';
+    const key = `${guildId}:same`;
+    const oldRun = await wrapper.createRunDirectory(guildId);
+    await writeFile(join(oldRun, 'old.part'), 'old');
+    const started = Promise.withResolvers<void>();
+    const closed = Promise.withResolvers<void>();
+    t.mock.method(wrapper, 'fetchDirectStreamUrl', async () => {
+        started.resolve();
+        await closed.promise;
+        return { url: 'https://example.invalid/old', ytdlpErrors: '' };
+    });
+    const oldWarmup = audioWrapper.warmTrack(guildId, { id: 'same', title: 'old', url: 'https://example.invalid/old' });
+    await started.promise;
+
+    // QueueManager cancels the warmups separately before starting background cleanup.
+    const cancellation = audioWrapper.cancelGuildWarmups(guildId);
+    const cleanup = audioWrapper.cleanupGuildTemp(guildId);
+    const newRun = await wrapper.createRunDirectory(guildId);
+    const newFile = join(newRun, 'new.part');
+    await writeFile(newFile, 'new');
+    const entry = { guildId, trackId: 'same', streamUrl: 'https://example.invalid/new', timestamp: Date.now() };
+    wrapper.cache.set(key, entry);
+    wrapper.warmTracks.set(key, { warmedAt: Date.now(), expiresAt: Date.now() + 60_000 });
+    wrapper.crossfadeSecondsByGuild.set(guildId, 7);
+    wrapper.lastSourceModeByGuild.set(guildId, 'direct');
+    audioWrapper.markDirectStreamUnreliable(guildId, 'same');
+
+    closed.resolve();
+    await Promise.all([oldWarmup, cancellation, cleanup]);
+    assert.equal(existsSync(oldRun), false);
+    assert.equal(existsSync(newFile), true);
+    assert.equal(wrapper.cache.get(key), entry);
+    assert.equal(audioWrapper.isTrackWarm(guildId, 'same'), true);
+    assert.equal(wrapper.crossfadeSecondsByGuild.get(guildId), 7);
+    assert.equal(audioWrapper.getLastSourceMode(guildId), 'direct');
+    assert.equal(wrapper.unreliableDirectStreams.has(key), true);
+    await audioWrapper.cleanupGuildTemp(guildId);
+    assert.equal(existsSync(newRun), false);
 });

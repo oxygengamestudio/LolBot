@@ -1,7 +1,6 @@
 ﻿import {
     Client,
     GatewayIntentBits,
-    ActivityType,
     Events,
     Collection,
     ButtonInteraction,
@@ -19,6 +18,8 @@ import dns from 'node:dns';
 import { config } from './config.js';
 import { commands } from './commands/index.js';
 import { queueManager } from './services/QueueManager.js';
+import { incidentJournal } from './services/IncidentJournal.js';
+import { startPresence } from './services/Presence.js';
 import { nowPlayingManager } from './services/NowPlayingManager.js';
 import { queueRecoveryManager } from './services/QueueRecoveryManager.js';
 import { queueViewManager } from './services/QueueViewManager.js';
@@ -203,6 +204,9 @@ try {
     process.exit(1);
 }
 
+// Purger les anciens incidents seulement après acquisition du verrou de cette instance.
+void incidentJournal.flush();
+
 // Créer le client Discord avec tous les intents nécessaires
 const client = new Client({
     intents: [
@@ -244,20 +248,7 @@ if (!isSupportedNodeRuntime(process.version)) {
     }
 }
 
-// Status amusants pour quand le bot n'écoute rien
-const idleStatuses = [
-    { name: '\u{1F3B5} En attente d\'une musique...', type: ActivityType.Custom },
-    { name: '\u{1F3A7} Pr\u00eat \u00e0 jouer!', type: ActivityType.Custom },
-    { name: '\u{1F3B6} /play pour d\u00e9marrer', type: ActivityType.Listening },
-    { name: '\u{1F3A4} Le silence est d\'or...', type: ActivityType.Custom },
-    { name: '\u{1F3B9} Mes touches sont pr\u00eates', type: ActivityType.Custom },
-    { name: '\u{1F941} Tic tac, tic tac...', type: ActivityType.Custom },
-    { name: '\u{1F3B8} Rock\'n\'roll?', type: ActivityType.Custom },
-    { name: '\u{1F3BA} Tut tut tuuuut!', type: ActivityType.Custom },
-];
-
-let currentStatusIndex = 0;
-let idleStatusInterval: NodeJS.Timeout | null = null;
+let stopPresence: (() => void) | undefined;
 let isShuttingDown = false;
 
 // Collection des commandes
@@ -287,20 +278,9 @@ client.once(Events.ClientReady, async (readyClient) => {
     await registerCommands();
     await queueRecoveryManager.start(client);
 
-    // Définir le status initial
-    updateIdleStatus();
-
-    // Changer le status toutes les 30 secondes quand inactif
-    if (idleStatusInterval) {
-        clearInterval(idleStatusInterval);
+    if (!isShuttingDown) {
+        stopPresence = startPresence(queueManager, activity => readyClient.user.setActivity(activity));
     }
-
-    idleStatusInterval = setInterval(() => {
-        const activeQueues = queueManager.getAllQueues();
-        if (activeQueues.size === 0) {
-            updateIdleStatus();
-        }
-    }, 30_000);
 });
 
 // Événement: Interaction (commandes slash, boutons, autocomplete)
@@ -390,7 +370,7 @@ client.on(Events.InteractionCreate, async (interaction) => {
 
         // Commandes slash
         if (interaction.isChatInputCommand()) {
-            log.info(`Commande: /${interaction.commandName} par ${interaction.user.tag}`);
+            log.info(`Commande /${interaction.commandName}`);
             const command = commandsMap.get(interaction.commandName);
             if (!command) {
                 log.error(`Commande non trouvée: ${interaction.commandName}`);
@@ -451,17 +431,6 @@ client.on(Events.VoiceStateUpdate, (oldState, newState) => {
     queueManager.handleVoiceStateChange(oldState, newState);
 });
 
-// Mettre à jour le status quand une musique joue
-queueManager.on('trackStart', (queue) => {
-    if (queue.currentTrack) {
-        log.debug(`Status mis à jour: ${queue.currentTrack.title}`);
-        client.user?.setActivity({
-            name: queue.currentTrack.title,
-            type: ActivityType.Listening,
-        });
-    }
-});
-
 queueManager.on('trackFailed', (queue, track, code) => {
     void (async () => {
         const locale = await resolveLocale(queue.guildId);
@@ -473,35 +442,6 @@ queueManager.on('trackFailed', (queue, track, code) => {
         log.warn('Impossible d\'annoncer l\'échec définitif de la piste', error);
     });
 });
-
-queueManager.on('queueEmpty', () => {
-    log.debug('Queue vide, retour au status idle');
-    updateIdleStatus();
-});
-
-queueManager.on('queueStopped', () => {
-    log.debug('Queue arrêtée, retour au status idle');
-    updateIdleStatus();
-});
-
-queueManager.on('queueDeleted', () => {
-    // Vérifier s'il reste des queues actives
-    const activeQueues = queueManager.getAllQueues();
-    if (activeQueues.size === 0) {
-        log.debug('Aucune queue active, retour au status idle');
-        updateIdleStatus();
-    }
-});
-
-// Fonction pour mettre à jour le status inactif
-function updateIdleStatus(): void {
-    const status = idleStatuses[currentStatusIndex];
-    client.user?.setActivity({
-        name: status.name,
-        type: status.type,
-    });
-    currentStatusIndex = (currentStatusIndex + 1) % idleStatuses.length;
-}
 
 // Gestionnaire des boutons settings
 async function handleSettingsButton(interaction: ButtonInteraction): Promise<void> {
@@ -663,8 +603,11 @@ async function handleSettingsButton(interaction: ButtonInteraction): Promise<voi
             const updated = await guildSettingsManager.updateSettings(interaction.guildId, {
                 queueRecoveryEnabled: !settings.queueRecoveryEnabled,
             });
-            await interaction.update(buildSettingsMessage(updated));
-            await queueRecoveryManager.settingsChanged(interaction.guildId);
+            // Une réponse Discord lente ou en échec ne doit pas retarder la sauvegarde.
+            await Promise.all([
+                queueRecoveryManager.settingsChanged(interaction.guildId),
+                interaction.update(buildSettingsMessage(updated)),
+            ]);
             return;
         }
         default:
@@ -704,18 +647,18 @@ async function handleSettingsModal(interaction: ModalSubmitInteraction): Promise
         return;
     }
 
-    // Le fondu s'applique à partir de la prochaine piste : la lecture en cours n'est pas interrompue.
+    // L'application du gain à des paquets Opus peut demander une nouvelle préparation.
+    await interaction.deferReply({ flags: MessageFlags.Ephemeral });
     const updated = await guildSettingsManager.updateSettings(
         interaction.guildId,
         isCrossfade ? { crossfadeSeconds: value } : { volume: value }
     );
-    if (!isCrossfade) {
-        queueManager.setVolume(interaction.guildId, value);
-    }
-    await updateSettingsMessage(interaction, parsed.messageId, updated);
-    await interaction.reply({
-        content: `✅ ${t(updated.locale, 'common.updated')}`,
-        flags: MessageFlags.Ephemeral,
+    const applied = isCrossfade || !queueManager.hasQueue(interaction.guildId) ||
+        await queueManager.setVolume(interaction.guildId, value);
+    const current = isCrossfade ? updated : await guildSettingsManager.getSettings(interaction.guildId);
+    await updateSettingsMessage(interaction, parsed.messageId, current);
+    await interaction.editReply({
+        content: applied ? `✅ ${t(updated.locale, 'common.updated')}` : `⚠️ ${t(updated.locale, 'settings.volumeNotApplied')}`,
         allowedMentions: { parse: [] },
     });
 }
@@ -1152,10 +1095,7 @@ async function gracefulShutdown(reason: NodeJS.Signals | 'unhandledRejection' | 
     }, 10_000);
     forceExit.unref();
 
-    if (idleStatusInterval) {
-        clearInterval(idleStatusInterval);
-        idleStatusInterval = null;
-    }
+    stopPresence?.();
 
     for (const state of settingsPromptStates.values()) {
         clearTimeout(state.timeout);
@@ -1177,6 +1117,7 @@ async function gracefulShutdown(reason: NodeJS.Signals | 'unhandledRejection' | 
         log.error('Impossible de vider les réglages avant arrêt:', error);
         exitCode = exitCode || 1;
     });
+    await incidentJournal.flush();
 
     try {
         processLock?.release();

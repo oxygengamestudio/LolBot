@@ -1,5 +1,6 @@
 ﻿import { spawn } from 'child_process';
 import { EventEmitter } from 'events';
+import { randomUUID } from 'crypto';
 import { Readable, Transform } from 'stream';
 import type { ChildProcess } from 'child_process';
 import { createReadStream, existsSync, mkdirSync } from 'fs';
@@ -87,6 +88,7 @@ export class AudioWrapper extends EventEmitter {
     private bitrateCache = new BoundedTtlCache<string, number | null>(500, 60 * 60 * 1000);
     private bitratePending = new Map<string, Promise<number | null>>();
     private preloadingGuilds: Set<string> = new Set();
+    private readonly activeRunDirectories = new Map<string, string>();
     private ffmpegPath: string = 'ffmpeg';
     private ytdlpPath: string = 'yt-dlp';
     private ffmpegAvailable: boolean = false;
@@ -95,7 +97,6 @@ export class AudioWrapper extends EventEmitter {
     private warmTracks: Map<string, WarmResourceEntry> = new Map();
     private warmupInFlight: Map<string, Promise<void>> = new Map();
     private warmupAbortControllers: Map<string, AbortController> = new Map();
-    private warmupGenerationByGuild: Map<string, number> = new Map();
     private warmupSlotWaiters: WarmupSlotWaiter[] = [];
     private activeWarmupSlots = 0;
     private readonly maxConcurrentWarmups = Math.max(1, Math.min(2, config.audio.cacheDownloadConcurrency));
@@ -219,19 +220,20 @@ export class AudioWrapper extends EventEmitter {
         return join(config.paths.cache, guildId);
     }
 
-    private async ensureGuildCacheDir(guildId: string): Promise<string> {
-        const guildCacheDir = this.getGuildCacheDir(guildId);
-        await mkdir(guildCacheDir, { recursive: true });
-        return guildCacheDir;
-    }
-
     private async createRunDirectory(guildId: string): Promise<string> {
-        const guildCacheDir = await this.ensureGuildCacheDir(guildId);
-        const runDir = join(
-            guildCacheDir,
-            `run-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`
-        );
-        await mkdir(runDir, { recursive: true });
+        const runDir = join(this.getGuildCacheDir(guildId), `run-${randomUUID()}`);
+        // Réserver le chemin avant le premier await, y compris face au balayage du démarrage.
+        this.activeRunDirectories.set(runDir, guildId);
+        try {
+            await mkdir(runDir, { recursive: true });
+        } catch (error) {
+            this.activeRunDirectories.delete(runDir);
+            throw error;
+        }
+        if (!this.activeRunDirectories.has(runDir)) {
+            await this.cleanupRunDirectory(runDir);
+            throw new Error('Session audio terminée pendant la création du répertoire');
+        }
         return runDir;
     }
 
@@ -267,6 +269,7 @@ export class AudioWrapper extends EventEmitter {
     }
 
     private async cleanupRunDirectory(runDir: string): Promise<void> {
+        this.activeRunDirectories.delete(runDir);
         try {
             await rm(runDir, { recursive: true, force: true });
         } catch {
@@ -275,16 +278,11 @@ export class AudioWrapper extends EventEmitter {
     }
 
     async cleanupGuildTemp(guildId: string): Promise<void> {
-        await this.cancelGuildWarmups(guildId);
+        // Détacher tout l'état de la session avant de rendre la main au lecteur.
         const prefix = `${guildId}:`;
         for (const key of this.cache.keys()) {
             if (key.startsWith(prefix)) {
                 this.cache.delete(key);
-            }
-        }
-        for (const key of this.warmTracks.keys()) {
-            if (key.startsWith(prefix)) {
-                this.warmTracks.delete(key);
             }
         }
         this.lastSourceModeByGuild.delete(guildId);
@@ -294,8 +292,20 @@ export class AudioWrapper extends EventEmitter {
                 this.unreliableDirectStreams.delete(key);
             }
         }
+        for (const [runDir, owner] of this.activeRunDirectories) {
+            if (owner === guildId) this.activeRunDirectories.delete(runDir);
+        }
         const guildCacheDir = this.getGuildCacheDir(guildId);
-        await rm(guildCacheDir, { recursive: true, force: true }).catch(() => undefined);
+        const closing = this.cancelGuildWarmups(guildId);
+        const entries = await readdir(guildCacheDir).catch(() => []);
+        await closing;
+
+        // Le dossier parent est partagé avec la session suivante. Ne retirer que
+        // les anciens chemins, même si une nouvelle lecture a devancé readdir.
+        for (const entry of entries) {
+            const path = join(guildCacheDir, entry);
+            if (!this.activeRunDirectories.has(path)) await this.cleanupRunDirectory(path);
+        }
         await mkdir(guildCacheDir, { recursive: true }).catch(() => undefined);
         log.debug(`Cache temporaire nettoyé pour guild: ${guildId}`);
     }
@@ -319,7 +329,7 @@ export class AudioWrapper extends EventEmitter {
                 if (entry.name.startsWith('run-')) {
                     try {
                         const info = await stat(fullPath);
-                        if (now - info.mtimeMs > maxAgeMs) {
+                        if (!this.activeRunDirectories.has(fullPath) && now - info.mtimeMs > maxAgeMs) {
                             await rm(fullPath, { recursive: true, force: true });
                         }
                     } catch {
@@ -516,13 +526,16 @@ export class AudioWrapper extends EventEmitter {
         startSeconds: number = 0,
         sponsorBlockEnabled = false,
         targetVolume = 100,
-        crossfadeSeconds = 0
+        crossfadeSeconds = 0,
+        signal?: AbortSignal
     ): Promise<AudioResource | null> {
+        if (signal?.aborted) return null;
         log.debug(`Création de ressource pour: ${track.title}`);
         this.crossfadeSecondsByGuild.set(guildId, Math.max(0, crossfadeSeconds));
         log.trace('Track ID:', track.id);
 
         const dependenciesOk = await (this.dependenciesReady ?? this.checkDependencies());
+        if (signal?.aborted) return null;
         if (!dependenciesOk) {
             log.error('Audio dependencies not available, cannot create resource.');
             return null;
@@ -533,6 +546,7 @@ export class AudioWrapper extends EventEmitter {
                 track.id,
                 this.shouldUseSponsorBlock(track, sponsorBlockEnabled)
             );
+            if (signal?.aborted) return null;
             this.applySponsorAdjustedDuration(track, sponsorSegments);
             // `startSeconds` est une position affichée (sans les passages retirés) : la convertir
             // en position dans le fichier source avant de demander le saut à FFmpeg.
@@ -544,134 +558,88 @@ export class AudioWrapper extends EventEmitter {
                 log.info(`SponsorBlock: saut du debut non musical jusqu'a ${effectiveStartSeconds.toFixed(1)}s`);
             }
 
+            // Le même couple guilde/piste peut déjà appartenir à une nouvelle session.
+            // Seule la tentative qui a construit la ressource peut l'abandonner.
+            const publish = (resource: AudioResource | null, mode: 'direct' | 'ytdlp') => {
+                if (signal?.aborted) {
+                    if (resource) {
+                        this.teardownResource(resource);
+                        resource.playStream?.destroy();
+                    }
+                    return null;
+                }
+                this.lastSourceModeByGuild.set(guildId, resource ? mode : 'unknown');
+                return resource;
+            };
+            const attempted = new Set<string>();
+            const tryDirect = (url: string | null | undefined) => {
+                if (!url || signal?.aborted || attempted.has(url)) return null;
+                attempted.add(url);
+                return this.createResourceWithDirectUrl(
+                    guildId, track, url, effectiveStartSeconds, sponsorSegments, targetVolume, signal
+                );
+            };
+
             const cachedLease = await mediaCacheManager.acquireTrackPath(track);
             if (cachedLease) {
                 let leaseTransferred = false;
                 try {
-                    const resource = await this.createResourceWithDirectUrl(
-                        guildId,
-                        track,
-                        cachedLease.path,
-                        effectiveStartSeconds,
-                        sponsorSegments,
-                        targetVolume
-                    );
+                    const resource = await tryDirect(cachedLease.path);
                     if (resource) {
-                        leaseTransferred = true;
                         this.releaseCacheLeaseWhenClosed(resource, cachedLease.release);
-                        this.lastSourceModeByGuild.set(guildId, 'direct');
-                        return resource;
+                        leaseTransferred = true;
+                        return publish(resource, 'direct');
                     }
                 } finally {
-                    if (!leaseTransferred) {
-                        cachedLease.release();
-                    }
+                    if (!leaseTransferred) cachedLease.release();
                 }
             }
+            if (signal?.aborted) return null;
 
             const cacheKey = this.getScopedTrackKey(guildId, track.id);
             if (this.unreliableDirectStreams.has(cacheKey)) {
-                // L'URL directe de cette piste a déjà lâché en cours de lecture : yt-dlp télécharge
-                // par tranches et tient là où une lecture directe est coupée par le serveur.
-                log.info(`Flux direct écarté pour ${track.id}, lecture via yt-dlp`);
-                const fallback = await this.createResourceWithYtdlp(guildId, track, effectiveStartSeconds, sponsorSegments);
-                this.lastSourceModeByGuild.set(guildId, fallback ? 'ytdlp' : 'unknown');
-                return fallback;
-            }
-            const cached = this.cache.get(cacheKey);
-            if (cached?.streamUrl && this.isLikelyDirectStreamUrl(cached.streamUrl)) {
-                log.debug('Utilisation du stream audio pre-resolu en cache');
-                const directResource = await this.createResourceWithDirectUrl(
-                    guildId,
-                    track,
-                    cached.streamUrl,
-                    effectiveStartSeconds,
-                    sponsorSegments,
-                    targetVolume
-                );
-                if (directResource) {
-                    this.lastSourceModeByGuild.set(guildId, 'direct');
-                    return directResource;
+                log.info('Flux direct écarté, lecture via yt-dlp');
+            } else {
+                const cachedUrl = this.cache.get(cacheKey)?.streamUrl;
+                if (cachedUrl && this.isLikelyDirectStreamUrl(cachedUrl)) {
+                    const resource = await tryDirect(cachedUrl);
+                    if (resource || signal?.aborted) return publish(resource, 'direct');
                 }
-                log.debug('Fallback yt-dlp: stream direct invalide/expiré');
+
+                const preferDirect = track.sourceType === 'url' || effectiveStartSeconds > startSeconds + 3;
+                const warmUrl = await this.waitForWarmDirectUrl(
+                    guildId, track, preferDirect ? this.preferredWarmUrlWaitMs : this.warmUrlWaitMs, signal
+                );
+                if (signal?.aborted) return null;
+                if (warmUrl) {
+                    const resource = await tryDirect(warmUrl);
+                    if (resource || signal?.aborted) return publish(resource, 'direct');
+                }
+                if (preferDirect && this.warmupInFlight.has(cacheKey)) {
+                    const warmed = await this.waitForWarmDirectUrl(guildId, track, undefined, signal);
+                    const resource = await tryDirect(warmed);
+                    if (resource || signal?.aborted) return publish(resource, 'direct');
+                    if (this.shouldSkipYtdlpFallback(cacheKey)) return null;
+                }
+                if (preferDirect && !this.warmupInFlight.has(cacheKey)) {
+                    const seekableUrl = await this.resolveDirectStreamUrlQuick(
+                        guildId, track, track.sourceType === 'url' ? 10_000 : 6_000, signal
+                    );
+                    const resource = await tryDirect(seekableUrl);
+                    if (resource || signal?.aborted) return publish(resource, 'direct');
+                    if (this.shouldSkipYtdlpFallback(cacheKey)) return null;
+                }
+                if (track.sourceType === 'url') {
+                    log.warn(`URL directe indisponible pour ${track.id}, fallback streaming yt-dlp`);
+                }
             }
 
-            const shouldPreferDirectUrl = track.sourceType === 'url' || effectiveStartSeconds > startSeconds + 3;
-            const warmDirectUrl = await this.waitForWarmDirectUrl(
-                guildId,
-                track,
-                shouldPreferDirectUrl ? this.preferredWarmUrlWaitMs : this.warmUrlWaitMs
+            const fallback = await this.createResourceWithYtdlp(
+                guildId, track, effectiveStartSeconds, sponsorSegments, targetVolume, signal
             );
-            if (warmDirectUrl) {
-                const directResource = await this.createResourceWithDirectUrl(
-                    guildId,
-                    track,
-                    warmDirectUrl,
-                    effectiveStartSeconds,
-                    sponsorSegments,
-                    targetVolume
-                );
-                if (directResource) {
-                    this.lastSourceModeByGuild.set(guildId, 'direct');
-                    return directResource;
-                }
-            }
-            if (shouldPreferDirectUrl && this.warmupInFlight.has(cacheKey)) {
-                log.debug('Résolution directe encore en cours, attente avant fallback yt-dlp');
-                await this.warmupInFlight.get(cacheKey)?.catch(() => undefined);
-                const warmed = this.cache.get(cacheKey);
-                if (warmed?.streamUrl && this.isLikelyDirectStreamUrl(warmed.streamUrl)) {
-                    const directResource = await this.createResourceWithDirectUrl(
-                        guildId,
-                        track,
-                        warmed.streamUrl,
-                        effectiveStartSeconds,
-                        sponsorSegments,
-                        targetVolume
-                    );
-                    if (directResource) {
-                        this.lastSourceModeByGuild.set(guildId, 'direct');
-                        return directResource;
-                    }
-                }
-                if (this.shouldSkipYtdlpFallback(cacheKey)) {
-                    return null;
-                }
-            }
-
-            if (shouldPreferDirectUrl && !this.warmupInFlight.has(cacheKey)) {
-                const seekableUrl = await this.resolveDirectStreamUrlQuick(guildId, track, track.sourceType === 'url' ? 10_000 : 6_000);
-                if (seekableUrl) {
-                    const directResource = await this.createResourceWithDirectUrl(
-                        guildId,
-                        track,
-                        seekableUrl,
-                        effectiveStartSeconds,
-                        sponsorSegments,
-                        targetVolume
-                    );
-                    if (directResource) {
-                        this.lastSourceModeByGuild.set(guildId, 'direct');
-                        return directResource;
-                    }
-                }
-                if (this.shouldSkipYtdlpFallback(cacheKey)) {
-                    return null;
-                }
-            }
-
-            if (track.sourceType === 'url') {
-                log.warn(`URL directe indisponible pour ${track.id}, fallback streaming yt-dlp`);
-                const fallback = await this.createResourceWithYtdlp(guildId, track, effectiveStartSeconds, sponsorSegments);
-                this.lastSourceModeByGuild.set(guildId, fallback ? 'ytdlp' : 'unknown');
-                return fallback;
-            }
-
-            log.debug('Aucun media pre-resolu disponible, demarrage streaming yt-dlp immediat');
-            const fallback = await this.createResourceWithYtdlp(guildId, track, effectiveStartSeconds, sponsorSegments);
-            this.lastSourceModeByGuild.set(guildId, fallback ? 'ytdlp' : 'unknown');
-            return fallback;
+            return publish(fallback, 'ytdlp');
         } catch (error) {
+            if (signal?.aborted) return null;
             log.error(`Erreur lors de la création de la ressource:`, error);
             return null;
         }
@@ -705,20 +673,26 @@ export class AudioWrapper extends EventEmitter {
         ]);
     }
 
-    private async waitForWarmDirectUrl(guildId: string, track: Track, timeoutMs: number): Promise<string | null> {
+    private async waitForWarmDirectUrl(
+        guildId: string, track: Track, timeoutMs?: number, signal?: AbortSignal
+    ): Promise<string | null> {
         const cacheKey = this.getScopedTrackKey(guildId, track.id);
-        if (!this.warmupInFlight.has(cacheKey)) {
-            return null;
-        }
+        const pending = this.warmupInFlight.get(cacheKey);
+        if (!pending || signal?.aborted) return null;
 
-        await Promise.race([
-            this.warmupInFlight.get(cacheKey),
-            new Promise<void>((resolve) => {
-                const timer = setTimeout(resolve, timeoutMs);
-                timer.unref?.();
-            }),
-        ]);
-
+        // Le préchauffage peut être partagé. Annuler uniquement l'attente de ce lecteur.
+        await new Promise<void>((resolve) => {
+            const finish = () => {
+                clearTimeout(timer);
+                signal?.removeEventListener('abort', finish);
+                resolve();
+            };
+            const timer = timeoutMs === undefined ? undefined : setTimeout(finish, timeoutMs);
+            timer?.unref();
+            signal?.addEventListener('abort', finish, { once: true });
+            void pending.then(finish, finish);
+        });
+        if (signal?.aborted) return null;
         const warmed = this.cache.get(cacheKey);
         return warmed?.streamUrl && this.isLikelyDirectStreamUrl(warmed.streamUrl) ? warmed.streamUrl : null;
     }
@@ -923,36 +897,27 @@ export class AudioWrapper extends EventEmitter {
         return directUrl;
     }
 
-    private async resolveDirectStreamUrlQuick(guildId: string, track: Track, timeoutMs: number): Promise<string | null> {
+    private async resolveDirectStreamUrlQuick(
+        guildId: string, track: Track, timeoutMs: number, signal?: AbortSignal
+    ): Promise<string | null> {
+        if (signal?.aborted) return null;
         const cacheKey = this.getScopedTrackKey(guildId, track.id);
         const cached = this.cache.get(cacheKey);
         if (cached?.streamUrl && this.isLikelyDirectStreamUrl(cached.streamUrl)) {
             return cached.streamUrl;
         }
 
-        const inFlight = this.warmupInFlight.get(cacheKey);
-        if (inFlight) {
-            await Promise.race([
-                inFlight,
-                new Promise<void>((resolve) => {
-                    const timer = setTimeout(resolve, timeoutMs);
-                    timer.unref?.();
-                }),
-            ]);
-
-            const warmed = this.cache.get(cacheKey);
-            if (warmed?.streamUrl && this.isLikelyDirectStreamUrl(warmed.streamUrl)) {
-                return warmed.streamUrl;
-            }
-            if (this.warmupInFlight.has(cacheKey)) {
-                return null;
-            }
+        if (this.warmupInFlight.has(cacheKey)) {
+            const warmed = await this.waitForWarmDirectUrl(guildId, track, timeoutMs, signal);
+            if (signal?.aborted) return null;
+            if (warmed || this.warmupInFlight.has(cacheKey)) return warmed;
         }
 
         const includeCookies = this.hasCookieEnv();
         const attempts = includeCookies ? [true, false] : [false];
         for (const attemptCookies of attempts) {
-            const result = await this.fetchDirectStreamUrl(guildId, track.url, attemptCookies, timeoutMs);
+            const result = await this.fetchDirectStreamUrl(guildId, track.url, attemptCookies, timeoutMs, signal);
+            if (signal?.aborted) return null;
             if (result.url) {
                 this.cache.set(cacheKey, {
                     guildId,
@@ -1085,7 +1050,8 @@ export class AudioWrapper extends EventEmitter {
         directUrl: string,
         startSeconds: number,
         sponsorSegments: SponsorSegment[] = [],
-        targetVolume = 100
+        targetVolume = 100,
+        signal?: AbortSignal
     ): Promise<AudioResource | null> {
         const filters = this.buildAudioFilters(startSeconds, sponsorSegments);
         const crossfadeSeconds = this.crossfadeSecondsByGuild.get(guildId) ?? 0;
@@ -1094,14 +1060,14 @@ export class AudioWrapper extends EventEmitter {
             ? null
             : this.getNativeOpusStreamType(directUrl, filters, startSeconds, targetVolume);
         if (nativeOpusType) {
-            const nativeResource = await this.createNativeOpusResource(track, directUrl, nativeOpusType, startSeconds);
+            const nativeResource = await this.createNativeOpusResource(track, directUrl, nativeOpusType, startSeconds, signal);
             if (nativeResource) {
                 return nativeResource;
             }
+            if (signal?.aborted) return null;
             log.debug('Fallback FFmpeg: lecture native Opus impossible');
         }
 
-        const runDir = await this.createRunDirectory(guildId);
         const useOpusCopy = crossfadeSeconds <= 0 && this.canCopyDirectOpus(directUrl, filters, startSeconds, targetVolume);
         const metadata: ResourceMetadata = {
             trackId: track.id,
@@ -1117,12 +1083,23 @@ export class AudioWrapper extends EventEmitter {
             useOpusCopy ? ['-map', '0:a:0', '-c:a', 'copy', '-f', 'ogg'] : this.buildPcmOutputArgs(filters)
         );
 
-        const ffmpeg = spawn(this.ffmpegPath, ffmpegArgs, {
-            stdio: ['ignore', 'pipe', 'pipe'],
-            windowsHide: true,
-            env: this.getSpawnEnv(runDir),
-            cwd: runDir,
-        });
+        const runDir = await this.createRunDirectory(guildId);
+        if (signal?.aborted) {
+            await this.cleanupRunDirectory(runDir);
+            return null;
+        }
+        let ffmpeg: ChildProcess;
+        try {
+            ffmpeg = spawn(this.ffmpegPath, ffmpegArgs, {
+                stdio: ['ignore', 'pipe', 'pipe'],
+                windowsHide: true,
+                env: this.getSpawnEnv(runDir),
+                cwd: runDir,
+            });
+        } catch (error) {
+            await this.cleanupRunDirectory(runDir);
+            throw error;
+        }
 
         let markFullyClosed!: () => void;
         const fullyClosed = new Promise<void>((resolve) => { markFullyClosed = resolve; });
@@ -1200,17 +1177,15 @@ export class AudioWrapper extends EventEmitter {
         stdout.once('end', () => teardown('direct audio stream ended', true));
         stdout.once('error', () => teardown('direct audio stream error'));
 
-        const resource = createAudioResource<ResourceMetadata>(this.withCrossfade(stdout, metadata, crossfadeSeconds), {
-            inputType: useOpusCopy ? StreamType.OggOpus : StreamType.Raw,
-            inlineVolume: !useOpusCopy,
-            metadata: Object.assign(metadata, { fullyClosed }),
-        });
+        metadata.fullyClosed = fullyClosed;
+        const resource = useOpusCopy
+            ? createAudioResource<ResourceMetadata>(stdout, { inputType: StreamType.OggOpus, metadata })
+            : this.createPcmResource(stdout, metadata, crossfadeSeconds, targetVolume);
 
-        if (resource.encoder && typeof resource.encoder.setBitrate === 'function') {
-            resource.encoder.setBitrate(this.discordOpusBitrateKbps * 1000);
-        }
-
-        const ready = await this.waitForProcessStreamReady(resource.playStream, ffmpeg, this.directStreamReadyWaitMs);
+        const onAbort = () => this.teardownResource(resource);
+        signal?.addEventListener('abort', onAbort, { once: true });
+        const ready = await this.waitForProcessStreamReady(resource.playStream, ffmpeg, this.directStreamReadyWaitMs)
+            .finally(() => signal?.removeEventListener('abort', onAbort));
         if (ready === 'close') {
             await fullyClosed;
             return null;
@@ -1219,6 +1194,26 @@ export class AudioWrapper extends EventEmitter {
             log.trace('FFmpeg direct readiness timeout, fallback possible');
         }
 
+        return resource;
+    }
+
+    private createPcmResource(
+        stream: Readable,
+        metadata: ResourceMetadata,
+        crossfadeSeconds: number,
+        targetVolume: number
+    ): AudioResource<ResourceMetadata> {
+        const resource = createAudioResource<ResourceMetadata>(this.withCrossfade(stream, metadata, crossfadeSeconds), {
+            inputType: StreamType.Raw,
+            inlineVolume: true,
+            metadata,
+        });
+        // L'attente du premier paquet laisse déjà l'encodeur remplir son tampon Opus.
+        const volume = Number.isNaN(targetVolume) ? 100 : Math.max(0, Math.min(200, targetVolume));
+        resource.volume?.setVolume(volume / 100);
+        if (resource.encoder && typeof resource.encoder.setBitrate === 'function') {
+            resource.encoder.setBitrate(this.discordOpusBitrateKbps * 1000);
+        }
         return resource;
     }
 
@@ -1354,82 +1349,94 @@ export class AudioWrapper extends EventEmitter {
         if (!lease) {
             return null;
         }
-        const input = lease.path;
-
-        const runDir = await this.createRunDirectory(guildId);
-        const ffmpeg = spawn(
-            this.ffmpegPath,
-            this.buildDirectFfmpegArgs(
-                input,
-                startSeconds,
-                this.buildPcmOutputArgs(this.buildAudioFilters(startSeconds, sponsorSegments))
-            ),
-            { stdio: ['ignore', 'pipe', 'pipe'], windowsHide: true, env: this.getSpawnEnv(runDir), cwd: runDir }
-        );
-
-        let released = false;
-        const release = (): void => {
-            if (released) return;
-            released = true;
-            lease.release();
-            this.terminateProcess(ffmpeg);
-            void this.cleanupRunDirectory(runDir);
-        };
-        let ffmpegErrors = '';
-        let outputBytes = 0;
-        let reachedEnd = false;
-        const startedAt = Date.now();
-        ffmpeg.stderr?.on('data', (data) => {
-            ffmpegErrors = this.appendBoundedOutput(ffmpegErrors, data);
-        });
-        ffmpeg.once('error', release);
-        ffmpeg.once('close', (code, signal) => {
-            const secondsDecoded = outputBytes / PCM_BYTES_PER_SECOND;
-            const expectedSeconds = Number.isFinite(track.duration) ? track.duration - startSeconds : 0;
-            // Une source qui se ferme bien avant la fin de la piste explique un fondu écourté.
-            // Ne signaler que si FFmpeg a fermé sa sortie de lui-même : quand c'est nous qui
-            // l'arrêtons (seek, skip, stop), il sort aussi avec un code non nul.
-            const endedShort = expectedSeconds > 0 && secondsDecoded < expectedSeconds - 10;
-            if (reachedEnd && (code !== 0 || endedShort)) {
-                log.warn('Source du fondu fermée avant la fin de la piste', {
-                    trackId: track.id,
-                    code,
-                    signal,
-                    secondsDecoded: Math.round(secondsDecoded),
-                    expectedSeconds: Math.round(expectedSeconds),
-                    elapsedMs: Date.now() - startedAt,
-                    category: this.classifyMediaFailure(ffmpegErrors),
-                });
+        let runDir: string | undefined;
+        let ffmpeg: ChildProcess | undefined;
+        let deck: PcmDeck | undefined;
+        let cleanup: Promise<void> | undefined;
+        const release = (): Promise<void> => {
+            if (!cleanup) {
+                cleanup = runDir ? this.cleanupRunDirectory(runDir) : Promise.resolve();
+                lease.release();
+                if (ffmpeg) this.terminateProcess(ffmpeg);
             }
-            release();
-        });
+            return cleanup;
+        };
 
-        const stdout = ffmpeg.stdout as Readable | null;
-        if (!stdout) {
-            release();
-            return null;
-        }
-        stdout.on('data', (data: Buffer) => { outputBytes += data.length; });
-        // `end` n'arrive que si FFmpeg a fermé sa sortie de lui-même, pas quand on l'arrête.
-        stdout.once('end', () => { reachedEnd = true; });
-        stdout.once('close', release);
-        stdout.once('error', release);
+        // Tant que le tampon n'est pas prêt, une erreur peut précéder les
+        // événements de fermeture du processus, voire son lancement.
+        let ready = false;
+        try {
+            runDir = await this.createRunDirectory(guildId);
+            ffmpeg = spawn(
+                this.ffmpegPath,
+                this.buildDirectFfmpegArgs(
+                    lease.path,
+                    startSeconds,
+                    this.buildPcmOutputArgs(this.buildAudioFilters(startSeconds, sponsorSegments))
+                ),
+                { stdio: ['ignore', 'pipe', 'pipe'], windowsHide: true, env: this.getSpawnEnv(runDir), cwd: runDir }
+            );
+            ffmpeg.once('error', release);
+            let ffmpegErrors = '';
+            let outputBytes = 0;
+            let reachedEnd = false;
+            const startedAt = Date.now();
+            ffmpeg.stderr?.on('data', (data) => {
+                ffmpegErrors = this.appendBoundedOutput(ffmpegErrors, data);
+            });
+            ffmpeg.once('close', (code, signal) => {
+                const secondsDecoded = outputBytes / PCM_BYTES_PER_SECOND;
+                const expectedSeconds = Number.isFinite(track.duration) ? track.duration - startSeconds : 0;
+                // Une source qui se ferme bien avant la fin de la piste explique un fondu écourté.
+                // Ne signaler que si FFmpeg a fermé sa sortie de lui-même : quand c'est nous qui
+                // l'arrêtons (seek, skip, stop), il sort aussi avec un code non nul.
+                const endedShort = expectedSeconds > 0 && secondsDecoded < expectedSeconds - 10;
+                if (reachedEnd && (code !== 0 || endedShort)) {
+                    log.warn('Source du fondu fermée avant la fin de la piste', {
+                        trackId: track.id,
+                        code,
+                        signal,
+                        secondsDecoded: Math.round(secondsDecoded),
+                        expectedSeconds: Math.round(expectedSeconds),
+                        elapsedMs: Date.now() - startedAt,
+                        category: this.classifyMediaFailure(ffmpegErrors),
+                    });
+                }
+                release();
+            });
 
-        // Le tampon est branché dans le même tour de boucle que le lancement : aucun octet n'est perdu.
-        const deck = new PcmDeck(stdout, PCM_BYTES_PER_SECOND * 2);
-        if (!(await deck.waitForData(this.directStreamReadyWaitMs * 3))) {
-            deck.destroy();
-            release();
-            return null;
+            const stdout = ffmpeg.stdout;
+            if (!stdout) {
+                return null;
+            }
+            stdout.on('data', (data: Buffer) => { outputBytes += data.length; });
+            // `end` n'arrive que si FFmpeg a fermé sa sortie de lui-même, pas quand on l'arrête.
+            stdout.once('end', () => { reachedEnd = true; });
+            stdout.once('close', release);
+            stdout.once('error', release);
+
+            // Le tampon est branché dans le même tour de boucle que le lancement : aucun octet n'est perdu.
+            deck = new PcmDeck(stdout, PCM_BYTES_PER_SECOND * 2);
+            if (!(await deck.waitForData(this.directStreamReadyWaitMs * 3))) {
+                return null;
+            }
+            ready = true;
+            return { deck, startSeconds };
+        } finally {
+            if (!ready) {
+                deck?.destroy();
+                ffmpeg?.stdout?.destroy();
+                await release();
+            }
         }
-        return { deck, startSeconds };
     }
 
     private async createNativeOpusResource(
         track: Track,
         directUrl: string,
         inputType: StreamType.WebmOpus | StreamType.OggOpus,
-        startSeconds: number
+        startSeconds: number,
+        signal?: AbortSignal
     ): Promise<AudioResource | null> {
         const controller = new AbortController();
         const metadata: ResourceMetadata = {
@@ -1462,6 +1469,7 @@ export class AudioWrapper extends EventEmitter {
             stream?.destroy();
         };
 
+        signal?.addEventListener('abort', metadata.teardown, { once: true });
         try {
             if (/^https?:\/\//i.test(directUrl)) {
                 const connectionTimeout = setTimeout(() => controller.abort(), 15_000);
@@ -1473,6 +1481,10 @@ export class AudioWrapper extends EventEmitter {
                         Accept: '*/*',
                     },
                 }).finally(() => clearTimeout(connectionTimeout));
+                if (signal?.aborted) {
+                    await response.body?.cancel();
+                    return null;
+                }
                 if (!response.ok || !response.body) {
                     metadata.failureCategory = `http_${response.status}`;
                     log.warn('Lecture Opus native refusee', { trackId: track.id, category: metadata.failureCategory });
@@ -1529,10 +1541,13 @@ export class AudioWrapper extends EventEmitter {
 
             return resource;
         } catch (error) {
+            if (signal?.aborted) return null;
             metadata.failureCategory = this.classifyMediaFailure((error as Error)?.message ?? 'setup failed');
             teardown('native opus setup failed');
             log.debug('Lecture native Opus indisponible', { trackId: track.id, category: metadata.failureCategory });
             return null;
+        } finally {
+            signal?.removeEventListener('abort', metadata.teardown);
         }
     }
 
@@ -1603,7 +1618,7 @@ export class AudioWrapper extends EventEmitter {
         startSeconds: number,
         targetVolume: number
     ): StreamType.WebmOpus | StreamType.OggOpus | null {
-        if (filters.length > 0 || startSeconds > 0 || Math.abs(targetVolume - 100) > 0.01) {
+        if (filters.length > 0 || startSeconds > 0 || targetVolume !== 100) {
             return null;
         }
 
@@ -1624,7 +1639,7 @@ export class AudioWrapper extends EventEmitter {
         startSeconds: number,
         targetVolume: number
     ): boolean {
-        if (filters.length > 0 || startSeconds > 0 || Math.abs(targetVolume - 100) > 0.01) {
+        if (filters.length > 0 || startSeconds > 0 || targetVolume !== 100) {
             return false;
         }
 
@@ -1707,19 +1722,26 @@ export class AudioWrapper extends EventEmitter {
     private async createResourceWithYtdlp(
         guildId: string,
         track: Track,
-        startSeconds: number = 0,
-        sponsorSegments: SponsorSegment[] = []
+        startSeconds: number,
+        sponsorSegments: SponsorSegment[],
+        targetVolume: number,
+        signal?: AbortSignal
     ): Promise<AudioResource | null> {
         try {
             const includeCookies = this.hasCookieEnv();
-            const primary = await this.createResourceWithYtdlpArgs(guildId, track, includeCookies, startSeconds, sponsorSegments);
+            const primary = await this.createResourceWithYtdlpArgs(
+                guildId, track, includeCookies, startSeconds, sponsorSegments, targetVolume, signal
+            );
             if (primary.resource) {
                 return primary.resource;
             }
 
+            if (signal?.aborted) return null;
             if (includeCookies && this.isCookieCopyError(primary.ytdlpErrors)) {
                 log.warn('yt-dlp cookies from browser failed, retrying without cookies');
-                const fallback = await this.createResourceWithYtdlpArgs(guildId, track, false, startSeconds, sponsorSegments);
+                const fallback = await this.createResourceWithYtdlpArgs(
+                    guildId, track, false, startSeconds, sponsorSegments, targetVolume, signal
+                );
                 return fallback.resource;
             }
 
@@ -1728,6 +1750,7 @@ export class AudioWrapper extends EventEmitter {
             }
             return null;
         } catch (error) {
+            if (signal?.aborted) return null;
             log.error('Erreur lors de la creation de la ressource avec yt-dlp:', error);
             return null;
         }
@@ -1738,14 +1761,19 @@ export class AudioWrapper extends EventEmitter {
         track: Track,
         includeCookies: boolean,
         startSeconds: number,
-        sponsorSegments: SponsorSegment[]
+        sponsorSegments: SponsorSegment[],
+        targetVolume = 100,
+        signal?: AbortSignal
     ): Promise<{ resource: AudioResource | null; ytdlpErrors: string }> {
         log.debug(`Creation du stream avec yt-dlp (${includeCookies ? 'cookies' : 'no-cookies'})...`);
         log.trace('URL:', sanitizeUrlForLogs(track.url));
 
-        const runDir = await this.createRunDirectory(guildId);
-
         const extraArgs = this.getYtdlpExtraArgs(includeCookies);
+        const runDir = await this.createRunDirectory(guildId);
+        if (signal?.aborted) {
+            await this.cleanupRunDirectory(runDir);
+            return { resource: null, ytdlpErrors: '' };
+        }
         // Arguments yt-dlp pour extraire l'audio et l'envoyer vers stdout
         const ytdlpArgs = [
             ...extraArgs,
@@ -1759,13 +1787,6 @@ export class AudioWrapper extends EventEmitter {
         ];
 
         log.trace('yt-dlp args:', this.sanitizeYtdlpArgsForLogs(ytdlpArgs));
-
-        const ytdlp = spawn(this.ytdlpPath, ytdlpArgs, {
-            stdio: ['pipe', 'pipe', 'pipe'],
-            windowsHide: true,
-            env: this.getSpawnEnv(runDir),
-            cwd: runDir,
-        });
 
         const filteredSponsorSegments = sponsorSegments.filter((segment) => segment.end > startSeconds + 0.3);
         const filters = this.buildAudioFilters(0, filteredSponsorSegments);
@@ -1783,12 +1804,25 @@ export class AudioWrapper extends EventEmitter {
 
         log.trace('FFmpeg args:', ffmpegArgs.join(' '));
 
-        const ffmpeg = spawn(this.ffmpegPath, ffmpegArgs, {
-            stdio: ['pipe', 'pipe', 'pipe'],
-            windowsHide: true,
-            env: this.getSpawnEnv(runDir),
-            cwd: runDir,
-        });
+        let producer: ChildProcess | undefined;
+        let ffmpeg: ChildProcess;
+        try {
+            const options = { windowsHide: true, env: this.getSpawnEnv(runDir), cwd: runDir };
+            producer = spawn(this.ytdlpPath, ytdlpArgs, options);
+            ffmpeg = spawn(this.ffmpegPath, ffmpegArgs, options);
+        } catch (error) {
+            if (producer) {
+                // Le second spawn peut lever avant l'événement error du premier.
+                const child = producer;
+                child.on('error', () => undefined);
+                const closed = new Promise<void>(resolve => child.once('close', () => resolve()));
+                this.terminateProcess(child);
+                await closed;
+            }
+            await this.cleanupRunDirectory(runDir);
+            throw error;
+        }
+        const ytdlp = producer;
 
         const metadata: ResourceMetadata = {
             trackId: track.id,
@@ -1964,18 +1998,12 @@ export class AudioWrapper extends EventEmitter {
             stream.once('error', () => teardown('audio stream error'));
         }
 
-        const playbackStream = this.withCrossfade(stream, metadata, this.crossfadeSecondsByGuild.get(guildId) ?? 0);
-        const resource = createAudioResource<ResourceMetadata>(playbackStream, {
-            inputType: StreamType.Raw, // PCM s16le
-            inlineVolume: true,
-            metadata,
-        });
+        const resource = this.createPcmResource(stream, metadata, this.crossfadeSecondsByGuild.get(guildId) ?? 0, targetVolume);
 
-        if (resource.encoder && typeof resource.encoder.setBitrate === 'function') {
-            resource.encoder.setBitrate(this.discordOpusBitrateKbps * 1000);
-        }
-
-        const readyState = await this.waitForStreamReady(resource.playStream, ytdlp, ffmpeg, this.streamReadyWaitMs);
+        const onAbort = () => this.teardownResource(resource);
+        signal?.addEventListener('abort', onAbort, { once: true });
+        const readyState = await this.waitForStreamReady(resource.playStream, ytdlp, ffmpeg, this.streamReadyWaitMs)
+            .finally(() => signal?.removeEventListener('abort', onAbort));
         if (readyState === 'ytdlp-close' || readyState === 'ffmpeg-close') {
             log.warn(`yt-dlp stream ended before start (${readyState})`);
             teardown(`stream ended before ready (${readyState})`);
@@ -2030,39 +2058,25 @@ export class AudioWrapper extends EventEmitter {
         }
 
         const pending = this.warmupInFlight.get(cacheKey);
-        if (pending) {
+        if (pending && !this.warmupAbortControllers.get(cacheKey)?.signal.aborted) {
             await pending;
             return;
         }
 
-        const generation = (this.warmupGenerationByGuild.get(guildId) ?? 0) + 1;
-        this.warmupGenerationByGuild.set(guildId, generation);
+        const superseded = this.abortGuildWarmups(guildId);
 
-        const guildPrefix = `${guildId}:`;
-        const superseded: Promise<void>[] = [];
-        for (const [key, controller] of this.warmupAbortControllers) {
-            if (key.startsWith(guildPrefix) && key !== cacheKey) {
-                controller.abort();
-                const obsolete = this.warmupInFlight.get(key);
-                if (obsolete) superseded.push(obsolete);
-            }
-        }
-        if (superseded.length > 0) {
-            await Promise.allSettled(superseded);
-        }
-        if (this.warmupGenerationByGuild.get(guildId) !== generation) {
-            return;
-        }
-
+        // Enregistrer aussi une préparation en attente de fermeture de la précédente.
+        // Une annulation ou une demande identique doit pouvoir la trouver immédiatement.
         const controller = new AbortController();
         this.warmupAbortControllers.set(cacheKey, controller);
         const isCurrent = (): boolean =>
             !controller.signal.aborted &&
-            this.warmupGenerationByGuild.get(guildId) === generation &&
             this.warmupAbortControllers.get(cacheKey) === controller;
 
         let warmup!: Promise<void>;
         warmup = (async () => {
+            if (superseded.length > 0) await Promise.allSettled(superseded);
+            if (!isCurrent()) return;
             const startedAt = Date.now();
             await this.withWarmupSlot(controller.signal, async () => {
                 if (!isCurrent()) return;
@@ -2155,7 +2169,7 @@ export class AudioWrapper extends EventEmitter {
             url,
         ];
 
-        return new Promise((resolve) => {
+        return new Promise<{ url: string | null; ytdlpErrors: string }>((resolve) => {
             let stdout = '';
             let stderr = '';
             let settled = false;
@@ -2176,7 +2190,6 @@ export class AudioWrapper extends EventEmitter {
                 settled = true;
                 if (timer) clearTimeout(timer);
                 signal?.removeEventListener('abort', onAbort);
-                void this.cleanupRunDirectory(runDir);
                 resolve({ url: resultUrl, ytdlpErrors: errors });
             };
 
@@ -2232,7 +2245,7 @@ export class AudioWrapper extends EventEmitter {
                 const directUrl = this.findDirectStreamUrl(stdout, true);
                 finish(directUrl ?? null, stderr);
             });
-        });
+        }).finally(() => this.cleanupRunDirectory(runDir));
     }
 
     private findDirectStreamUrl(output: string, processEnded = false): string | null {
@@ -2266,23 +2279,25 @@ export class AudioWrapper extends EventEmitter {
         this.warmTracks.delete(cacheKey);
     }
 
-    async cancelGuildWarmups(guildId: string): Promise<void> {
-        this.warmupGenerationByGuild.set(guildId, (this.warmupGenerationByGuild.get(guildId) ?? 0) + 1);
+    private abortGuildWarmups(guildId: string): Promise<void>[] {
         const prefix = `${guildId}:`;
         const pending: Promise<void>[] = [];
         for (const [key, controller] of this.warmupAbortControllers) {
             if (!key.startsWith(prefix)) continue;
-            controller.abort();
             const operation = this.warmupInFlight.get(key);
             if (operation) pending.push(operation);
+            controller.abort();
         }
-        await Promise.allSettled(pending);
-        for (const key of Array.from(this.warmTracks.keys())) {
+        return pending;
+    }
+
+    async cancelGuildWarmups(guildId: string): Promise<void> {
+        const prefix = `${guildId}:`;
+        for (const key of this.warmTracks.keys()) {
             if (key.startsWith(prefix)) this.warmTracks.delete(key);
         }
-        const stillActive = Array.from(this.warmupAbortControllers.keys()).some((key) => key.startsWith(prefix)) ||
-            Array.from(this.warmupInFlight.keys()).some((key) => key.startsWith(prefix));
-        if (!stillActive) this.warmupGenerationByGuild.delete(guildId);
+        // Dès le premier await, ces clés peuvent appartenir à une autre session.
+        await Promise.allSettled(this.abortGuildWarmups(guildId));
     }
 
     private async withWarmupSlot(signal: AbortSignal, operation: () => Promise<void>): Promise<void> {
@@ -2368,7 +2383,7 @@ export class AudioWrapper extends EventEmitter {
             url,
         ];
 
-        return new Promise((resolve) => {
+        return new Promise<{ info: any | null; ytdlpErrors: string }>((resolve) => {
             let stdout = '';
             let stderr = '';
             let settled = false;
@@ -2384,7 +2399,6 @@ export class AudioWrapper extends EventEmitter {
                 if (settled) return;
                 settled = true;
                 clearTimeout(timer);
-                void this.cleanupRunDirectory(runDir);
                 resolve({ info, ytdlpErrors: errors });
             };
 
@@ -2435,7 +2449,7 @@ export class AudioWrapper extends EventEmitter {
                     finish(null);
                 }
             });
-        });
+        }).finally(() => this.cleanupRunDirectory(runDir));
     }
 
     private extractAudioBitrateKbps(info: any): number | null {
@@ -2542,9 +2556,8 @@ export class AudioWrapper extends EventEmitter {
                         streamUrl: track.url,
                         timestamp: Date.now(),
                     });
-                    log.info(`Pré-vérifié: ${track.title}`);
                 } catch (error) {
-                    log.error(`Erreur de pré-vérification pour ${track.title}:`, error);
+                    log.error('Erreur de pré-vérification audio');
                 }
             }
         } finally {
@@ -2617,7 +2630,6 @@ export class AudioWrapper extends EventEmitter {
         for (const controller of this.warmupAbortControllers.values()) controller.abort();
         this.warmupInFlight.clear();
         this.warmupAbortControllers.clear();
-        this.warmupGenerationByGuild.clear();
         this.preloadingGuilds.clear();
         this.lastSourceModeByGuild.clear();
         mediaCacheManager.clearAll();

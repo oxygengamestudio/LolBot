@@ -1,6 +1,6 @@
 {
   "name": "lolbot",
-  "version": "1.2.4",
+  "version": "1.2.5",
   "description": "Bot Discord de musique bilingue avec pipeline vocal durci",
   "main": "dist/index.js",
   "type": "module",
@@ -10,6 +10,7 @@
     "doctor": "node dist/doctor.js",
     "typecheck": "tsc --noEmit -p tsconfig.json",
     "test": "node scripts/test.mjs",
+    "test:audio": "node scripts/check-audio-offline.mjs",
     "test:coverage": "node scripts/test.mjs --coverage",
     "start": "node dist/index.js",
     "dev": "node scripts/dev-watch.mjs",

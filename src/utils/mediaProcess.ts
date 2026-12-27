@@ -54,6 +54,11 @@ export function getSafeChildEnv(tempDir: string = config.paths.cache): NodeJS.Pr
         }
     }
 
+    // Node réinjecte cette variable dans spawn(), même avec un environnement
+    // filtré. Un outil interrompu ne doit pas laisser de rapport V8 tronqué
+    // dans les mesures du bot.
+    if (process.env.NODE_V8_COVERAGE) safeEnv.NODE_V8_COVERAGE = '';
+
     safeEnv.TMPDIR = tempDir;
     safeEnv.TMP = tempDir;
     safeEnv.TEMP = tempDir;

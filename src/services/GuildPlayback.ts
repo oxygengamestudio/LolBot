@@ -80,10 +80,15 @@ export interface GuildRuntime {
     activeResource: AudioResource | null;
     /** Ressource remise au player, en attente de l'événement Playing. */
     pendingStart: PendingPlaybackStart | null;
+    /** Avant Playing, seule la transition qui a fourni le flux peut décider de son échec. */
+    confirmation: { resource: AudioResource; controller: AbortController } | null;
+    /** Figer le flux Opus à la position exacte où sa reconstruction a été demandée. */
+    volumePause: { resource: AudioResource; position: number } | null;
+    volumeTransition: Promise<boolean> | null;
     /** Piste que le démarrage en vol est en train de préparer (état `starting`). */
     startingTrack: Track | null;
-    /** Ressources retirées récemment : leurs événements tardifs sont ignorés. */
-    retiredResources: Map<string, NodeJS.Timeout>;
+    /** L'identité de la ressource distingue deux lectures immédiates d'un même titre. */
+    retiredResources: WeakSet<AudioResource>;
     warmedTrackId: string | null;
     /** Piste suivante dont le fondu est en préparation ou attaché au mixeur. */
     crossfadeNext: Track | null;
@@ -91,8 +96,13 @@ export interface GuildRuntime {
     crossfadedTrack: Track | null;
     /** Piste déjà relancée une fois après une coupure de flux : pas de seconde reprise. */
     recoveredTrack: Track | null;
+    recoveryOperationId: string | null;
     lastTrackEnd: { trackId: string | null; at: number } | null;
 
+    /** Invalide les commandes différées lors d'un arrêt, sans les annuler au passage de piste. */
+    commandEpoch: number;
+    /** Les réglages de volume peuvent changer pendant une préparation audio. */
+    volumeRevision: number;
     transitionNonce: number;
     transitionLock: Promise<void> | null;
     sessionAbort: AbortController | null;
@@ -101,7 +111,7 @@ export interface GuildRuntime {
     bufferingWatchdog: NodeJS.Timeout | null;
 
     connectionAttempt: Promise<VoiceConnection | null> | null;
-    reconnectAttempt: { promise: Promise<boolean>; signal: AbortSignal } | null;
+    reconnectAttempt: { promise: Promise<boolean>; signal: AbortSignal; transitionNonce: number; track: Track | null } | null;
     intentionalConnectionDestroy: Set<VoiceConnection>;
 }
 
@@ -109,13 +119,19 @@ export function createGuildRuntime(): GuildRuntime {
     return {
         activeResource: null,
         pendingStart: null,
+        confirmation: null,
+        volumePause: null,
+        volumeTransition: null,
         startingTrack: null,
-        retiredResources: new Map(),
+        retiredResources: new WeakSet(),
         warmedTrackId: null,
         crossfadeNext: null,
         crossfadedTrack: null,
         recoveredTrack: null,
+        recoveryOperationId: null,
         lastTrackEnd: null,
+        commandEpoch: 0,
+        volumeRevision: 0,
         transitionNonce: 0,
         transitionLock: null,
         sessionAbort: null,

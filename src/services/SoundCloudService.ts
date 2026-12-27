@@ -1,7 +1,6 @@
 import type { Track } from '../types/index.js';
 import { httpRequest } from '../utils/httpClient.js';
 import { logger } from '../utils/Logger.js';
-import { sanitizeUrlForLogs } from '../utils/networkSafety.js';
 import type { MediaSearchContext, UrlMediaProvider } from './providers/MediaProvider.js';
 import { AsyncSemaphore, ytdlpRunner, type YtdlpRunner } from './providers/YtdlpRunner.js';
 
@@ -122,7 +121,7 @@ export class SoundCloudService implements UrlMediaProvider {
             });
         } catch (error) {
             if (error instanceof Error && error.name === 'AbortError') throw error;
-            log.warn(`Piste SoundCloud indisponible: ${sanitizeUrlForLogs(url)}`, error);
+            log.warn('Piste SoundCloud indisponible');
             return null;
         }
     }

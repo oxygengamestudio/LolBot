@@ -134,6 +134,11 @@ export class GuildSettingsManager {
         };
     }
 
+    /** Undefined while loading. Queue events must not assume the default in that case. */
+    getCachedQueueRecoveryEnabled(guildId: string): boolean | undefined {
+        return this.cache.get(guildId)?.queueRecoveryEnabled;
+    }
+
     async getSettings(guildId: string): Promise<GuildSettings> {
         if (!/^\d{17,20}$/.test(guildId)) throw new Error('Invalid guild ID');
         if (this.cache.has(guildId)) {

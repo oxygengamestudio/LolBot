@@ -199,9 +199,11 @@ after(async () => {
     const manager = modules.queueModule.queueManager as any;
     for (const runtime of manager.runtimes.values()) {
         if (runtime.bufferingWatchdog) clearTimeout(runtime.bufferingWatchdog);
-        for (const timer of runtime.retiredResources.values()) clearTimeout(timer);
     }
     manager.queues.clear();
+    const { incidentJournal } = await import('../src/services/IncidentJournal.js');
+    await incidentJournal.flush();
+    await new Promise<void>(resolve => setImmediate(resolve));
     restore?.();
     await rm(testDataDir, { recursive: true, force: true });
 });
@@ -558,7 +560,6 @@ test('events from a retired resource are identifiable and do not match the repla
 
     assert.equal(manager.shouldIgnorePlayerResourceError(guildId, retired), true);
     assert.equal(manager.shouldIgnorePlayerResourceError(guildId, replacement), false);
-    manager.clearRetiredResources(guildId);
 });
 
 test('a buffering watchdog attempts bounded recovery at the current position', async () => {
@@ -964,7 +965,9 @@ test('Discord can recover Ready after the former 900ms deadline without destroyi
     }
 });
 
-test('opt-in saved-queue recovery still takes precedence over automatic reconnect', async () => {
+test('opt-in saved-queue recovery still takes precedence over automatic reconnect', async t => {
+    const { incidentJournal } = await import('../src/services/IncidentJournal.js');
+    const journal = t.mock.method(incidentJournal, 'record', () => {});
     const manager = modules.queueModule.queueManager as any;
     const settings = modules.guildSettingsManager as any;
     const originalSettings = settings.getSettings;
@@ -978,6 +981,7 @@ test('opt-in saved-queue recovery still takes precedence over automatic reconnec
     try {
         assert.equal(await manager.reconnectWithBackoff(queue, 0), false);
         assert.equal(joins, 0);
+        assert.equal(journal.mock.callCount(), 0, 'aucune reconnexion tentée');
     } finally {
         manager.deleteQueue(queue.guildId, true);
         settings.getSettings = originalSettings;
@@ -1278,7 +1282,7 @@ test('a start that throws leaves the guild idle instead of stuck in starting', a
     }
 });
 
-test('pause and resume move between playing and paused and track the pause reason', () => {
+test('pause and resume move between playing and paused and track the pause reason', async () => {
     const manager = modules.queueModule.queueManager as any;
     const player = new FakeAudioPlayer(false);
     const queue = createQueue('guild-pause-resume', player);
@@ -1292,10 +1296,10 @@ test('pause and resume move between playing and paused and track the pause reaso
         assert.equal(queue.pauseReason, 'user');
         assert.equal(manager.pause(queue.guildId), false, 'déjà en pause');
 
-        assert.equal(manager.resume(queue.guildId), true);
+        assert.equal(await manager.resume(queue.guildId), true);
         assert.equal(queue.playback, 'playing');
         assert.equal(queue.pauseReason, null);
-        assert.equal(manager.resume(queue.guildId), false, 'pas en pause');
+        assert.equal(await manager.resume(queue.guildId), false, 'pas en pause');
     } finally {
         manager.deleteQueue(queue.guildId, true);
     }
@@ -1597,7 +1601,9 @@ test('a track added late gets its crossfade retried until its source is ready', 
     }
 });
 
-test('a direct stream that dies at start is replayed once through yt-dlp before the track is failed', async () => {
+test('a direct stream that dies at start is replayed once through yt-dlp before the track is failed', async t => {
+    const { incidentJournal } = await import('../src/services/IncidentJournal.js');
+    const journal = t.mock.method(incidentJournal, 'record', () => {});
     const manager = modules.queueModule.queueManager as any;
     const wrapper = modules.audioWrapper as any;
     const originalCreateResource = wrapper.createResource;
@@ -1627,9 +1633,16 @@ test('a direct stream that dies at start is replayed once through yt-dlp before 
 
         // Si la reprise lâche aussi tout de suite, la piste est déclarée en échec : pas de boucle.
         await waitFor(() => player.state.status === 'playing', 'la reprise doit jouer');
-        manager.runtime(queue.guildId).lastTrackEnd = null;
+        await manager.runtime(queue.guildId).transitionLock;
         manager.handleTrackEnd(queue, fallbackResource);
         assert.deepEqual(failures, ['stream_ended_early']);
+        const id = journal.mock.calls[0].arguments[0];
+        assert.deepEqual(journal.mock.calls.map(call => call.arguments), [
+            [id, 'playback', 'retry', 'stream_ended_early'],
+            [id, 'playback', 'recovered', 'stream_ended_early'],
+            [id, 'playback', 'failed', 'stream_ended_early'],
+        ]);
+        assert.equal(manager.runtime(queue.guildId).recoveredTrack, null);
         assert.equal(queue.currentTrack, null);
     } finally {
         manager.off('trackFailed', listener);
@@ -1637,4 +1650,553 @@ test('a direct stream that dies at start is replayed once through yt-dlp before 
         wrapper.createResource = originalCreateResource;
         wrapper.markDirectStreamUnreliable = originalMark;
     }
+});
+
+for (const withLateResource of [false, true]) {
+    test('skip during a second resolution preserves the next copy of the same track, late resource=' + withLateResource, async t => {
+        const manager = modules.queueModule.queueManager as any;
+        const queue = createQueue('guild-skip-retry-' + withLateResource, new FakeAudioPlayer(true));
+        const first = track('same');
+        const next = track('same');
+        const last = track('last');
+        queue.tracks.push(first, next, last);
+        const retry = Promise.withResolvers<unknown>();
+        const created: Track[] = [];
+        const failures: Track[] = [];
+        const released: unknown[] = [];
+        const late = withLateResource ? resource(first.id, 123) : null;
+        const onFailed = (_queue: unknown, failed: Track) => failures.push(failed);
+        manager.on('trackFailed', onFailed);
+        t.after(() => {
+            manager.off('trackFailed', onFailed);
+            manager.deleteQueue(queue.guildId, true);
+        });
+        t.mock.method(modules.audioWrapper, 'teardownResource', (item: unknown) => released.push(item));
+        t.mock.method(modules.audioWrapper, 'createResource', async (_id: string, selected: Track) => {
+            created.push(selected);
+            if (selected !== first) return resource(selected.id);
+            return created.length === 1 ? null : retry.promise;
+        });
+        const start = manager.playNext(queue.guildId);
+        await waitFor(() => created.length === 2, 'seconde résolution attendue');
+        assert.equal(manager.skip(queue.guildId), true);
+        retry.resolve(late);
+        assert.equal((await start).code, 'cancelled');
+        await waitFor(() => queue.currentTrack === next, 'la deuxième occurrence doit démarrer');
+        assert.deepEqual(queue.tracks, [last]);
+        assert.deepEqual(created, [first, first, next]);
+        assert.deepEqual(failures, []);
+        assert.deepEqual(released, late ? [late] : []);
+    });
+}
+
+test('a queued transition from before stop cannot consume the next session', async t => {
+    const manager = modules.queueModule.queueManager as any;
+    const queue = createQueue('guild-old-transition', new FakeAudioPlayer(true));
+    t.after(() => manager.deleteQueue(queue.guildId, true));
+    queue.tracks.push(track('old'));
+    const next = track('fresh');
+    const create = t.mock.method(modules.audioWrapper, 'createResource', async () => resource('fresh'));
+    const pending = manager.playNext(queue.guildId);
+    manager.stop(queue.guildId);
+    queue.tracks.push(next);
+    assert.equal((await pending).code, 'cancelled');
+    assert.equal(create.mock.callCount(), 0);
+    assert.deepEqual(queue.tracks, [next]);
+});
+
+test('command epochs are specific to a guild, survive deletion and do not change on skip', async t => {
+    const manager = modules.queueModule.queueManager as any;
+    const id = 'guild-epoch';
+    const initial = manager.getCommandEpoch(id);
+    const queue = createQueue(id, new FakeAudioPlayer(true));
+    t.after(() => manager.deleteQueue(id, true));
+    queue.currentTrack = track('one');
+    queue.playback = 'playing';
+    assert.equal(manager.skip(id), true);
+    assert.equal(manager.getCommandEpoch(id), initial);
+    manager.stop(id);
+    const stopped = manager.getCommandEpoch(id);
+    assert.ok(stopped > initial);
+    manager.deleteQueue(id, true);
+    createQueue(id, new FakeAudioPlayer(true));
+    assert.ok(manager.getCommandEpoch(id) > stopped);
+    assert.equal(manager.getCommandEpoch('guild-unrelated'), 0);
+});
+
+test('a delayed seek cannot target a new occurrence of the same video', async t => {
+    const manager = modules.queueModule.queueManager as any;
+    const queue = createQueue('guild-wrong-seek', new FakeAudioPlayer(true));
+    t.after(() => manager.deleteQueue(queue.guildId, true));
+    const first = track('repeated');
+    queue.currentTrack = first;
+    queue.playback = 'playing';
+    const create = t.mock.method(modules.audioWrapper, 'createResource', async () => resource('repeated'));
+    const seek = manager.seekTo(queue.guildId, 20, first);
+    queue.currentTrack = track('repeated');
+    assert.equal(await seek, false);
+    assert.equal(await manager.seekTo(queue.guildId, 20, first), false);
+    assert.equal(create.mock.callCount(), 0);
+});
+
+test('seek leaves an empty-channel pause and its reason intact', async t => {
+    const manager = modules.queueModule.queueManager as any;
+    const queue = createQueue('guild-paused-seek', new FakeAudioPlayer(true));
+    t.after(() => manager.deleteQueue(queue.guildId, true));
+    queue.currentTrack = track('paused');
+    queue.playback = 'paused';
+    queue.pauseReason = 'empty_channel';
+    queue.pausedAt = Date.now();
+    const seekResource = resource('paused');
+    seekResource.metadata.startSeconds = 20;
+    t.mock.method(modules.audioWrapper, 'createResource', async () => seekResource);
+    assert.equal(await manager.seekTo(queue.guildId, 20, queue.currentTrack), true);
+    assert.equal(queue.playback, 'paused');
+    assert.equal(queue.pauseReason, 'empty_channel');
+    assert.equal(manager.getCurrentTime(queue.guildId), 20);
+});
+
+test('simultaneous crossfades defer and share one cache sweep using the latest active tracks', async t => {
+    await new Promise<void>(resolve => setImmediate(resolve));
+    const manager = modules.queueModule.queueManager as any;
+    const queues = ['a', 'b'].map(id => createQueue('guild-prune-' + id, new FakeAudioPlayer(true)));
+    t.after(() => queues.forEach(queue => manager.deleteQueue(queue.guildId, true)));
+    const scans: Set<string>[] = [];
+    t.mock.method(modules.mediaCacheManager, 'clearUnused', async (tracks: Set<string>) => { scans.push(tracks); });
+    for (const queue of queues) {
+        queue.currentTrack = track('first-' + queue.guildId);
+        queue.playback = 'playing';
+        const second = track('next-' + queue.guildId);
+        queue.tracks.push(second);
+        assert.equal(manager.completeCrossfade(queue, second), true);
+    }
+    assert.equal(scans.length, 0);
+    queues[0].tracks.push(track('fresh-before-sweep'));
+    await new Promise<void>(resolve => setImmediate(resolve));
+    assert.equal(scans.length, 1);
+    assert.equal(scans[0]!.has('fresh-before-sweep'), true);
+    for (const queue of queues) assert.equal(scans[0]!.has(queue.currentTrack.id), true);
+});
+
+for (const faster of ['voice', 'source']) {
+    test('connection and source timings are independent when the faster step is ' + faster, async t => {
+        const manager = modules.queueModule.queueManager as any;
+        const queue = createQueue('guild-timings-' + faster, new FakeAudioPlayer(true));
+        t.after(() => manager.deleteQueue(queue.guildId, true));
+        const connection = queue.connection;
+        queue.connection = null;
+        queue.tracks.push(track('sample'));
+        const voice = Promise.withResolvers<void>();
+        const source = Promise.withResolvers<void>();
+        let now = 10000;
+        t.mock.method(Date, 'now', () => now);
+        t.mock.method(manager, 'joinChannel', async () => {
+            await voice.promise;
+            return queue.connection = connection;
+        });
+        t.mock.method(modules.audioWrapper, 'createResource', async () => {
+            await source.promise;
+            return resource('sample');
+        });
+        const start = manager.playNext(queue.guildId);
+        await new Promise<void>(resolve => setImmediate(resolve));
+        now += 200;
+        (faster === 'voice' ? voice : source).resolve();
+        await new Promise<void>(resolve => setImmediate(resolve));
+        now += 2800;
+        (faster === 'source' ? voice : source).resolve();
+        assert.equal((await start).status, 'started');
+        assert.equal(queue.lastStartMetrics.joinMs, faster === 'voice' ? 200 : 3000);
+        assert.equal(queue.lastStartMetrics.resourceMs, faster === 'source' ? 200 : 3000);
+    });
+}
+
+test('two calls in the same tick reserve a single start before taking the transition lock', async t => {
+    const { canBeginPlayback } = await import('../src/services/GuildPlayback.js');
+    const manager = modules.queueModule.queueManager as any;
+    const queue = createQueue('guild-reserved', new FakeAudioPlayer(true));
+    t.after(() => manager.deleteQueue(queue.guildId, true));
+    const a = track('a'), b = track('b');
+    queue.tracks.push(a, b);
+    const prepare = t.mock.method(modules.audioWrapper, 'createResource', async (_id: string, item: Track) => resource(item.id));
+    const first = manager.playNext(queue.guildId);
+    const busy = !canBeginPlayback(queue);
+    await Promise.all([first, manager.playNext(queue.guildId)]);
+    assert.equal(busy, true);
+    assert.equal(prepare.mock.callCount(), 1);
+    assert.equal(queue.currentTrack, a);
+    assert.deepEqual(queue.tracks, [b]);
+});
+
+test('a second skip before a reserved transition cannot abandon a queue', async t => {
+    const manager = modules.queueModule.queueManager as any;
+    const queue = createQueue('guild-double-skip', new FakeAudioPlayer(true));
+    t.after(() => manager.deleteQueue(queue.guildId, true));
+    const a = track('aa'), b = track('bb'), c = track('cc');
+    queue.tracks.push(a, b, c);
+    const retry = Promise.withResolvers<null>();
+    let count = 0;
+    t.mock.method(modules.audioWrapper, 'createResource', async (_id: string, item: Track) => {
+        if (item !== a) return resource(item.id);
+        return ++count === 1 ? null : retry.promise;
+    });
+    const first = manager.playNext(queue.guildId);
+    await waitFor(() => count === 2, 'seconde tentative attendue');
+    assert.equal(manager.skip(queue.guildId), true);
+    const duplicate = manager.skip(queue.guildId);
+    retry.resolve(null);
+    await first;
+    assert.equal(duplicate, false);
+    await waitFor(() => queue.currentTrack === b, 'démarrage réservé de B');
+    assert.deepEqual(queue.tracks, [c]);
+});
+
+for (const action of ['remove', 'range', 'move', 'clear']) {
+    test('a queue edit cancels the displaced start during resolution: ' + action, async t => {
+        const manager = modules.queueModule.queueManager as any;
+        const queue = createQueue('guild-change-head-' + action, new FakeAudioPlayer(true));
+        t.after(() => manager.deleteQueue(queue.guildId, true));
+        const first = track('same-id'), second = track('same-id');
+        queue.tracks.push(first, second);
+        const pending = Promise.withResolvers<unknown>();
+        const orphan = resource(first.id, 100);
+        const released = t.mock.method(modules.audioWrapper, 'teardownResource', () => {});
+        const create = t.mock.method(modules.audioWrapper, 'createResource', async (_id: string, item: Track) =>
+            item === first ? pending.promise : resource(item.id, 200));
+        const started = manager.playNext(queue.guildId);
+        await waitFor(() => create.mock.callCount() === 1, 'préparation en cours');
+        if (action === 'clear') manager.clearUpcoming(queue.guildId);
+        if (action === 'remove') manager.removeTrackAt(queue.guildId, 0);
+        if (action === 'range') manager.removeTracksRange(queue.guildId, 0, 1);
+        if (action === 'move') manager.moveTrack(queue.guildId, 0, 1);
+        pending.resolve(orphan);
+        assert.equal((await started).code, 'cancelled');
+        assert.equal(released.mock.calls.filter(call => Object.is(call.arguments[0], orphan)).length, 1);
+        if (action === 'clear') {
+            await waitFor(() => queue.playback === 'idle', 'retour au repos');
+            assert.equal(queue.currentTrack, null);
+        } else {
+            await waitFor(() => queue.currentTrack === second, 'nouvelle tête attendue');
+        }
+        assert.deepEqual(queue.tracks, action === 'move' ? [first] : []);
+    });
+}
+
+test('removing the pending resource while buffering ignores its later Playing event', async t => {
+    const manager = modules.queueModule.queueManager as any;
+    const player = new FakeAudioPlayer(false);
+    const queue = createQueue('guild-change-buffering', player);
+    t.after(() => manager.deleteQueue(queue.guildId, true));
+    const first = track('buffered');
+    const prepared = resource(first.id);
+    queue.tracks.push(first);
+    t.mock.method(modules.audioWrapper, 'createResource', async () => prepared);
+    const started = manager.playNext(queue.guildId);
+    await waitFor(() => player.state.status === 'buffering', 'ressource transmise au lecteur');
+    manager.clearUpcoming(queue.guildId);
+    player.transition('playing', prepared);
+    assert.equal((await started).code, 'cancelled');
+    assert.equal(queue.currentTrack, null);
+    assert.equal(manager.runtime(queue.guildId).activeResource, null);
+});
+
+test('volume changed while preparing the first resource is applied before handing it to the player', async t => {
+    const manager = modules.queueModule.queueManager as any;
+    const queue = createQueue('guild-volume-during-start', new FakeAudioPlayer(true));
+    t.after(() => manager.deleteQueue(queue.guildId, true));
+    const item = track('level');
+    queue.tracks.push(item);
+    const initial = resource(item.id, 100);
+    const muted = resource(item.id, 101);
+    const pending = Promise.withResolvers<unknown>();
+    const levels: number[] = [];
+    const play = t.mock.method(queue.player, 'play');
+    t.mock.method(modules.audioWrapper, 'createResource', async (...args: unknown[]) => {
+        levels.push(Number(args[4]));
+        return levels.length === 1 ? pending.promise : muted;
+    });
+    const release = t.mock.method(modules.audioWrapper, 'teardownResource', () => {});
+    const started = manager.playNext(queue.guildId);
+    await waitFor(() => levels.length === 1, 'première ressource en attente');
+    manager.setVolume(queue.guildId, 0);
+    pending.resolve(initial);
+    assert.equal((await started).status, 'started');
+    assert.deepEqual(levels, [100, 0]);
+    assert.equal(queue.volume, 0);
+    assert.equal(release.mock.calls[0]?.arguments[0], initial);
+    assert.equal(play.mock.callCount(), 1);
+    assert.equal(play.mock.calls[0].arguments[0], muted);
+});
+
+test('resuming a paused passthrough track after mute never unpauses the original packets', async t => {
+    const manager = modules.queueModule.queueManager as any;
+    const player = new FakeAudioPlayer(true);
+    const queue = createQueue('guild-mute-paused', player);
+    t.after(() => manager.deleteQueue(queue.guildId, true));
+    queue.currentTrack = track('paused-opus');
+    queue.playback = 'paused';
+    queue.pauseReason = 'user';
+    queue.pausedAt = Date.now();
+    queue.startedAt = queue.pausedAt - 7000;
+    const original = { ...resource('paused-opus'), volume: undefined };
+    const muted = resource('paused-opus');
+    muted.metadata.startSeconds = 7;
+    manager.runtime(queue.guildId).activeResource = original;
+    player.state = { status: 'paused', resource: original };
+    const unpause = t.mock.method(player, 'unpause');
+    const prepare = t.mock.method(modules.audioWrapper, 'createResource', async () => muted);
+    assert.equal(await manager.setVolume(queue.guildId, 0), true);
+    assert.equal(queue.playback, 'paused');
+    assert.equal(await manager.resume(queue.guildId), true);
+    assert.equal(unpause.mock.callCount(), 0);
+    assert.equal(prepare.mock.calls[0].arguments[2], 7);
+    assert.equal(prepare.mock.calls[0].arguments[4], 0);
+    assert.equal(queue.playback, 'playing');
+    assert.equal(manager.runtime(queue.guildId).activeResource, muted);
+});
+
+test('two deferred relative seeks start from the last confirmed position and clamp at the end', async t => {
+    const manager = modules.queueModule.queueManager as any;
+    const queue = createQueue('guild-delta-seek', new FakeAudioPlayer(true));
+    t.after(() => manager.deleteQueue(queue.guildId, true));
+    queue.currentTrack = { ...track('delta'), duration: 55 };
+    queue.playback = 'playing';
+    queue.startedAt = Date.now() - 30000;
+    const positions: number[] = [];
+    t.mock.method(modules.audioWrapper, 'createResource', async (_id: string, item: Track, pos: number) => {
+        positions.push(pos);
+        const made = resource(item.id);
+        made.metadata.startSeconds = pos;
+        return made;
+    });
+    const advance = (by: number) => manager.seekBy(queue.guildId, by, queue.currentTrack);
+    assert.deepEqual(await Promise.all([advance(10), advance(10), advance(10), advance(-100)]), [40, 50, 54, 0]);
+    assert.deepEqual(positions, [40, 50, 54, 0]);
+});
+
+test('a failed seek after resource replacement restores the previous paused position', async t => {
+    const manager = modules.queueModule.queueManager as any;
+    const player = new FakeAudioPlayer(true);
+    const queue = createQueue('guild-seek-rollback', player);
+    t.after(() => manager.deleteQueue(queue.guildId, true));
+    queue.currentTrack = track('rollback');
+    queue.playback = 'paused';
+    queue.pauseReason = 'empty_channel';
+    queue.pausedAt = Date.now();
+    queue.startedAt = queue.pausedAt - 12000;
+    const original = resource('rollback', 50);
+    manager.runtime(queue.guildId).activeResource = original;
+    const positions: number[] = [];
+    t.mock.method(modules.audioWrapper, 'createResource', async (_id: string, item: Track, pos: number) => {
+        positions.push(pos);
+        const made = resource(item.id, 100 + pos);
+        made.metadata.startSeconds = pos;
+        return made;
+    });
+    t.mock.method(manager, 'waitForPlaybackStart', async () => positions.length === 2);
+    assert.equal(await manager.seekTo(queue.guildId, 35), false);
+    assert.deepEqual(positions, [35, 12]);
+    assert.equal(queue.playback, 'paused');
+    assert.equal(queue.pauseReason, 'empty_channel');
+    assert.equal(manager.getCurrentTime(queue.guildId), 12);
+    assert.ok(manager.runtime(queue.guildId).activeResource);
+});
+
+test('no ghost current track remains if seek and restoration both fail to play', async t => {
+    const manager = modules.queueModule.queueManager as any;
+    const queue = createQueue('guild-seek-both-fail', new FakeAudioPlayer(false));
+    t.after(() => manager.deleteQueue(queue.guildId, true));
+    queue.currentTrack = track('lost');
+    queue.playback = 'playing';
+    manager.runtime(queue.guildId).activeResource = resource('lost');
+    t.mock.method(modules.audioWrapper, 'createResource', async () => resource('lost'));
+    t.mock.method(manager, 'waitForPlaybackStart', async () => false);
+    assert.equal(await manager.seekTo(queue.guildId, 35), false);
+    assert.equal(queue.currentTrack, null);
+    assert.equal(queue.playback, 'idle');
+    assert.equal(manager.runtime(queue.guildId).activeResource, null);
+});
+
+test('a missing source reports an isolated retry and its outcome without a fake zero-ms connection', async t => {
+    const { incidentJournal } = await import('../src/services/IncidentJournal.js');
+    const { runtimeTelemetry } = await import('../src/services/RuntimeTelemetry.js');
+    const manager = modules.queueModule.queueManager as any;
+    const queue = createQueue('guild-private', new FakeAudioPlayer(true));
+    t.after(() => manager.deleteQueue(queue.guildId, true));
+    const selected = track('private-name');
+    queue.tracks.push(selected);
+    let attempts = 0;
+    const before = runtimeTelemetry.getSnapshot();
+    const journal = t.mock.method(incidentJournal, 'record', () => {});
+    t.mock.method(modules.audioWrapper, 'createResource', async () => ++attempts > 1 ? resource(selected.id) : null);
+    assert.equal((await manager.playNext(queue.guildId)).status, 'started');
+    const after = runtimeTelemetry.getSnapshot();
+    assert.equal(after.sourceRetries, before.sourceRetries + 1);
+    assert.equal(after.playbackRetries, before.playbackRetries);
+    assert.equal(after.joinSamples, before.joinSamples);
+    assert.equal(queue.lastStartMetrics.joinMs, null);
+    assert.equal(after.activePlaybacks, before.activePlaybacks! + 1);
+    queue.playback = 'paused';
+    assert.equal(runtimeTelemetry.getSnapshot().activePlaybacks, before.activePlaybacks);
+    const id = journal.mock.calls[0].arguments[0];
+    assert.ok(id);
+    assert.match(id, /^[a-f0-9-]{36}$/);
+    assert.deepEqual(journal.mock.calls.map(call => call.arguments), [
+        [id, 'source', 'retry', 'resource_failed'],
+        [id, 'source', 'recovered', 'resource_failed'],
+    ]);
+});
+
+for (const failure of ['volume', 'resolve', 'player']) {
+    test(`one terminal event per failed attempt during a ${failure} change`, async t => {
+        const { incidentJournal } = await import('../src/services/IncidentJournal.js');
+        const manager = modules.queueModule.queueManager as any;
+        const queue = createQueue('guild-incident-' + failure, new FakeAudioPlayer(false));
+        t.after(() => manager.deleteQueue(queue.guildId, true));
+        const selected = track('song');
+        queue.tracks.push(selected);
+        const journal = t.mock.method(incidentJournal, 'record', () => {});
+        let attempts = 0;
+        t.mock.method(modules.audioWrapper, 'createResource', async () => {
+            if (failure === 'player') return resource(selected.id);
+            if (++attempts !== 2) return null;
+            if (failure === 'resolve') throw new Error('test failure');
+            manager.setVolume(queue.guildId, 20);
+            return resource(selected.id);
+        });
+        if (failure === 'player') {
+            t.mock.method(manager, 'waitForPlaybackStart', async () => false);
+            let plays = 0;
+            t.mock.method(queue.player, 'play', () => { if (++plays === 2) throw new Error('test failure'); });
+        }
+        if (failure === 'volume') {
+            assert.equal((await manager.playNext(queue.guildId)).code, 'resource_failed');
+        } else {
+            await assert.rejects(manager.playNext(queue.guildId), /test failure/);
+        }
+        const [id, stage, , reason] = journal.mock.calls[0].arguments;
+        assert.deepEqual(journal.mock.calls.map(call => call.arguments), [
+            [id, stage, 'retry', reason],
+            [id, stage, 'failed', reason],
+        ]);
+        assert.equal(manager.runtime(queue.guildId).activeResource, null);
+        assert.equal(queue.playback, 'idle');
+    });
+}
+
+test('an unsuccessful join counts the completed preparation stages without a successful playback sample', async t => {
+    const { runtimeTelemetry } = await import('../src/services/RuntimeTelemetry.js');
+    const manager = modules.queueModule.queueManager as any;
+    const queue = createQueue('guild-join-latency', new FakeAudioPlayer(true));
+    t.after(() => manager.deleteQueue(queue.guildId, true));
+    queue.connection = null;
+    queue.tracks.push(track('unknown'));
+    t.mock.method(manager, 'joinChannel', async () => null);
+    t.mock.method(modules.audioWrapper, 'createResource', async () => resource('unknown'));
+    const before = runtimeTelemetry.getSnapshot();
+    assert.equal((await manager.playNext(queue.guildId)).code, 'voice_join_failed');
+    const after = runtimeTelemetry.getSnapshot();
+    assert.equal(after.joinSamples, before.joinSamples + 1);
+    assert.equal(after.resolutionSamples, before.resolutionSamples + 1);
+    assert.equal(after.startSamples, before.startSamples);
+});
+
+for (const outcome of ['confirmed', 'timeout', 'stopped'] as const) {
+    test(`an already-ready connection still requires Discord to confirm the new channel (${outcome})`, async t => {
+        const manager = modules.queueModule.queueManager as any;
+        const queue = createQueue('guild-move-' + outcome, new FakeAudioPlayer(true));
+        t.after(() => manager.deleteQueue(queue.guildId, true));
+        const previous = queue.voiceChannel;
+        const target = { id: 'target', isVoiceBased: () => true };
+        const connection = Object.assign(new FakeVoiceConnection(), { rejoin: () => true });
+        queue.connection = connection;
+        t.mock.timers.enable({ apis: ['setTimeout'] });
+        const move = manager.moveToChannel(queue, target);
+        await new Promise(resolve => setImmediate(resolve));
+        assert.equal(manager.isMoving(queue), true);
+        assert.equal(queue.voiceChannel, previous);
+        assert.equal(connection.subscribeCalls, 0);
+        const user = { id: 'someone', guild: { id: queue.guildId }, client: { user: { id: 'bot' } } };
+        const old = { ...user, channelId: previous.id };
+        const next = { ...user, channelId: target.id, channel: target };
+        manager.handleVoiceStateChange(old, next);
+        assert.equal(queue.voiceChannel, previous);
+        if (outcome === 'confirmed') manager.handleVoiceStateChange({ ...old, id: 'bot' }, { ...next, id: 'bot' });
+        if (outcome === 'timeout') t.mock.timers.tick(manager.voiceMoveTimeoutMs);
+        if (outcome === 'stopped') manager.stop(queue.guildId);
+        assert.equal(await move, outcome === 'confirmed');
+        assert.equal(manager.isMoving(queue), false);
+        assert.equal(connection.destroyCalls, 0);
+        assert.equal(connection.subscribeCalls, outcome === 'confirmed' ? 1 : 0);
+        assert.equal(queue.voiceChannel, outcome === 'confirmed' ? target : previous);
+    });
+}
+
+for (const event of ['ready', 'error'] as const) {
+    test(`late voice move ${event} does not use or replace a new connection`, async t => {
+        const manager = modules.queueModule.queueManager as any;
+        const queue = createQueue('guild-late-move-' + event, new FakeAudioPlayer(true));
+        t.after(() => manager.deleteQueue(queue.guildId, true));
+        const old = Object.assign(new FakeVoiceConnection(), { rejoin: () => true });
+        old.state.status = 'connecting';
+        queue.connection = old;
+        const join = t.mock.method(manager, 'joinChannel', async () => null);
+        const moved = manager.moveToChannel(queue, { id: 'target' });
+        const next = new FakeVoiceConnection();
+        queue.connection = next;
+        if (event === 'ready') old.transition('ready');
+        else old.emit('error', new Error('former voice channel unavailable'));
+        assert.equal(await moved, false);
+        assert.equal(next.destroyCalls, 0);
+        assert.equal(next.subscribeCalls, 0);
+        assert.equal(queue.connection, next);
+        assert.equal(join.mock.callCount(), 0);
+    });
+}
+
+test('a refused unpause keeps the confirmed time and the original pause reason', async t => {
+    const manager = modules.queueModule.queueManager as any;
+    const player = new FakeAudioPlayer(false);
+    const queue = createQueue('guild-unpause-failed', player);
+    t.after(() => manager.deleteQueue(queue.guildId, true));
+    const pausedAt = Date.now() - 15_000;
+    Object.assign(queue, { currentTrack: track('paused'), playback: 'paused', pauseReason: 'empty_channel',
+        pausedAt, startedAt: pausedAt - 12_000, totalPausedTime: 0 });
+    t.mock.method(player, 'unpause', () => false);
+    assert.equal(await manager.resume(queue.guildId), false);
+    assert.equal(queue.pausedAt, pausedAt);
+    assert.equal(queue.totalPausedTime, 0);
+    assert.equal(queue.pauseReason, 'empty_channel');
+    assert.equal(manager.getCurrentTime(queue.guildId), 12);
+});
+
+test('automatic voice reconnect reports a single correlated outcome across concurrent requests', async t => {
+    const { incidentJournal } = await import('../src/services/IncidentJournal.js');
+    const manager = modules.queueModule.queueManager as any;
+    const queue = createQueue('guild-voice-events', new FakeAudioPlayer(false));
+    t.after(() => manager.deleteQueue(queue.guildId, true));
+    queue.shouldKeepConnection = true;
+    const journal = t.mock.method(incidentJournal, 'record', () => {});
+    t.mock.method(manager, 'joinChannel', async () => queue.connection = new FakeVoiceConnection());
+    const results = await Promise.all([manager.reconnectWithBackoff(queue, 0), manager.reconnectWithBackoff(queue, 0)]);
+    assert.deepEqual(results, [true, true]);
+    assert.equal(journal.mock.callCount(), 2);
+    const id = journal.mock.calls[0].arguments[0];
+    assert.deepEqual(journal.mock.calls.map(call => call.arguments), [
+        [id, 'reconnect', 'retry', 'disconnected'],
+        [id, 'reconnect', 'recovered', 'disconnected'],
+    ]);
+});
+
+test('two resources created in the same millisecond for the same ID remain distinct', t => {
+    const manager = modules.queueModule.queueManager as any;
+    const queue = createQueue('guild-fast-restart', new FakeAudioPlayer(false));
+    t.after(() => manager.deleteQueue(queue.guildId, true));
+    const previous = resource('same-identity', 100);
+    const next = resource('same-identity', 100);
+    manager.runtime(queue.guildId).activeResource = previous;
+    manager.teardownActiveResource(queue.guildId);
+    manager.runtime(queue.guildId).activeResource = next;
+    assert.equal(manager.shouldIgnorePlayerResourceError(queue.guildId, previous), true);
+    assert.equal(manager.shouldIgnorePlayerResourceError(queue.guildId, next), false);
 });

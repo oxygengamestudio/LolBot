@@ -9,11 +9,11 @@
     VoiceConnectionState,
     AudioPlayerState,
     AudioPlayerPlayingState,
-    AudioPlayerPausedState,
     AudioResource,
 } from '@discordjs/voice';
 import type { VoiceChannel, StageChannel, TextChannel, VoiceState } from 'discord.js';
 import { EventEmitter } from 'events';
+import { randomUUID } from 'node:crypto';
 import type { GuildQueue, PauseReason, PlaybackStatus, Track } from '../types/index.js';
 import { audioWrapper } from '../audio/AudioWrapper.js';
 import { mediaCacheManager } from '../audio/MediaCacheManager.js';
@@ -21,7 +21,8 @@ import { guildSettingsManager } from './GuildSettingsManager.js';
 import { config } from '../config.js';
 import { logger } from '../utils/Logger.js';
 import { runtimeTelemetry } from './RuntimeTelemetry.js';
-import { applyPlaybackTransition, createGuildRuntime, isPlaybackActive, type GuildRuntime } from './GuildPlayback.js';
+import { incidentJournal } from './IncidentJournal.js';
+import { applyPlaybackTransition, canBeginPlayback, createGuildRuntime, isPlaybackActive, type GuildRuntime } from './GuildPlayback.js';
 
 const log = logger.createModuleLogger('QueueManager');
 
@@ -41,6 +42,8 @@ export type PlaybackStartResult =
         code: PlaybackStartFailureCode;
         retryable: boolean;
         track?: Track;
+        /** La piste demandée a échoué, une autre a atteint Playing dans la même transition. */
+        continuedWith?: Track;
     };
 
 type PlaybackRecoveryContext = {
@@ -53,12 +56,17 @@ class QueueManager extends EventEmitter {
     private queues: Map<string, GuildQueue> = new Map();
     /** Tout l'état d'exécution d'une guilde au même endroit (voir GuildPlayback.ts). */
     private runtimes: Map<string, GuildRuntime> = new Map();
+    private commandSequence = 0;
+    private readonly voiceMoves = new WeakMap<GuildQueue, {
+        target: GuildQueue['voiceChannel']; connection: VoiceConnection; confirm: (accepted: boolean) => void;
+    }>();
+    private readonly voiceMoveTimeoutMs = 10_000;
+    private cacheSweepPending = false;
     private readonly playbackStartTimeoutMs = 15_000;
     private readonly voiceRecoveryWaitMs = 5_000;
     private readonly bufferingTimeoutMs = 10_000;
     private readonly crossfadePrepareAttempts = 4;
     private readonly crossfadeRetryDelayMs = 1_500;
-    private readonly retiredResourceRetentionMs = 10_000;
     private readonly voiceDebugLogs = ['1', 'true', 'yes', 'on'].includes(
         (process.env.VOICE_DEBUG_LOGS ?? '').toLowerCase()
     );
@@ -116,6 +124,15 @@ class QueueManager extends EventEmitter {
         return this.queues.get(guildId);
     }
 
+    getCommandEpoch(guildId: string): number {
+        return this.runtimes.get(guildId)?.commandEpoch ?? 0;
+    }
+
+    /** Ordre d'arrivée, indépendant des délais de réponse de Discord et de l'horloge. */
+    nextCommandOrder(): number {
+        return ++this.commandSequence;
+    }
+
     /**
      * Crée une nouvelle file d'attente pour un serveur
      */
@@ -160,25 +177,28 @@ class QueueManager extends EventEmitter {
 
         this.beginQueueSession(guildId);
         this.queues.set(guildId, queue);
-        log.info(`Queue créée pour guild: ${guildId}`);
+        log.debug('File créée');
         return queue;
     }
 
     /**
      * Supprime la file d'attente d'un serveur
      */
-    deleteQueue(guildId: string, manualDisconnect: boolean = false): void {
+    deleteQueue(guildId: string, manualDisconnect = false, options: { preserveRecovery?: boolean; order?: number } = {}): void {
         log.debug(`Suppression de queue pour guild: ${guildId}`);
         const queue = this.queues.get(guildId);
         this.stopVoiceChannelMonitor(guildId);
         this.clearBufferingWatchdog(guildId);
         this.invalidateQueueSession(guildId);
         if (queue) {
-            this.emit('queueDisconnecting', queue, manualDisconnect);
+            // Une fin naturelle ne doit pas annuler un /play encore en recherche.
+            if (manualDisconnect) this.runtime(guildId).commandEpoch = options.order ?? this.nextCommandOrder();
+            this.emit('queueDisconnecting', queue, manualDisconnect, options.preserveRecovery === true);
             queue.isManualDisconnect = manualDisconnect;
             queue.isReconnecting = false;
             queue.reconnectAttempts = 0;
             this.teardownActiveResource(guildId);
+            this.clearTrackRecovery(guildId);
             this.runtime(guildId).pendingStart = null;
             this.clearGuildWarmup(guildId);
 
@@ -200,15 +220,14 @@ class QueueManager extends EventEmitter {
             this.clearLyrics(queue);
             this.queues.delete(guildId);
             this.emit('queueDeleted', guildId, queue);
-            log.info(`Queue supprimée pour guild: ${guildId}`);
+            log.debug('File supprimée');
             this.runtime(guildId).intentionalConnectionDestroy.clear();
             this.runtime(guildId).lastTrackEnd = null;
             this.runtime(guildId).transitionLock = null;
             this.runtime(guildId).connectionAttempt = null;
             this.runtime(guildId).reconnectAttempt = null;
-            this.clearRetiredResources(guildId);
             void audioWrapper.cleanupGuildTemp(guildId);
-            void this.pruneCache();
+            this.pruneCache();
         } else {
             log.warn(`Tentative de suppression d'une queue inexistante: ${guildId}`);
         }
@@ -218,6 +237,7 @@ class QueueManager extends EventEmitter {
      * Rejoint un canal vocal et configure le lecteur audio
      */
     async joinChannel(queue: GuildQueue): Promise<VoiceConnection | null> {
+        if (this.queues.get(queue.guildId) !== queue || queue.isManualDisconnect) return null;
         const existingAttempt = this.runtime(queue.guildId).connectionAttempt;
         if (existingAttempt) {
             log.debug(`Connexion vocale déjà en cours pour guild: ${queue.guildId}`);
@@ -236,7 +256,7 @@ class QueueManager extends EventEmitter {
     }
 
     private async joinChannelInternal(queue: GuildQueue): Promise<VoiceConnection | null> {
-        log.info(`Tentative de connexion au canal vocal: ${queue.voiceChannel.name} (${queue.voiceChannel.id})`);
+        log.info('Tentative de connexion au canal vocal');
         log.debug('Paramètres de connexion:', {
             channelId: queue.voiceChannel.id,
             guildId: queue.guildId,
@@ -260,6 +280,7 @@ class QueueManager extends EventEmitter {
                 queue.connection = null;
             }
 
+            let connection: VoiceConnection | null = null;
             try {
                 log.trace(`Appel de joinVoiceChannel (tentative ${attempt}/${maxAttempts})...`);
                 const joinOptions: Parameters<typeof joinVoiceChannel>[0] & { daveEncryption?: boolean } = {
@@ -270,7 +291,7 @@ class QueueManager extends EventEmitter {
                     daveEncryption: true,
                     selfDeaf: true,
                 };
-                const connection = joinVoiceChannel(joinOptions);
+                connection = joinVoiceChannel(joinOptions);
 
                 queue.connection = connection;
                 this.attachConnectionListeners(queue, connection);
@@ -279,11 +300,9 @@ class QueueManager extends EventEmitter {
 
                 await entersState(connection, VoiceConnectionStatus.Ready, readyTimeoutMs);
 
-                if (this.queues.get(queue.guildId) !== queue || queue.isManualDisconnect) {
-                    this.destroyConnection(queue.guildId, connection);
-                    if (queue.connection === connection) {
-                        queue.connection = null;
-                    }
+                if (this.queues.get(queue.guildId) !== queue || queue.isManualDisconnect || queue.connection !== connection) {
+                    // La bibliothèque peut avoir réutilisé la connexion pour une autre file.
+                    if (this.queues.get(queue.guildId)?.connection !== connection) this.destroyConnection(queue.guildId, connection);
                     return null;
                 }
 
@@ -306,6 +325,9 @@ class QueueManager extends EventEmitter {
             } catch (error) {
                 lastError = error;
                 const activeConnection = queue.connection;
+                if (this.queues.get(queue.guildId) !== queue || queue.isManualDisconnect || activeConnection !== connection) {
+                    return null;
+                }
                 log.warn(`Echec de connexion vocale (tentative ${attempt}/${maxAttempts})`, {
                     status: activeConnection?.state.status ?? 'none',
                     message: (error as Error)?.message ?? String(error),
@@ -347,11 +369,19 @@ class QueueManager extends EventEmitter {
 
         const botUserId = newState.client.user?.id ?? oldState.client.user?.id;
         const isBotVoiceState = !!botUserId && (oldState.id === botUserId || newState.id === botUserId);
+        const move = this.voiceMoves.get(queue);
+        if (isBotVoiceState && move && queue.connection === move.connection && newState.channelId === move.target.id) {
+            queue.voiceChannel = move.target;
+            this.startVoiceChannelMonitor(queue);
+            move.confirm(true);
+            return;
+        }
         if (isBotVoiceState && oldState.channelId === queue.voiceChannel.id) {
+            if (newState.channelId !== oldState.channelId) move?.confirm(false);
             if (newState.channelId && newState.channelId !== queue.voiceChannel.id && newState.channel?.isVoiceBased()) {
                 queue.voiceChannel = newState.channel as VoiceChannel | StageChannel;
                 this.startVoiceChannelMonitor(queue);
-                log.info(`Bot déplacé vers le canal vocal: ${queue.voiceChannel.name} (${queue.voiceChannel.id})`);
+                log.info('Bot déplacé vers un autre canal vocal');
                 return;
             }
 
@@ -363,21 +393,7 @@ class QueueManager extends EventEmitter {
 
                 const resumeOffset = queue.currentTrack ? this.getCurrentTime(guildId) : 0;
                 log.warn('Bot retiré du canal vocal, tentative de reconnexion...');
-                const reconnect = this.reconnectWithBackoff(queue, resumeOffset);
-                const reconnectSignal = this.runtime(guildId).reconnectAttempt?.signal;
-                void reconnect.then((reconnected) => {
-                    if (
-                        !reconnected &&
-                        reconnectSignal &&
-                        !reconnectSignal.aborted &&
-                        !queue.isManualDisconnect &&
-                        this.queues.get(guildId) === queue
-                    ) {
-                        this.deleteQueue(guildId, false);
-                    }
-                }).catch((error) => {
-                    log.warn('Échec de récupération après retrait du canal vocal', error);
-                });
+                void this.reconnectOrRelease(queue, resumeOffset);
                 return;
             }
         }
@@ -412,13 +428,13 @@ class QueueManager extends EventEmitter {
                     const paused = this.pause(guildId);
                     if (paused) {
                         queue.pauseReason = 'empty_channel';
-                        log.info(`Canal vide, pause automatique activée pour guild: ${guildId}`);
+                        log.info('Canal vide, pause automatique activée');
                     }
                 }
                 return;
             }
 
-            log.info(`Canal vocal vide, déconnexion de ${guildId}`);
+            log.info('Canal vocal vide, déconnexion');
             this.deleteQueue(guildId);
             return;
         }
@@ -429,9 +445,9 @@ class QueueManager extends EventEmitter {
             queue.playback === 'paused' &&
             queue.pauseReason === 'empty_channel'
         ) {
-            const resumed = this.resume(guildId);
+            const resumed = await this.resume(guildId);
             if (resumed) {
-                log.info(`Membre revenu, reprise automatique pour guild: ${guildId}`);
+                log.info('Membre revenu, reprise automatique');
             }
         }
     }
@@ -455,26 +471,27 @@ class QueueManager extends EventEmitter {
             if (this.queues.get(queue.guildId) !== queue) {
                 return;
             }
-            this.clearBufferingWatchdog(queue.guildId);
             const retiredResource = 'resource' in oldState ? oldState.resource : null;
-            const activeResource = this.runtime(queue.guildId).activeResource;
-            if (
-                retiredResource &&
-                (this.shouldIgnorePlayerResourceError(queue.guildId, retiredResource) ||
-                    (activeResource && retiredResource !== activeResource))
-            ) {
+            if (this.shouldIgnorePlayerResourceError(queue.guildId, retiredResource)) {
                 log.trace('Player idle ignoré (ancienne ressource)');
                 return;
             }
+            this.clearBufferingWatchdog(queue.guildId);
+            if (this.failUnconfirmedResource(queue, retiredResource)) return;
             log.debug('Player passé en Idle');
             this.handleTrackEnd(queue, retiredResource);
         });
 
         player.on(AudioPlayerStatus.Playing, (_oldState: AudioPlayerState, newState: AudioPlayerPlayingState) => {
-            this.clearBufferingWatchdog(queue.guildId);
-            if (this.runtime(queue.guildId).activeResource !== newState.resource) {
+            if (this.queues.get(queue.guildId) !== queue || this.runtime(queue.guildId).activeResource !== newState.resource) {
                 log.trace('Événement Playing ignoré pour une ancienne ressource');
                 return;
+            }
+            this.clearBufferingWatchdog(queue.guildId);
+            const runtime = this.runtime(queue.guildId);
+            if (runtime.confirmation?.resource === newState.resource) {
+                if (runtime.confirmation.controller.signal.aborted) return;
+                runtime.confirmation = null;
             }
             if (!this.promotePendingStart(queue, newState.resource)) {
                 const pending = this.runtime(queue.guildId).pendingStart;
@@ -483,7 +500,7 @@ class QueueManager extends EventEmitter {
                     return;
                 }
             }
-            log.info(`Lecture demarree: ${queue.currentTrack?.title}`);
+            log.info('Lecture démarrée');
             this.setPlayback(queue, 'playing');
             if (!queue.startedAt) {
                 queue.startedAt = Date.now();
@@ -492,14 +509,17 @@ class QueueManager extends EventEmitter {
             this.emit('trackStart', queue);
         });
 
-        player.on(AudioPlayerStatus.Paused, () => {
+        player.on(AudioPlayerStatus.Paused, (_oldState, newState) => {
+            if (this.queues.get(queue.guildId) !== queue || this.shouldIgnorePlayerResourceError(queue.guildId, newState.resource)) return;
+            if (this.runtime(queue.guildId).volumePause?.resource === newState.resource) return;
             log.debug('Player mis en pause');
             this.setPlayback(queue, 'paused');
             queue.pausedAt = Date.now();
             this.emit('trackPaused', queue);
         });
 
-        player.on(AudioPlayerStatus.Buffering, () => {
+        player.on(AudioPlayerStatus.Buffering, (_oldState, newState) => {
+            if (this.queues.get(queue.guildId) !== queue || this.shouldIgnorePlayerResourceError(queue.guildId, newState.resource)) return;
             log.debug('Player en buffering...');
             this.startBufferingWatchdog(queue);
         });
@@ -509,18 +529,14 @@ class QueueManager extends EventEmitter {
         });
 
         player.on('error', (error) => {
-            if (this.shouldIgnorePlayerResourceError(queue.guildId, error.resource)) {
-                log.debug('Erreur du player ignorée (ancienne ressource)', {
-                    message: error.message,
-                    resource: error.resource?.metadata,
-                });
+            if (this.queues.get(queue.guildId) !== queue || this.shouldIgnorePlayerResourceError(queue.guildId, error.resource)) {
+                log.debug('Erreur du lecteur ignorée (ancienne ressource)');
                 return;
             }
 
-            log.error('Erreur du player audio:', {
-                message: error.message,
-                resource: error.resource?.metadata,
-            });
+            if (this.failUnconfirmedResource(queue, error.resource)) return;
+            log.error('Erreur du lecteur audio');
+            incidentJournal.record(randomUUID(), 'playback', 'failed', 'unexpected');
             this.handleTrackEnd(queue);
         });
 
@@ -563,9 +579,12 @@ class QueueManager extends EventEmitter {
             log.warn('Connexion vocale déconnectée, tentative de récupération...');
             const resumeOffset = activeQueue.currentTrack ? this.getCurrentTime(queue.guildId) : 0;
             const recovery = this.captureRecoveryContext(activeQueue);
+            const operationId = randomUUID();
+            incidentJournal.record(operationId, 'voice', 'retry', 'disconnected');
             try {
                 await entersState(connection, VoiceConnectionStatus.Ready, this.voiceRecoveryWaitMs);
-                if (!this.isRecoveryCurrent(activeQueue, recovery)) {
+                if (!this.isRecoveryCurrent(activeQueue, recovery) || activeQueue.connection !== connection) {
+                    incidentJournal.record(operationId, 'voice', 'cancelled', 'disconnected');
                     log.trace('Récupération Discord ignorée: session remplacée');
                     return;
                 }
@@ -574,28 +593,17 @@ class QueueManager extends EventEmitter {
                         throw new Error('Subscription audio impossible après récupération Discord');
                     }
                 }
+                incidentJournal.record(operationId, 'voice', 'recovered', 'disconnected');
                 log.info('Connexion vocale récupérée par Discord');
             } catch (error) {
-                if (!this.isRecoveryCurrent(activeQueue, recovery)) {
+                if (!this.isRecoveryCurrent(activeQueue, recovery) || activeQueue.connection !== connection) {
+                    incidentJournal.record(operationId, 'voice', 'cancelled', 'disconnected');
                     log.trace('Échec de récupération Discord ignoré: session remplacée');
                     return;
                 }
+                incidentJournal.record(operationId, 'voice', 'failed', 'disconnected');
                 log.warn('Récupération simple échouée, tentative de reconnexion complète', error);
-                const reconnect = this.reconnectWithBackoff(activeQueue, resumeOffset);
-                const reconnectSignal = this.runtime(queue.guildId).reconnectAttempt?.signal;
-                const reconnected = await reconnect.catch((reconnectError) => {
-                    log.warn('Échec de récupération de la connexion vocale', reconnectError);
-                    return false;
-                });
-                if (
-                    !reconnected &&
-                    reconnectSignal &&
-                    !reconnectSignal.aborted &&
-                    !activeQueue.isManualDisconnect &&
-                    this.queues.get(queue.guildId) === activeQueue
-                ) {
-                    this.deleteQueue(queue.guildId, false);
-                }
+                await this.reconnectOrRelease(activeQueue, resumeOffset);
             }
         });
 
@@ -616,26 +624,21 @@ class QueueManager extends EventEmitter {
             }
 
             log.info('Connexion vocale détruite involontairement');
-            const reconnect = this.reconnectWithBackoff(
-                activeQueue,
-                activeQueue.currentTrack ? this.getCurrentTime(queue.guildId) : 0
-            );
-            const reconnectSignal = this.runtime(queue.guildId).reconnectAttempt?.signal;
-            void reconnect
-                .then((reconnected) => {
-                    if (
-                        !reconnected &&
-                        reconnectSignal &&
-                        !reconnectSignal.aborted &&
-                        !activeQueue.isManualDisconnect &&
-                        this.queues.get(queue.guildId) === activeQueue
-                    ) {
-                        this.deleteQueue(queue.guildId, false);
-                    }
-                }).catch((error) => {
-                    log.warn('Échec de récupération après destruction de la connexion vocale', error);
-                });
+            void this.reconnectOrRelease(activeQueue, activeQueue.currentTrack ? this.getCurrentTime(queue.guildId) : 0);
         });
+    }
+
+    /** Tous les événements Discord partagent la même protection contre une fin de reconnexion tardive. */
+    private async reconnectOrRelease(queue: GuildQueue, resumeOffset: number): Promise<void> {
+        try {
+            const reconnect = this.reconnectWithBackoff(queue, resumeOffset);
+            const attempt = this.runtime(queue.guildId).reconnectAttempt;
+            if (!(await reconnect) && attempt && this.isRecoveryCurrent(queue, attempt)) {
+                this.deleteQueue(queue.guildId, false);
+            }
+        } catch (error) {
+            log.warn('Échec de récupération de la connexion vocale', error);
+        }
     }
 
     private destroyConnection(guildId: string, connection: VoiceConnection): void {
@@ -667,7 +670,7 @@ class QueueManager extends EventEmitter {
             log.warn('Reconnexion vocale interrompue par une erreur', error);
             return false;
         });
-        this.runtime(queue.guildId).reconnectAttempt = { promise: attempt, signal };
+        this.runtime(queue.guildId).reconnectAttempt = { promise: attempt, ...recovery };
         try {
             return await attempt;
         } finally {
@@ -703,6 +706,9 @@ class QueueManager extends EventEmitter {
         }
         queue.connection = null;
 
+        const operationId = randomUUID();
+        let voiceReady = false;
+        incidentJournal.record(operationId, 'reconnect', 'retry', 'disconnected');
         try {
             for (let attempt = 1; attempt <= config.audio.voiceReconnectMaxAttempts; attempt += 1) {
                 if (attempt > 1) {
@@ -727,6 +733,9 @@ class QueueManager extends EventEmitter {
                     continue;
                 }
 
+                // La connexion peut déjà servir à la piste suivante. La fin de A
+                // n'est pas un échec vocal et ne doit jamais supprimer B.
+                voiceReady = queue.connection === connection && !recovery.signal.aborted;
                 if (!this.isRecoveryCurrent(queue, recovery)) {
                     log.trace('Connexion récupérée mais session remplacée, reprise abandonnée');
                     return false;
@@ -739,14 +748,18 @@ class QueueManager extends EventEmitter {
                     return true;
                 }
                 if (queue.currentTrack) {
-                    return this.resumeCurrentTrack(queue, resumeOffset, recovery);
+                    return this.runWithTransitionLock(queue.guildId, () =>
+                        this.retryInterruptedPlayback(queue, resumeOffset, recovery, 'disconnected'));
                 }
                 if (queue.tracks.length > 0) {
-                    return (await this.playNext(queue.guildId)).status === 'started';
+                    const result = await this.playNext(queue.guildId);
+                    return result.status === 'started' || (result.status === 'failed' && !!result.continuedWith);
                 }
                 return true;
             }
         } finally {
+            const outcome = voiceReady ? 'recovered' : this.isRecoveryCurrent(queue, recovery) ? 'failed' : 'cancelled';
+            incidentJournal.record(operationId, 'reconnect', outcome, 'disconnected');
             if (this.isRecoveryCurrent(queue, recovery)) {
                 queue.isReconnecting = false;
             }
@@ -755,57 +768,55 @@ class QueueManager extends EventEmitter {
         return false;
     }
 
+    /** Réutilisé par les reprises vocales, les déplacements et les changements de gain Opus. */
     private async resumeCurrentTrack(
         queue: GuildQueue,
         resumeOffset: number,
-        recovery: PlaybackRecoveryContext = this.captureRecoveryContext(queue)
+        recovery: PlaybackRecoveryContext = this.captureRecoveryContext(queue),
+        resumePaused = false
     ): Promise<boolean> {
+        const { guildId } = queue;
         const expectedTrack = recovery.track;
-        if (!expectedTrack || !queue.player || !this.isRecoveryCurrent(queue, recovery)) {
-            return false;
-        }
+        if (!expectedTrack || !queue.player || !this.isRecoveryCurrent(queue, recovery)) return false;
 
-        const settings = await guildSettingsManager.getSettings(queue.guildId);
-        if (!this.isRecoveryCurrent(queue, recovery)) {
-            return false;
-        }
-        const resource = await audioWrapper.createResource(
-            queue.guildId,
-            expectedTrack,
-            Math.max(0, resumeOffset),
-            settings.sponsorBlockEnabled,
-            queue.volume,
-            settings.crossfadeSeconds
-        );
-        if (!resource) {
-            return false;
-        }
+        const settings = await guildSettingsManager.getSettings(guildId);
+        const offset = Math.max(0, resumeOffset);
+        while (this.isRecoveryCurrent(queue, recovery)) {
+            const volume = queue.volume;
+            const resource = await audioWrapper.createResource(
+                guildId, expectedTrack, offset, settings.sponsorBlockEnabled, volume,
+                settings.crossfadeSeconds, recovery.signal
+            );
+            if (!resource) return false;
+            if (!this.isRecoveryCurrent(queue, recovery) || queue.volume !== volume) {
+                audioWrapper.teardownResource(resource);
+                continue;
+            }
 
-        if (!this.isRecoveryCurrent(queue, recovery)) {
-            log.trace('Ressource de reprise obsolète détruite avant installation', {
-                guildId: queue.guildId,
-                track: expectedTrack.title,
-            });
-            audioWrapper.teardownResource(resource);
-            return false;
-        }
-
-        if (resource.volume) {
-            resource.volume.setVolume(queue.volume / 100);
-        }
-
-        queue.startedAt = Date.now() - Math.max(0, resumeOffset) * 1000;
-        queue.pausedAt = null;
-        queue.totalPausedTime = 0;
-        if (queue.playback === 'paused') {
+            // La pause a pu changer pendant la résolution. Un seek ne doit pas la lever.
+            const pauseReason = !resumePaused && queue.playback === 'paused' ? queue.pauseReason ?? 'user' : null;
+            resource.volume?.setVolume(volume / 100);
+            queue.startedAt = Date.now() - offset * 1000;
+            queue.pausedAt = null;
+            queue.totalPausedTime = 0;
+            let started = false;
+            try {
+                started = await this.playAndConfirm(queue, resource, recovery.signal);
+            } catch {
+                log.warn('Impossible de redémarrer la ressource audio');
+            }
+            if (!this.isRecoveryCurrent(queue, recovery)) return false;
+            if (!started) {
+                if (this.runtime(guildId).activeResource === resource) this.teardownActiveResource(guildId);
+                if (queue.volume !== volume) continue;
+                return false;
+            }
+            this.runtime(guildId).lastTrackEnd = null;
             this.setPlayback(queue, 'playing');
+            if (pauseReason && this.pause(guildId)) queue.pauseReason = pauseReason;
+            return true;
         }
-        await this.replaceActiveResource(queue, resource);
-        const started = await this.waitForPlaybackStart(queue, resource, recovery.signal);
-        if (!started && this.runtime(queue.guildId).activeResource === resource) {
-            this.teardownActiveResource(queue.guildId);
-        }
-        return started && this.isRecoveryCurrent(queue, recovery);
+        return false;
     }
 
     private reattachActivePlayback(
@@ -844,9 +855,6 @@ class QueueManager extends EventEmitter {
         queue.totalPausedTime = 0;
         queue.pausedAt = status === AudioPlayerStatus.Paused ? Date.now() : null;
         this.setPlayback(queue, status === AudioPlayerStatus.Paused ? 'paused' : 'playing');
-        if (status === AudioPlayerStatus.Paused) {
-            queue.pauseReason = 'user';
-        }
         queue.isManualDisconnect = false;
 
         if (status === AudioPlayerStatus.AutoPaused) {
@@ -859,7 +867,7 @@ class QueueManager extends EventEmitter {
         }
 
         this.emit('trackStart', queue);
-        log.info(`Lecture ré-attachée après reconnexion: ${queue.currentTrack.title}`);
+        log.info('Lecture rétablie après reconnexion');
         return true;
     }
 
@@ -881,14 +889,14 @@ class QueueManager extends EventEmitter {
      * Ajoute une piste à la file d'attente
      */
     addTrack(guildId: string, track: Track): number {
-        log.debug(`Ajout de piste: ${track.title}`);
+        log.debug('Ajout de piste');
         const queue = this.queues.get(guildId);
         if (!queue) {
             log.warn(`Queue non trouvée pour guild: ${guildId}`);
             return -1;
         }
         if (queue.tracks.length >= config.audio.maxQueueTracks) {
-            log.warn(`Queue pleine (${config.audio.maxQueueTracks}), impossible d'ajouter: ${track.title}`);
+            log.warn(`File pleine (${config.audio.maxQueueTracks} pistes)`);
             return 0;
         }
 
@@ -898,7 +906,6 @@ class QueueManager extends EventEmitter {
         this.emit('trackAdded', queue, track);
 
         log.info(`Piste ajoutée à la queue (total: ${queue.tracks.length})`);
-        log.trace('Détails de la piste:', track);
 
         this.refreshWarmup(queue);
 
@@ -938,38 +945,32 @@ class QueueManager extends EventEmitter {
      * Joue la prochaine piste de la file d'attente
      */
     async playNext(guildId: string): Promise<PlaybackStartResult> {
+        const requestedQueue = this.queues.get(guildId);
+        if (requestedQueue && !canBeginPlayback(requestedQueue)) {
+            return { status: 'failed', code: 'cancelled', retryable: true };
+        }
+        // Réserver avant le premier await. Le morceau sera choisi sous le verrou,
+        // selon la file telle qu'elle existe après la transition précédente.
+        const reserved = !!requestedQueue?.tracks.length;
+        if (reserved) this.setPlayback(requestedQueue, 'starting');
+        const signal = this.runtimes.get(guildId)?.sessionAbort?.signal;
+        const isCurrent = () => !signal?.aborted && this.queues.get(guildId) === requestedQueue;
         return this.runWithTransitionLock(guildId, async () => {
+            if (!isCurrent()) return { status: 'failed', code: 'cancelled', retryable: true };
+            if (requestedQueue?.currentTrack || (!reserved && requestedQueue?.playback === 'starting')) {
+                return { status: 'failed', code: 'cancelled', retryable: true };
+            }
             try {
                 return await this.playNextInternal(guildId);
             } catch (error) {
-                // Un démarrage qui lève ne doit jamais laisser la guilde bloquée en `starting`.
-                const queue = this.queues.get(guildId);
-                if (queue?.playback === 'starting') {
+                if (!isCurrent()) return { status: 'failed', code: 'cancelled', retryable: true };
+                // Une exception ne doit ni bloquer le démarrage ni détruire une lecture de remplacement.
+                if (requestedQueue?.playback === 'starting') {
                     this.teardownActiveResource(guildId);
-                    this.setPlayback(queue, 'idle');
+                    this.setPlayback(requestedQueue, 'idle');
                 }
                 throw error;
             }
-        });
-    }
-
-    private attachWarmupMetrics(
-        guildId: string,
-        track: Track,
-        warmHit: boolean,
-        warmupPromise: Promise<number | null>
-    ): void {
-        if (warmHit) {
-            return;
-        }
-
-        void warmupPromise.then((warmupMs) => {
-            const activeQueue = this.queues.get(guildId);
-            if (!activeQueue || activeQueue.currentTrack?.id !== track.id || !activeQueue.lastStartMetrics) {
-                return;
-            }
-
-            activeQueue.lastStartMetrics.warmupMs = warmupMs;
         });
     }
 
@@ -1020,194 +1021,153 @@ class QueueManager extends EventEmitter {
         const track = queue.tracks[0]!;
         this.markStarting(queue, track);
 
-        log.info(`Prochaine piste: ${track.title}`);
-        log.trace('Details:', track);
-
-        const warmHit = audioWrapper.isTrackWarm(guildId, track.id);
-        log.debug(`warmup_${warmHit ? 'hit' : 'miss'}: ${track.title}`);
-        const warmupPromise = Promise.resolve<number | null>(warmHit ? 0 : null);
-
-        let joinMs: number | null = null;
-        const warmupMs: number | null = warmHit ? 0 : null;
-        let connection: VoiceConnection | null = null;
-        let resource: AudioResource | null = null;
-        const hasReadyConnection =
-            !!queue.connection &&
-            queue.connection.state.status !== VoiceConnectionStatus.Destroyed &&
-            queue.connection.state.status === VoiceConnectionStatus.Ready;
-
-        const resourceStartedAt = Date.now();
-        const settings = await guildSettingsManager.getSettings(guildId);
-        const resourcePromise = audioWrapper.createResource(
-            guildId,
-            track,
-            0,
-            settings.sponsorBlockEnabled,
-            settings.volume,
-            settings.crossfadeSeconds
-        );
-
-        if (!hasReadyConnection) {
-            const joinStartedAt = Date.now();
-            const [joinedConnection, resourceResult] = await Promise.all([
-                this.joinChannel(queue),
-                resourcePromise,
-            ]);
-            connection = joinedConnection;
-            resource = resourceResult;
-            joinMs = Date.now() - joinStartedAt;
-        } else {
-            connection = queue.connection;
-            joinMs = 0;
-            resource = await resourcePromise;
-        }
-
-        const resourceMs = Date.now() - resourceStartedAt;
-        log.debug(`resource_create_ms=${resourceMs} (track: ${track.title})`);
-        queue.lastStartMetrics = {
-            joinMs,
-            warmupMs,
-            resourceMs,
-            warmHit,
-            sourceMode: audioWrapper.getLastSourceMode(guildId),
+        const isCurrent = () => !sessionSignal.aborted && this.queues.get(guildId) === queue &&
+            this.isTransitionCurrent(guildId, transitionNonce);
+        let operationId: string | undefined;
+        let retryStage: 'source' | 'playback' | undefined;
+        const reportRetry = (outcome: 'retry' | 'cancelled' | 'recovered' | 'failed') => {
+            if (!retryStage) return;
+            incidentJournal.record(operationId ??= randomUUID(), retryStage, outcome,
+                retryStage === 'source' ? 'resource_failed' : 'start_timeout');
+            if (outcome !== 'retry') retryStage = undefined;
+        };
+        const cancelled = (unused?: AudioResource | null): PlaybackStartResult => {
+            if (unused) audioWrapper.teardownResource(unused);
+            reportRetry('cancelled');
+            return { status: 'failed', code: 'cancelled', retryable: true, track };
         };
 
-        if (!connection) {
-            log.error('Impossible de rejoindre le canal vocal');
-            if (resource) {
-                audioWrapper.teardownResource(resource);
-            }
-            this.abandonStart(queue, track);
-            return { status: 'failed', code: 'voice_join_failed', retryable: true, track };
-        }
-
-        this.attachWarmupMetrics(guildId, track, warmHit, warmupPromise);
-
-        if (
-            sessionSignal.aborted ||
-            this.queues.get(guildId) !== queue ||
-            !this.isTransitionCurrent(guildId, transitionNonce)
-        ) {
-            log.debug(`Transition obsolete ignoree pour ${guildId}`);
-            if (resource) {
-                audioWrapper.teardownResource(resource);
-            }
-            this.abandonStart(queue, track);
-            return { status: 'failed', code: 'cancelled', retryable: true, track };
-        }
-
-        if (!resource) {
-            log.warn(`Première résolution audio échouée, nouvelle tentative: ${track.title}`);
-            audioWrapper.clearFromCache(guildId, track.id);
-            resource = await audioWrapper.createResource(
-                guildId,
-                track,
-                0,
-                settings.sponsorBlockEnabled,
-                settings.volume,
-                settings.crossfadeSeconds
-            );
-        }
-
-        const volume = Math.max(0, Math.min(200, settings.volume));
-        queue.volume = volume;
-
-        if (!queue.player) {
-            log.error('Player non disponible!');
-            audioWrapper.teardownResource(resource);
-            this.abandonStart(queue, track);
-            return { status: 'failed', code: 'player_unavailable', retryable: true, track };
-        }
-
-        if (!resource) {
-            log.error(`Impossible de creer la ressource pour: ${track.title}`);
-            queue.tracks.shift();
-            this.emit('trackFailed', queue, track, 'resource_failed');
-            if (queue.tracks.length > 0) {
-                await this.playNextInternal(guildId);
-                return { status: 'failed', code: 'resource_failed', retryable: true, track };
-            }
-            await this.playNextInternal(guildId);
-            return { status: 'failed', code: 'resource_failed', retryable: true, track };
-        }
-
-        const started = await this.startTrackResource(
-            queue,
-            track,
-            resource,
-            volume,
-            transitionNonce,
-            sessionSignal
-        );
-        if (
-            sessionSignal.aborted ||
-            this.queues.get(guildId) !== queue ||
-            !this.isTransitionCurrent(guildId, transitionNonce)
-        ) {
-            this.abandonStart(queue, track);
-            return { status: 'failed', code: 'cancelled', retryable: true, track };
-        }
-
-        if (!started && this.isTransitionCurrent(guildId, transitionNonce) && !sessionSignal.aborted) {
-            log.warn(`Lecture non confirmée, seconde ressource: ${track.title}`);
-            runtimeTelemetry.recordPlaybackRetry();
-            audioWrapper.clearFromCache(guildId, track.id);
-            const retryResource = await audioWrapper.createResource(
-                guildId,
-                track,
-                0,
-                settings.sponsorBlockEnabled,
-                settings.volume,
-                settings.crossfadeSeconds
-            );
-            if (retryResource) {
-                const retryStarted = await this.startTrackResource(
-                    queue,
-                    track,
-                    retryResource,
-                    volume,
-                    transitionNonce,
-                    sessionSignal
-                );
-                if (retryStarted) {
-                    this.refreshWarmup(queue);
-                    log.debug(`request_to_play_ms=${Date.now() - requestStartedAt} (guild: ${guildId}, retry=true)`);
-                    runtimeTelemetry.recordPlaybackStart(Date.now() - requestStartedAt, joinMs, resourceMs);
-                    return { status: 'started', track };
+        let joinMs: number | null = null;
+        let resourceMs = 0;
+        let totalMs: number | null = null;
+        let preparing = false;
+        try {
+            const revision = this.runtime(guildId).volumeRevision;
+            const settings = await guildSettingsManager.getSettings(guildId);
+            if (!isCurrent()) return cancelled();
+            const warmHit = audioWrapper.isTrackWarm(guildId, track.id);
+            if (revision === this.runtime(guildId).volumeRevision) queue.volume = Math.max(0, Math.min(200, settings.volume));
+            let preparedVolume = queue.volume;
+            const prepare = async () => {
+                const startedAt = Date.now();
+                preparedVolume = queue.volume;
+                try {
+                    return await audioWrapper.createResource(
+                        guildId, track, 0, settings.sponsorBlockEnabled, preparedVolume, settings.crossfadeSeconds, sessionSignal
+                    );
+                } finally {
+                    resourceMs += Date.now() - startedAt;
                 }
-            }
-        }
+            };
+            const connect = async () => {
+                if (queue.connection?.state.status === VoiceConnectionStatus.Ready) return queue.connection;
+                const startedAt = Date.now();
+                try {
+                    return await this.joinChannel(queue);
+                } finally {
+                    joinMs = Date.now() - startedAt;
+                }
+            };
+            const saveMetrics = () => {
+                queue.lastStartMetrics = {
+                    joinMs, resourceMs, warmHit, warmupMs: warmHit ? 0 : null,
+                    sourceMode: audioWrapper.getLastSourceMode(guildId),
+                };
+            };
 
-        if (!started) {
-            if (
-                sessionSignal.aborted ||
-                this.queues.get(guildId) !== queue ||
-                !this.isTransitionCurrent(guildId, transitionNonce)
-            ) {
+            // Les durées sont indépendantes. Récupérer aussi la ressource si la connexion lève.
+            preparing = true;
+            const [audio, voice] = await Promise.allSettled([prepare(), connect()]);
+            let resource = audio.status === 'fulfilled' ? audio.value : null;
+            if (!isCurrent()) return cancelled(resource);
+            if (voice.status === 'rejected' || !voice.value) {
+                if (resource) audioWrapper.teardownResource(resource);
+                saveMetrics();
                 this.abandonStart(queue, track);
-                return { status: 'failed', code: 'cancelled', retryable: true, track };
+                incidentJournal.record(randomUUID(), 'voice', 'failed', 'voice_join_failed');
+                return { status: 'failed', code: 'voice_join_failed', retryable: true, track };
             }
-            if (this.queues.get(guildId) === queue && queue.currentTrack === track) {
-                queue.currentTrack = null;
+            if (audio.status === 'rejected') throw audio.reason;
+            if (!queue.player) {
+                if (resource) audioWrapper.teardownResource(resource);
+                saveMetrics();
+                this.abandonStart(queue, track);
+                incidentJournal.record(randomUUID(), 'playback', 'failed', 'player_unavailable');
+                return { status: 'failed', code: 'player_unavailable', retryable: true, track };
             }
-            const trackIndex = queue.tracks.findIndex((candidate) => candidate === track || candidate.id === track.id);
-            if (trackIndex >= 0) {
-                queue.tracks.splice(trackIndex, 1);
+
+            const beginRetry = (stage: 'source' | 'playback') => {
+                retryStage = stage;
+                reportRetry('retry');
+                if (stage === 'source') runtimeTelemetry.recordSourceRetry();
+                else runtimeTelemetry.recordPlaybackRetry();
+                audioWrapper.clearFromCache(guildId, track.id);
+            };
+
+            for (;;) {
+                if (!isCurrent()) return cancelled(resource);
+                // Certains paquets sont encodés avant même l'appel à play(). Repréparer
+                // après un changement de volume ne consomme pas le droit de réessayer.
+                if (resource && preparedVolume !== queue.volume) {
+                    audioWrapper.teardownResource(resource);
+                    resource = await prepare();
+                    continue;
+                }
+                saveMetrics();
+                if (!resource) {
+                    if (!retryStage) {
+                        beginRetry('source');
+                        resource = await prepare();
+                        continue;
+                    }
+                    const failure = retryStage === 'source' ? 'resource_failed' : 'start_timeout';
+                    reportRetry('failed');
+                    return this.advanceAfterFailure(queue, track, failure, isCurrent);
+                }
+
+                const started = await this.startTrackResource(queue, track, resource, preparedVolume, transitionNonce, sessionSignal);
+                if (!isCurrent()) return cancelled();
+                if (started) break;
+                if (preparedVolume === queue.volume) {
+                    if (retryStage === 'playback') {
+                        reportRetry('failed');
+                        return this.advanceAfterFailure(queue, track, 'start_timeout', isCurrent);
+                    }
+                    // La source est disponible, mais le lecteur n'a pas atteint Playing.
+                    reportRetry('recovered');
+                    beginRetry('playback');
+                }
+                resource = await prepare();
             }
-            this.emit('trackFailed', queue, track, 'start_timeout');
-            if (queue.tracks.length > 0 && !sessionSignal.aborted) {
-                await this.playNextInternal(guildId);
-                return { status: 'failed', code: 'start_timeout', retryable: true, track };
-            }
-            await this.playNextInternal(guildId);
-            return { status: 'failed', code: 'start_timeout', retryable: true, track };
+            reportRetry('recovered');
+            totalMs = Date.now() - requestStartedAt;
+            this.refreshWarmup(queue);
+            return { status: 'started', track };
+        } catch (error) {
+            if (retryStage) reportRetry(isCurrent() ? 'failed' : 'cancelled');
+            else if (isCurrent()) incidentJournal.record(randomUUID(), 'playback', 'failed', 'unexpected');
+            throw error;
+        } finally {
+            // Les mesures des étapes exécutées restent utiles en cas d'échec.
+            // La latence totale est réservée à une lecture effectivement confirmée.
+            if (preparing) runtimeTelemetry.recordPlaybackStart(totalMs, joinMs, resourceMs);
         }
+    }
 
-        this.refreshWarmup(queue);
-        log.debug(`request_to_play_ms=${Date.now() - requestStartedAt} (guild: ${guildId})`);
-        runtimeTelemetry.recordPlaybackStart(Date.now() - requestStartedAt, joinMs, resourceMs);
-
-        return { status: 'started', track };
+    private async advanceAfterFailure(
+        queue: GuildQueue, track: Track, code: 'resource_failed' | 'start_timeout', isCurrent: () => boolean
+    ): Promise<PlaybackStartResult> {
+        if (queue.currentTrack === track) queue.currentTrack = null;
+        // Deux ajouts du même titre sont deux éléments indépendants.
+        const index = queue.tracks.indexOf(track);
+        if (index >= 0) queue.tracks.splice(index, 1);
+        this.emit('trackFailed', queue, track, code);
+        if (!isCurrent()) return { status: 'failed', code: 'cancelled', retryable: true, track };
+        const next = await this.playNextInternal(queue.guildId);
+        if (next.status === 'failed' && next.code === 'cancelled') return next;
+        const continuedWith = next.status === 'started' ? next.track :
+            next.status === 'failed' ? next.continuedWith : undefined;
+        return { status: 'failed', code, retryable: true, track, ...(continuedWith ? { continuedWith } : {}) };
     }
 
     private async startTrackResource(
@@ -1240,8 +1200,7 @@ class QueueManager extends EventEmitter {
         queue.pausedAt = null;
 
         this.runtime(queue.guildId).pendingStart = { queue, track, resource };
-        await this.replaceActiveResource(queue, resource);
-        const started = await this.waitForPlaybackStart(queue, resource, sessionSignal);
+        const started = await this.playAndConfirm(queue, resource, sessionSignal);
         if (started) {
             return this.promotePendingStart(queue, resource) || queue.currentTrack === track;
         }
@@ -1261,6 +1220,27 @@ class QueueManager extends EventEmitter {
             this.teardownActiveResource(queue.guildId);
         }
         return false;
+    }
+
+    private failUnconfirmedResource(queue: GuildQueue, resource?: AudioResource | null): boolean {
+        const confirmation = this.runtime(queue.guildId).confirmation;
+        if (!confirmation || confirmation.resource !== resource) return false;
+        // Une erreur peut être suivie d'Idle dans le même tour de la boucle.
+        // Conserver l'identité jusqu'à la reprise du code qui attend Playing.
+        confirmation.controller.abort();
+        return true;
+    }
+
+    private async playAndConfirm(queue: GuildQueue, resource: AudioResource, signal: AbortSignal): Promise<boolean> {
+        const runtime = this.runtime(queue.guildId);
+        const confirmation = { resource, controller: new AbortController() };
+        runtime.confirmation = confirmation;
+        try {
+            this.replaceActiveResource(queue, resource);
+            return await this.waitForPlaybackStart(queue, resource, AbortSignal.any([signal, confirmation.controller.signal]));
+        } finally {
+            if (runtime.confirmation === confirmation) runtime.confirmation = null;
+        }
     }
 
     private async waitForPlaybackStart(
@@ -1289,11 +1269,7 @@ class QueueManager extends EventEmitter {
                 queue.player.state.status === AudioPlayerStatus.Playing
             );
         } catch (error) {
-            log.warn(`Démarrage audio non confirmé après ${this.playbackStartTimeoutMs}ms`, {
-                guildId: queue.guildId,
-                track: queue.currentTrack?.title ?? null,
-                message: (error as Error)?.message ?? String(error),
-            });
+            if (!sessionSignal.aborted) log.warn('Démarrage audio non confirmé');
             return false;
         } finally {
             clearTimeout(timeout);
@@ -1308,6 +1284,7 @@ class QueueManager extends EventEmitter {
         }
         if (
             pending.queue !== queue ||
+            queue.tracks[0] !== pending.track ||
             pending.resource !== resource ||
             this.runtime(queue.guildId).activeResource !== resource ||
             this.queues.get(queue.guildId) !== queue ||
@@ -1316,13 +1293,9 @@ class QueueManager extends EventEmitter {
             return false;
         }
 
-        const queuedIndex = queue.tracks.findIndex(
-            (candidate) => candidate === pending.track || candidate.id === pending.track.id
-        );
-        if (queuedIndex >= 0) {
-            queue.tracks.splice(queuedIndex, 1);
-        }
+        queue.tracks.shift();
         queue.currentTrack = pending.track;
+        this.clearTrackRecovery(queue.guildId);
         this.runtime(queue.guildId).lastTrackEnd = null;
         this.runtime(queue.guildId).pendingStart = null;
         // Publier la piste et passer en `playing` sont un seul et même instant.
@@ -1330,85 +1303,130 @@ class QueueManager extends EventEmitter {
         return true;
     }
 
-    /**
-     * Déplace la connexion vers un autre canal vocal
-     */
-    async moveToChannel(queue: GuildQueue, voiceChannel: VoiceChannel | StageChannel): Promise<boolean> {
-        if (queue.voiceChannel.id === voiceChannel.id && queue.connection) {
-            return true;
-        }
-
-        queue.voiceChannel = voiceChannel;
-        queue.isManualDisconnect = false;
-
-        if (queue.connection && queue.connection.state.status !== VoiceConnectionStatus.Destroyed) {
-            try {
-                const rejoined = queue.connection.rejoin({
-                    channelId: voiceChannel.id,
-                    selfDeaf: true,
-                    selfMute: false,
-                });
-                if (rejoined) {
-                    await entersState(queue.connection, VoiceConnectionStatus.Ready, 10_000);
-                    if (queue.player && !queue.connection.subscribe(queue.player)) {
-                        throw new Error('Subscription audio impossible après déplacement');
-                    }
-                    log.info(`Déplacement vers ${voiceChannel.name}`);
-                    return true;
-                }
-                log.warn('Rejoin échoué, tentative de reconnexion complète');
-            } catch (error) {
-                log.warn('Erreur lors du rejoin, tentative de reconnexion', error);
-            }
-        }
-
-        if (queue.connection && queue.connection.state.status !== VoiceConnectionStatus.Destroyed) {
-            try {
-                this.destroyConnection(queue.guildId, queue.connection);
-            } catch {
-                // Ignore
-            }
-        }
-        queue.connection = null;
-
-        const connection = await this.joinChannel(queue);
-        return !!connection;
+    isMoving(queue: GuildQueue): boolean {
+        return this.voiceMoves.has(queue);
     }
 
-    setVolume(guildId: string, volume: number): boolean {
+    /** Le statut Ready peut rester inchangé pendant un rejoin. Attendre aussi
+     * le changement de salon effectif du bot envoyé par la passerelle Discord. */
+    async moveToChannel(queue: GuildQueue, voiceChannel: VoiceChannel | StageChannel): Promise<boolean> {
+        const { guildId } = queue;
+        if (this.getQueue(guildId) !== queue || queue.isManualDisconnect || this.isMoving(queue)) return false;
+        const previous = queue.connection;
+        const originalChannel = queue.voiceChannel;
+        if (originalChannel.id === voiceChannel.id && previous?.state.status === VoiceConnectionStatus.Ready) return true;
+
+        const epoch = this.getCommandEpoch(guildId);
+        const current = () => this.getQueue(guildId) === queue && !queue.isManualDisconnect &&
+            this.getCommandEpoch(guildId) === epoch;
+        if (!previous || previous.state.status === VoiceConnectionStatus.Destroyed) {
+            queue.voiceChannel = voiceChannel;
+            const connection = await this.joinChannel(queue);
+            if (!current() || queue.voiceChannel.id !== voiceChannel.id) return false;
+            if (!connection && !queue.connection) queue.voiceChannel = originalChannel;
+            return !!connection && queue.connection === connection;
+        }
+
+        let confirm!: (accepted: boolean) => void;
+        const confirmed = new Promise<boolean>(resolve => { confirm = resolve; });
+        const controller = new AbortController();
+        const signal = this.getQueueSessionSignal(guildId);
+        const cancel = () => { controller.abort(); confirm(false); };
+        const timeout = setTimeout(cancel, this.voiceMoveTimeoutMs);
+        signal.addEventListener('abort', cancel, { once: true });
+        this.voiceMoves.set(queue, { connection: previous, target: voiceChannel, confirm });
+        try {
+            if (!previous.rejoin({ channelId: voiceChannel.id, selfDeaf: true, selfMute: false })) return false;
+            await entersState(previous, VoiceConnectionStatus.Ready, controller.signal);
+            if (!current() || queue.connection !== previous || !(await confirmed)) return false;
+            await entersState(previous, VoiceConnectionStatus.Ready, controller.signal);
+            if (!current() || queue.connection !== previous || queue.voiceChannel.id !== voiceChannel.id) return false;
+            if (queue.player && !previous.subscribe(queue.player)) return false;
+            log.info('Déplacement vocal confirmé');
+            return true;
+        } catch {
+            if (current() && queue.connection === previous) log.warn('Déplacement vocal non confirmé');
+            return false;
+        } finally {
+            clearTimeout(timeout);
+            signal.removeEventListener('abort', cancel);
+            this.voiceMoves.delete(queue);
+        }
+    }
+
+    async setVolume(guildId: string, volume: number): Promise<boolean> {
         const queue = this.queues.get(guildId);
         if (!queue) {
             return false;
         }
 
+        if (!Number.isFinite(volume)) return false;
         const clamped = Math.max(0, Math.min(200, volume));
+        const runtime = this.runtime(guildId);
+        runtime.volumeRevision++;
+        const previous = queue.volume;
         queue.volume = clamped;
-        let applied = false;
-
-        const activeResource = this.runtime(guildId).activeResource;
-        if (activeResource?.volume) {
-            activeResource.volume.setVolume(clamped / 100);
-            applied = true;
-        }
-
         const state = queue.player?.state;
-        if (state?.status === AudioPlayerStatus.Playing || state?.status === AudioPlayerStatus.Paused) {
-            const resource = (state as AudioPlayerPlayingState | AudioPlayerPausedState).resource;
-            if (resource?.volume) {
-                resource.volume.setVolume(clamped / 100);
-                applied = true;
+        const resource = runtime.activeResource ?? (state && 'resource' in state ? state.resource : null);
+        if (!resource) return true;
+
+        // Des trames préparées au gain précédent peuvent déjà être en mémoire.
+        if (previous !== clamped && state?.status === AudioPlayerStatus.Buffering &&
+            this.failUnconfirmedResource(queue, resource)) {
+            queue.player?.stop(true);
+            return true;
+        }
+        if (resource.volume) {
+            resource.volume.setVolume(clamped / 100);
+            return true;
+        }
+        if (runtime.volumePause?.resource === resource && runtime.volumeTransition) return runtime.volumeTransition;
+        const track = queue.currentTrack;
+        if (!track || state?.status !== AudioPlayerStatus.Playing || clamped === 100) return true;
+
+        // Un flux Opus sans mélangeur ne peut pas être atténué en place. S'il
+        // continue pendant la préparation, les dernières secondes sont rejouées.
+        const position = this.getCurrentTime(guildId);
+        runtime.volumePause = { resource, position };
+        if (!queue.player?.pause(false)) {
+            runtime.volumePause = null;
+            queue.volume = previous;
+            return false;
+        }
+        const signal = this.getQueueSessionSignal(guildId);
+        const change = this.runWithTransitionLock(guildId, async () => {
+            if (signal.aborted || this.queues.get(guildId) !== queue || queue.currentTrack !== track ||
+                runtime.activeResource !== resource || queue.playback !== 'playing') return true;
+            if (queue.volume === 100) {
+                runtime.volumePause = null;
+                queue.startedAt = Date.now() - position * 1000;
+                queue.totalPausedTime = 0;
+                return queue.player?.unpause() ?? false;
             }
+            const recovery = this.captureRecoveryContext(queue);
+            const resumed = await this.resumeCurrentTrack(queue, this.getCurrentTime(guildId), recovery).catch(() => false);
+            if (resumed || !this.isRecoveryCurrent(queue, recovery)) return true;
+            incidentJournal.record(randomUUID(), 'playback', 'failed', 'resource_failed');
+            if (!runtime.activeResource) {
+                this.handleTrackEnd(queue);
+            } else if (runtime.volumePause?.resource === resource) {
+                // Le lecteur précédent reste en pause, même si le mute a échoué.
+                // /resume tentera à nouveau d'appliquer le réglage enregistré.
+                runtime.volumePause = null;
+                queue.pausedAt = Date.now();
+                queue.startedAt = queue.pausedAt - position * 1000;
+                queue.totalPausedTime = 0;
+                this.setPlayback(queue, 'paused');
+                this.emit('trackPaused', queue);
+            }
+            return false;
+        });
+        runtime.volumeTransition = change;
+        try {
+            return await change;
+        } finally {
+            if (runtime.volumeTransition === change) runtime.volumeTransition = null;
         }
-
-        if (!applied && state?.status === AudioPlayerStatus.Playing && queue.currentTrack) {
-            const offset = this.getCurrentTime(guildId);
-            void this.resumeCurrentTrack(queue, offset).catch((error) => {
-                log.warn('Impossible de recreer la ressource audio pour appliquer le volume', error);
-            });
-        }
-
-        log.debug(`Volume ${applied ? 'applique' : 'memorise'}: ${clamped}%`);
-        return true;
     }
 
     /**
@@ -1451,7 +1469,8 @@ class QueueManager extends EventEmitter {
         if (endedResource !== null && this.recoverInterruptedTrack(queue, endedEarly)) {
             return;
         }
-        this.runtime(queue.guildId).crossfadedTrack = null;
+        const recoveryId = this.runtime(queue.guildId).recoveryOperationId;
+        this.clearTrackRecovery(queue.guildId);
         this.teardownActiveResource(queue.guildId);
         this.clearBufferingWatchdog(queue.guildId);
         this.setPlayback(queue, 'idle');
@@ -1463,6 +1482,7 @@ class QueueManager extends EventEmitter {
 
         if (previousTrack) {
             if (endedEarly) {
+                incidentJournal.record(recoveryId ?? randomUUID(), 'playback', 'failed', 'stream_ended_early');
                 log.warn('Flux audio terminé immédiatement après son démarrage', {
                     guildId: queue.guildId,
                     trackId: previousTrack.id,
@@ -1471,17 +1491,17 @@ class QueueManager extends EventEmitter {
                 });
                 this.emit('trackFailed', queue, previousTrack, 'stream_ended_early');
             } else {
-                log.info(`Piste terminee: ${previousTrack.title}`);
+                log.info('Piste terminée');
             }
             audioWrapper.clearFromCache(queue.guildId, previousTrack.id);
             this.clearLyrics(queue, previousTrack.id);
-            void this.pruneCache();
+            this.pruneCache();
         }
 
         this.emit('trackEnd', queue, previousTrack);
 
         log.debug('Passage a la piste suivante...');
-        void this.playNext(queue.guildId);
+        this.scheduleNext(queue);
     }
 
     private isEarlyResourceEnd(queue: GuildQueue, resource: AudioResource): boolean {
@@ -1515,7 +1535,9 @@ class QueueManager extends EventEmitter {
         }
 
         const currentTime = this.getCurrentTime(guildId);
-        const paused = queue.player.pause();
+        const runtime = this.runtime(guildId);
+        const alreadyPaused = !!runtime.volumePause && queue.player.state.status === AudioPlayerStatus.Paused;
+        const paused = alreadyPaused || queue.player.pause();
         if (!paused) {
             log.trace('Pause refusee par le player');
             return false;
@@ -1526,6 +1548,10 @@ class QueueManager extends EventEmitter {
         queue.pausedAt = Date.now();
         this.setPlayback(queue, 'paused');
         queue.pauseReason = 'user';
+        if (alreadyPaused) {
+            runtime.volumePause = null;
+            this.emit('trackPaused', queue);
+        }
         log.info('Lecture mise en pause');
         return true;
     }
@@ -1533,7 +1559,7 @@ class QueueManager extends EventEmitter {
     /**
      * Reprend la lecture
      */
-    resume(guildId: string): boolean {
+    async resume(guildId: string): Promise<boolean> {
         log.debug(`resume() appele pour guild: ${guildId}`);
         const queue = this.queues.get(guildId);
         if (!queue || !queue.player || queue.playback !== 'paused') {
@@ -1541,18 +1567,30 @@ class QueueManager extends EventEmitter {
             return false;
         }
 
-        if (queue.pausedAt) {
-            queue.totalPausedTime += Date.now() - queue.pausedAt;
-            queue.pausedAt = null;
+        const active = this.runtime(guildId).activeResource;
+        if (active && !active.volume && queue.volume !== 100 && queue.currentTrack) {
+            // Les paquets Opus déjà encodés ne peuvent pas être atténués en place.
+            const recovery = this.captureRecoveryContext(queue);
+            return this.runWithTransitionLock(guildId, async () => {
+                if (!this.isRecoveryCurrent(queue, recovery) || queue.playback !== 'paused') return false;
+                const resumed = await this.resumeCurrentTrack(queue, this.getCurrentTime(guildId), recovery, true);
+                if (!resumed && this.isRecoveryCurrent(queue, recovery) && !this.runtime(guildId).activeResource) {
+                    this.handleTrackEnd(queue);
+                }
+                return resumed;
+            });
         }
 
-        if (!queue.startedAt) {
-            const currentTime = this.getCurrentTime(guildId);
-            queue.startedAt = Date.now() - currentTime * 1000;
+        const pausedAt = queue.pausedAt;
+        const startedAt = queue.startedAt;
+        const position = startedAt ? 0 : this.getCurrentTime(guildId);
+        if (!queue.player.unpause()) return false;
+        if (pausedAt) queue.totalPausedTime += Date.now() - pausedAt;
+        queue.pausedAt = null;
+        if (!startedAt) {
+            queue.startedAt = Date.now() - position * 1000;
             queue.totalPausedTime = 0;
         }
-
-        queue.player.unpause();
         this.setPlayback(queue, 'playing');
         log.info('Lecture reprise');
         return true;
@@ -1561,81 +1599,89 @@ class QueueManager extends EventEmitter {
     /**
      * Avance ou recule la lecture vers un temps cible
      */
-    async seekTo(guildId: string, targetSeconds: number): Promise<boolean> {
+    async seekTo(guildId: string, targetSeconds: number, requestedTrack?: Track): Promise<boolean> {
+        return (await this.seek(guildId, targetSeconds, false, requestedTrack)) !== null;
+    }
+
+    seekBy(guildId: string, deltaSeconds: number, requestedTrack: Track): Promise<number | null> {
+        return this.seek(guildId, deltaSeconds, true, requestedTrack);
+    }
+
+    private async seek(
+        guildId: string, seconds: number, relative: boolean, requestedTrack?: Track
+    ): Promise<number | null> {
+        const requestedQueue = this.queues.get(guildId);
+        const expectedTrack = requestedTrack ?? requestedQueue?.currentTrack;
+        const signal = this.runtimes.get(guildId)?.sessionAbort?.signal;
         return this.runWithTransitionLock(guildId, async () => {
             const queue = this.queues.get(guildId);
             if (
                 !queue ||
+                queue !== requestedQueue ||
+                signal?.aborted ||
                 !queue.player ||
-                !queue.currentTrack ||
+                !expectedTrack ||
+                queue.currentTrack !== expectedTrack ||
                 queue.isReconnecting ||
                 !queue.connection ||
                 queue.connection.state.status !== VoiceConnectionStatus.Ready
             ) {
                 log.warn(`Seek impossible pour guild: ${guildId}`);
-                return false;
+                return null;
             }
 
-            const expectedTrack = queue.currentTrack;
+            // Le déplacement est relatif à la dernière position confirmée, y compris si
+            // une autre commande ou une reprise nous précédait sous le verrou.
+            const previousPosition = this.getCurrentTime(guildId);
+            const target = relative ? previousPosition + seconds : seconds;
+            if (!Number.isFinite(target)) return null;
+            const max = expectedTrack.duration > 0 ? Math.max(0, Math.floor(expectedTrack.duration) - 1) : Infinity;
+            const clamped = Math.max(0, Math.min(Math.floor(target), max));
+            const previousResource = this.runtime(guildId).activeResource;
             const recovery: PlaybackRecoveryContext = {
                 signal: this.getQueueSessionSignal(guildId),
                 transitionNonce: this.bumpTransitionNonce(guildId),
                 track: expectedTrack,
             };
-
-            const duration = expectedTrack.duration;
-            const clamped = duration > 0
-                ? Math.max(0, Math.min(Math.floor(targetSeconds), duration - 1))
-                : Math.max(0, Math.floor(targetSeconds));
-
-            log.info(`Seek vers ${clamped}s (piste: ${expectedTrack.title})`);
-
-            const settings = await guildSettingsManager.getSettings(guildId);
-            if (!this.isRecoveryCurrent(queue, recovery)) {
-                return false;
-            }
-            const resource = await audioWrapper.createResource(
-                guildId,
-                expectedTrack,
-                clamped,
-                settings.sponsorBlockEnabled,
-                queue.volume,
-                settings.crossfadeSeconds
-            );
-            if (!resource) {
-                log.error('Seek: impossible de créer la ressource audio');
-                return false;
+            if (await this.resumeCurrentTrack(queue, clamped, recovery)) return clamped;
+            if (!this.isRecoveryCurrent(queue, recovery)) return null;
+            if (previousResource && this.runtime(guildId).activeResource === previousResource) {
+                // Une erreur de préparation a laissé le lecteur précédent intact.
+                incidentJournal.record(randomUUID(), 'source', 'failed', 'resource_failed');
+                return null;
             }
 
-            if (!this.isRecoveryCurrent(queue, recovery)) {
-                audioWrapper.teardownResource(resource);
-                return false;
-            }
-
-            if (resource.volume) {
-                resource.volume.setVolume(queue.volume / 100);
-            }
-
-            queue.totalPausedTime = 0;
-            queue.pausedAt = null;
-            queue.startedAt = Date.now() - clamped * 1000;
-            if (queue.playback === 'paused') {
-                this.setPlayback(queue, 'playing');
-            }
-
-            await this.replaceActiveResource(queue, resource);
-            const started = await this.waitForPlaybackStart(queue, resource, recovery.signal);
-            if (!started && this.runtime(guildId).activeResource === resource) {
-                this.teardownActiveResource(guildId);
-            }
-            return started && this.isRecoveryCurrent(queue, recovery);
+            // La ressource initiale a déjà été remplacée. Une seule tentative de
+            // retour à la position antérieure, sans bloquer la file en cas d'échec.
+            const recovered = previousResource &&
+                await this.retryInterruptedPlayback(queue, previousPosition, recovery, 'start_timeout');
+            if (!recovered && this.isRecoveryCurrent(queue, recovery)) this.handleTrackEnd(queue);
+            return null;
         });
     }
 
-    /**
-     * Arrete la lecture et vide la file d'attente
-     */
-    stop(guildId: string): boolean {
+    /** Un arrêt en attente de Discord ne doit pas effacer un ajout plus récent. */
+    keepNewerRequests(queue: GuildQueue, keep: (track: Track) => boolean, order: number): void {
+        const { guildId } = queue;
+        if (this.getQueue(guildId) !== queue) return;
+        const upcoming = queue.tracks.filter(keep);
+        const target = this.getPlaybackTarget(guildId);
+        if (target && keep(target)) {
+            this.runtime(guildId).commandEpoch = order;
+            queue.tracks = upcoming;
+            this.queueEdited(queue);
+            this.pruneCache();
+            return;
+        }
+        this.stop(guildId, order);
+        if (upcoming.length) {
+            this.addTracks(guildId, upcoming);
+            this.scheduleNext(queue);
+        }
+    }
+
+    /** Arrete la lecture et vide la file d'attente. */
+    stop(guildId: string, order = this.nextCommandOrder()): boolean {
         log.debug(`stop() appele pour guild: ${guildId}`);
         const queue = this.queues.get(guildId);
         if (!queue) {
@@ -1644,6 +1690,7 @@ class QueueManager extends EventEmitter {
         }
 
         const trackCount = queue.tracks.length;
+        this.runtime(guildId).commandEpoch = order;
         // Stop only ends playback. /leave and deleteQueue own intentional disconnection.
         queue.isManualDisconnect = false;
         queue.shouldKeepConnection = true;
@@ -1657,6 +1704,7 @@ class QueueManager extends EventEmitter {
         queue.totalPausedTime = 0;
         this.beginQueueSession(guildId);
         this.teardownActiveResource(guildId);
+        this.clearTrackRecovery(guildId);
         this.clearGuildWarmup(guildId);
         this.clearBufferingWatchdog(guildId);
         void audioWrapper.cleanupGuildTemp(guildId);
@@ -1666,7 +1714,7 @@ class QueueManager extends EventEmitter {
         }
 
         this.clearLyrics(queue);
-        void this.pruneCache();
+        this.pruneCache();
         this.emit('queueStopped', queue);
         log.info(`Lecture arretee, ${trackCount} pistes supprimees de la queue`);
         setTimeout(() => {
@@ -1677,13 +1725,20 @@ class QueueManager extends EventEmitter {
         return true;
     }
 
+    /** Le titre est encore dans la file tant que Playing n'a pas été confirmé. */
+    getPlaybackTarget(guildId: string): Track | null {
+        const queue = this.queues.get(guildId);
+        if (!queue) return null;
+        return queue.currentTrack ?? (queue.playback === 'starting' ? this.runtime(guildId).startingTrack : null);
+    }
+
     /**
      * Passe a la piste suivante
      */
     skip(guildId: string): boolean {
         log.debug(`skip() appele pour guild: ${guildId}`);
         const queue = this.queues.get(guildId);
-        if (!queue || !queue.player) {
+        if (!queue) {
             log.trace('Skip impossible');
             return false;
         }
@@ -1693,29 +1748,49 @@ class QueueManager extends EventEmitter {
         const hadCurrentTrack = Boolean(queue.currentTrack);
         // Piste en cours de démarrage : remise au player (pending) ou encore en résolution.
         const startingTrack = pending?.track ?? (queue.playback === 'starting' ? runtime.startingTrack : null);
-        const skippedTrack = queue.currentTrack ?? startingTrack;
-        log.info(`Skip de: ${skippedTrack?.title}`);
+        if (!hadCurrentTrack && !startingTrack) return false;
+        log.info('Passage à la piste suivante');
         queue.isReconnecting = false;
         queue.reconnectAttempts = 0;
         this.beginQueueSession(guildId);
         runtime.pendingStart = null;
         if (startingTrack) {
-            const startingIndex = queue.tracks.findIndex(
-                (candidate) => candidate === startingTrack || candidate.id === startingTrack.id
-            );
+            const startingIndex = queue.tracks.indexOf(startingTrack);
             if (startingIndex >= 0) {
                 queue.tracks.splice(startingIndex, 1);
             }
         }
         this.teardownActiveResource(guildId);
         this.clearBufferingWatchdog(guildId);
-        queue.player.stop(true);
+        queue.player?.stop(true);
         if (!queue.currentTrack && startingTrack) {
-            void this.playNext(guildId);
+            this.scheduleNext(queue);
         } else if (hadCurrentTrack) {
+            runtime.lastTrackEnd = null;
             this.handleTrackEnd(queue);
         }
         return true;
+    }
+
+    private scheduleNext(queue: GuildQueue): void {
+        if (this.queues.get(queue.guildId) !== queue) return;
+        void this.playNext(queue.guildId).catch(() => {
+            log.warn('Démarrage automatique interrompu');
+        });
+    }
+
+    private queueEdited(queue: GuildQueue): void {
+        const runtime = this.runtime(queue.guildId);
+        if (queue.playback === 'starting' && runtime.startingTrack && queue.tracks[0] !== runtime.startingTrack) {
+            const buffering = !!runtime.pendingStart;
+            this.beginQueueSession(queue.guildId);
+            this.teardownActiveResource(queue.guildId);
+            this.clearBufferingWatchdog(queue.guildId);
+            if (buffering) queue.player?.stop(true);
+            this.scheduleNext(queue);
+        }
+        this.emit('queueChanged', queue);
+        this.refreshWarmup(queue);
     }
 
     /**
@@ -1733,12 +1808,11 @@ class QueueManager extends EventEmitter {
         }
 
         const removed = queue.tracks.splice(index, 1)[0] ?? null;
-        this.emit('queueChanged', queue);
+        this.queueEdited(queue);
         if (removed) {
-            log.info(`Piste supprimee: ${removed.title}`);
+            log.info('Piste supprimée');
         }
-        this.refreshWarmup(queue);
-        void this.pruneCache();
+        this.pruneCache();
         return removed;
     }
 
@@ -1757,10 +1831,9 @@ class QueueManager extends EventEmitter {
         if (count <= 0) return 0;
 
         queue.tracks.splice(safeStart, count);
-        this.emit('queueChanged', queue);
+        this.queueEdited(queue);
         log.info(`Suppression de ${count} piste(s) de la queue`);
-        this.refreshWarmup(queue);
-        void this.pruneCache();
+        this.pruneCache();
         return count;
     }
 
@@ -1776,9 +1849,8 @@ class QueueManager extends EventEmitter {
         const count = queue.tracks.length;
         queue.tracks = [];
         log.info(`File d'attente videe (${count} piste(s) supprimee(s))`);
-        this.emit('queueChanged', queue);
-        this.refreshWarmup(queue);
-        void this.pruneCache();
+        this.queueEdited(queue);
+        this.pruneCache();
         return count;
     }
 
@@ -1806,9 +1878,8 @@ class QueueManager extends EventEmitter {
 
         const insertAt = clampedTo >= queue.tracks.length ? queue.tracks.length : clampedTo;
         queue.tracks.splice(insertAt, 0, track);
-        this.emit('queueChanged', queue);
-        log.info(`Piste deplacee: ${track.title} (${fromIndex} -> ${insertAt})`);
-        this.refreshWarmup(queue);
+        this.queueEdited(queue);
+        log.info(`Piste déplacée (${fromIndex} -> ${insertAt})`);
         return true;
     }
     /**
@@ -1839,6 +1910,8 @@ class QueueManager extends EventEmitter {
     getCurrentTime(guildId: string): number {
         const queue = this.queues.get(guildId);
         if (!queue) return 0;
+        const frozen = this.runtime(guildId).volumePause;
+        if (frozen) return frozen.position;
 
         if (queue.startedAt) {
             const now = queue.playback === 'paused' && queue.pausedAt ? queue.pausedAt : Date.now();
@@ -1887,8 +1960,19 @@ class QueueManager extends EventEmitter {
         return ids;
     }
 
-    private async pruneCache(): Promise<void> {
-        await mediaCacheManager.clearUnused(this.getActiveTrackIds());
+    private pruneCache(): void {
+        // Le mixeur appelle completeCrossfade pendant la production des trames PCM.
+        // Regrouper les demandes du tour courant et lire les files au dernier moment.
+        if (this.cacheSweepPending) return;
+        this.cacheSweepPending = true;
+        setImmediate(() => {
+            this.cacheSweepPending = false;
+            try {
+                mediaCacheManager.clearUnused(this.getActiveTrackIds());
+            } catch {
+                log.warn('Nettoyage du cache audio impossible');
+            }
+        });
     }
 
     private bumpTransitionNonce(guildId: string): number {
@@ -1907,7 +1991,10 @@ class QueueManager extends EventEmitter {
             return;
         }
 
-        this.rememberRetiredResource(guildId, resource);
+        const runtime = this.runtime(guildId);
+        if (runtime.volumePause?.resource === resource) runtime.volumePause = null;
+        if (runtime.confirmation?.resource === resource) runtime.confirmation.controller.abort();
+        runtime.retiredResources.add(resource);
         const pending = this.runtime(guildId).pendingStart;
         if (pending?.resource === resource) {
             this.runtime(guildId).pendingStart = null;
@@ -1917,7 +2004,7 @@ class QueueManager extends EventEmitter {
         this.runtime(guildId).crossfadeNext = null;
     }
 
-    private async replaceActiveResource(queue: GuildQueue, resource: AudioResource): Promise<void> {
+    private replaceActiveResource(queue: GuildQueue, resource: AudioResource): void {
         if (!queue.player) {
             throw new Error('Player non disponible');
         }
@@ -1938,55 +2025,10 @@ class QueueManager extends EventEmitter {
         return metadata?.trackId ?? null;
     }
 
-    private getResourceIdentity(
-        guildId: string,
-        resourceLike: AudioResource | { metadata?: { trackId?: string; createdAt?: number } } | null | undefined
-    ): string | null {
-        const metadata = resourceLike?.metadata as { trackId?: string; createdAt?: number } | undefined;
-        if (!metadata?.trackId || !metadata?.createdAt) {
-            return null;
-        }
-
-        return `${guildId}:${metadata.trackId}:${metadata.createdAt}`;
-    }
-
-    private rememberRetiredResource(guildId: string, resource: AudioResource): void {
-        const key = this.getResourceIdentity(guildId, resource);
-        if (!key) {
-            return;
-        }
-
-        const retired = this.runtime(guildId).retiredResources;
-        const previousTimer = retired.get(key);
-        if (previousTimer) {
-            clearTimeout(previousTimer);
-        }
-
-        const cleanupTimer = setTimeout(() => {
-            retired.delete(key);
-        }, this.retiredResourceRetentionMs);
-        cleanupTimer.unref();
-        retired.set(key, cleanupTimer);
-    }
-
-    private shouldIgnorePlayerResourceError(
-        guildId: string,
-        resourceLike: AudioResource | { metadata?: { trackId?: string; createdAt?: number } } | null | undefined
-    ): boolean {
-        const key = this.getResourceIdentity(guildId, resourceLike);
-        if (!key) {
-            return false;
-        }
-
-        return this.runtime(guildId).retiredResources.has(key);
-    }
-
-    private clearRetiredResources(guildId: string): void {
-        const retired = this.runtime(guildId).retiredResources;
-        for (const timer of retired.values()) {
-            clearTimeout(timer);
-        }
-        retired.clear();
+    private shouldIgnorePlayerResourceError(guildId: string, resource?: AudioResource | null): boolean {
+        if (!resource) return false;
+        const runtime = this.runtime(guildId);
+        return runtime.retiredResources.has(resource) || (!!runtime.activeResource && runtime.activeResource !== resource);
     }
 
     private clearGuildWarmup(guildId: string): void {
@@ -2118,17 +2160,18 @@ class QueueManager extends EventEmitter {
         runtime.crossfadeNext = null;
         runtime.lastTrackEnd = null;
         this.clearBufferingWatchdog(queue.guildId);
+        this.clearTrackRecovery(queue.guildId);
         runtime.crossfadedTrack = nextTrack;
         queue.currentTrack = nextTrack;
         queue.startedAt = Date.now();
         queue.pausedAt = queue.playback === 'paused' ? Date.now() : null;
         queue.totalPausedTime = 0;
-        log.info(`Fondu enchaîné: ${previousTrack.title} -> ${nextTrack.title}`);
+        log.info('Fondu enchaîné');
 
         try {
             audioWrapper.clearFromCache(queue.guildId, previousTrack.id);
             this.clearLyrics(queue, previousTrack.id);
-            void this.pruneCache();
+            this.pruneCache();
             this.emit('trackEnd', queue, previousTrack);
             this.emit('trackStart', queue);
             this.refreshWarmup(queue);
@@ -2137,6 +2180,13 @@ class QueueManager extends EventEmitter {
             log.warn('Erreur après le début du fondu enchaîné', error);
         }
         return true;
+    }
+
+    private clearTrackRecovery(guildId: string): void {
+        const runtime = this.runtime(guildId);
+        runtime.recoveredTrack = null;
+        runtime.recoveryOperationId = null;
+        runtime.crossfadedTrack = null;
     }
 
     /**
@@ -2166,12 +2216,16 @@ class QueueManager extends EventEmitter {
             duration: track.duration,
             afterCrossfade: crossfaded,
         });
-        runtime.recoveredTrack = track;
-        runtime.lastTrackEnd = null;
-        audioWrapper.markDirectStreamUnreliable(queue.guildId, track.id);
+        const interrupted = runtime.activeResource;
         const recovery = this.captureRecoveryContext(queue);
         void this.runWithTransitionLock(queue.guildId, async () => {
-            const resumed = await this.resumeCurrentTrack(queue, position, recovery);
+            if (!this.isRecoveryCurrent(queue, recovery) || runtime.activeResource !== interrupted) return;
+            runtime.recoveredTrack = track;
+            runtime.recoveryOperationId = randomUUID();
+            runtime.lastTrackEnd = null;
+            audioWrapper.markDirectStreamUnreliable(queue.guildId, track.id);
+            const resumed = await this.retryInterruptedPlayback(queue, position, recovery,
+                'stream_ended_early', runtime.recoveryOperationId);
             if (!resumed && this.isRecoveryCurrent(queue, recovery)) {
                 this.emit('trackFailed', queue, track, 'stream_ended_early');
                 this.handleTrackEnd(queue);
@@ -2180,6 +2234,20 @@ class QueueManager extends EventEmitter {
             log.warn('Reprise de la piste impossible', error);
         });
         return true;
+    }
+
+    private async retryInterruptedPlayback(
+        queue: GuildQueue, offset: number, recovery: PlaybackRecoveryContext,
+        reason: 'stream_ended_early' | 'start_timeout' | 'buffering_timeout' | 'disconnected',
+        operationId: string = randomUUID()
+    ): Promise<boolean> {
+        if (!this.isRecoveryCurrent(queue, recovery)) return false;
+        incidentJournal.record(operationId, 'playback', 'retry', reason);
+        const resumed = await this.resumeCurrentTrack(queue, offset, recovery).catch(() => false);
+        const current = this.isRecoveryCurrent(queue, recovery);
+        const outcome = !current ? 'cancelled' : resumed ? 'recovered' : 'failed';
+        incidentJournal.record(operationId, 'playback', outcome, reason);
+        return resumed && current;
     }
 
     private stopVoiceChannelMonitor(guildId: string): void {
@@ -2293,10 +2361,9 @@ class QueueManager extends EventEmitter {
                 const resumeOffset = this.getCurrentTime(queue.guildId);
                 log.warn(`Buffering bloqué depuis ${this.bufferingTimeoutMs}ms, recréation de la ressource`, {
                     guildId: queue.guildId,
-                    track: expectedTrack.title,
                     resumeOffset,
                 });
-                const recovered = await this.resumeCurrentTrack(queue, resumeOffset, recovery);
+                const recovered = await this.retryInterruptedPlayback(queue, resumeOffset, recovery, 'buffering_timeout');
                 if (!recovered && this.isRecoveryCurrent(queue, recovery)) {
                     this.handleTrackEnd(queue);
                 }
@@ -2325,3 +2392,13 @@ class QueueManager extends EventEmitter {
 }
 
 export const queueManager = new QueueManager();
+
+runtimeTelemetry.setActivePlaybackProbe(() => {
+    let active = 0;
+    for (const queue of queueManager.getAllQueues().values()) {
+        if (queue.currentTrack && queue.playback === 'playing' &&
+            queue.player?.state.status === AudioPlayerStatus.Playing &&
+            queue.connection?.state.status === VoiceConnectionStatus.Ready) active++;
+    }
+    return active;
+});

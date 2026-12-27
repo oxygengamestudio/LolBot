@@ -1,7 +1,8 @@
 import { SlashCommandBuilder, ChatInputCommandInteraction, GuildMember } from 'discord.js';
-import { queueManager } from '../services/QueueManager.js';
+import { capturePlaybackControl } from '../services/PendingPlaybackCommands.js';
+import { guildSettingsManager } from '../services/GuildSettingsManager.js';
 import { commandDescriptionLocalizations, t } from '../utils/i18n.js';
-import { ensureCanUseBot, ensureSameVoiceChannel, ensureVoiceMembership, getInteractionLocale, replyEphemeral } from '../utils/commandHelpers.js';
+import { ensureCanUseBot, ensureVoiceMembership, getInteractionLocale, replyEphemeral } from '../utils/commandHelpers.js';
 import { logger } from '../utils/Logger.js';
 
 const log = logger.createModuleLogger('LeaveCmd');
@@ -18,7 +19,9 @@ export async function execute(interaction: ChatInputCommandInteraction): Promise
         return;
     }
 
+    const guildId = interaction.guildId;
     const member = interaction.member as GuildMember;
+    const applyControl = capturePlaybackControl(guildId, member);
     const locale = await getInteractionLocale(interaction);
 
     log.debug(`Commande leave par ${member.user.tag}`);
@@ -30,17 +33,13 @@ export async function execute(interaction: ChatInputCommandInteraction): Promise
         return;
     }
 
-    const queue = queueManager.getQueue(interaction.guildId!);
-    if (!queue) {
-        await replyEphemeral(interaction, `❌ ${t(locale, 'leave.notConnected')}`);
+    const settings = await guildSettingsManager.getSettings(guildId);
+    const result = applyControl(false, settings.preferredVoiceChannel);
+    if (!result.queue) {
+        const content = result.cancelled ? `⏹️ ${t(locale, 'play.pendingCancelled')}`
+            : `❌ ${t(locale, result.error ?? 'leave.notConnected')}`;
+        await replyEphemeral(interaction, content);
         return;
     }
-
-    if (!(await ensureSameVoiceChannel(interaction, member, queue.voiceChannel.id))) {
-        return;
-    }
-
-    log.info('Déconnexion via /leave');
-    queueManager.deleteQueue(interaction.guildId!, true);
     await replyEphemeral(interaction, `👋 ${t(locale, 'leave.disconnected')}`);
 }

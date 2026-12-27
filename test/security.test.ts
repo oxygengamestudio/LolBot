@@ -54,7 +54,7 @@ beforeEach(() => {
     const voice = { id: 'voice', isVoiceBased: () => true };
     const text = { id: 'text', send: async () => ({ id: 'lyrics' }),
         permissionsFor: () => ({ has: () => true }), isThread: () => false };
-    const guild = { id: 'guild', channels: { cache: new Map([['voice', voice], ['text', text]]) },
+    const guild = { id: 'guild', channels: { cache: new Map<string, typeof voice | typeof text>([['voice', voice], ['text', text]]) },
         members: { fetch: mock.fn(async () => member) } };
     member = { id: 'member', user: { id: 'member', tag: 'member' }, displayName: 'Member', guild,
         voice: { channelId: 'voice', channel: voice },
@@ -76,6 +76,7 @@ function interaction(extra: Record<string, any> = {}): any {
         guildId: 'guild', guild: member.guild, member, user: member.user, locale: 'en',
         channel: queue.textChannel, message: { id: 'view' },
         inGuild: () => true, inCachedGuild: () => true, isButton: () => true, isStringSelectMenu: () => false,
+        isModalSubmit: () => false, isFromMessage: () => true,
         replied: false, deferred: false,
         reply: mock.fn(async () => {}), followUp: mock.fn(async () => ({ id: 'view' })),
         editReply: mock.fn(async () => {}), deleteReply: mock.fn(async () => {}),
@@ -89,9 +90,24 @@ function interaction(extra: Record<string, any> = {}): any {
 
 function blockMember() { settings.rolePermissionMode = 'whitelist'; settings.allowedRoles = []; }
 function leaveVoice() { member.voice = { channelId: null, channel: null }; }
-function state() {
-    views.views.set('view', { messageId: 'view', guildId: 'guild', userId: 'member',
-        locale: 'en', page: 1, selectedIndex: 0 });
+// Use the controls Discord actually received, including their view revision.
+async function queueControl(name: string, select = false): Promise<string> {
+    const initial = interaction();
+    await views.show(initial);
+    const find = (payload: any, action: string) => {
+        const control = payload.components.flatMap((row: any) => row.toJSON().components)
+            .find((item: any) => item.custom_id.split(':')[0] === action);
+        assert.ok(control && !control.disabled, action);
+        return control.custom_id;
+    };
+    let payload = initial.reply.mock.calls[0].arguments[0];
+    if (select) {
+        const selection = interaction({ customId: find(payload, 'queue_select'), values: ['0'],
+            isButton: () => false, isStringSelectMenu: () => true, isModalSubmit: () => false });
+        await views.handleComponentInteraction(selection);
+        payload = selection.update.mock.calls[0].arguments[0];
+    }
+    return find(payload, name);
 }
 
 test('intentional fixed owner and configured owner retain settings and bot access', async () => {
@@ -116,13 +132,14 @@ test('blocked member cannot create a queue view', async () => {
     assert.equal(views.views.size, 0);
 });
 
-for (const [customId, method] of [
+for (const [action, method] of [
     ['queue_delete_selected', 'removeTrackAt'], ['queue_delete_page', 'removeTracksRange'],
     ['queue_delete_all', 'clearUpcoming'],
 ]) {
-    test(`${customId} denies revoked roles and non-participants, accepts participants`, async t => {
+    test(`${action} denies revoked roles and non-participants, accepts participants`, async t => {
         const mutation = t.mock.method(queues, method, () => true);
-        state(); blockMember();
+        const customId = await queueControl(action, action === 'queue_delete_selected');
+        blockMember();
         await views.handleComponentInteraction(interaction({ customId }));
         assert.equal(mutation.mock.callCount(), 0);
         settings.rolePermissionMode = 'allow_all'; leaveVoice();
@@ -138,8 +155,10 @@ for (const [customId, method] of [
 }
 
 test('allowed member can browse a queue remotely without mutating it', async () => {
-    state(); leaveVoice();
-    const i = interaction({ customId: 'queue_page_1' });
+    queue.tracks = Array.from({ length: 11 }, () => ({ ...queue.tracks[0] }));
+    const customId = await queueControl('queue_page_2');
+    leaveVoice();
+    const i = interaction({ customId });
     await views.handleComponentInteraction(i);
     assert.equal(i.update.mock.callCount(), 1);
 });
@@ -149,42 +168,45 @@ test('expired and foreign queue views are not resurrected', async t => {
     await views.handleComponentInteraction(interaction({ customId: 'queue_delete_all' }));
     assert.equal(mutation.mock.callCount(), 0);
     assert.equal(views.views.size, 0);
-    state();
-    await views.handleComponentInteraction(interaction({ customId: 'queue_delete_all', guildId: 'other' }));
+    const customId = await queueControl('queue_delete_all');
+    await views.handleComponentInteraction(interaction({ customId, guildId: 'other' }));
     assert.equal(mutation.mock.callCount(), 0);
 });
 
 test('move modal rechecks actor, guild, role and current voice', async t => {
     const mutation = t.mock.method(queues, 'moveTrack', () => {});
-    state();
+    const button = interaction({ customId: await queueControl('queue_move', true), id: 'move-button' });
+    await views.handleComponentInteraction(button);
+    const customId = button.showModal.mock.calls[0].arguments[0].toJSON().custom_id;
+    const modal = { customId, isModalSubmit: () => true, isButton: () => false };
     for (const extra of [{ user: { id: 'other' } }, { guildId: 'other' }]) {
-        await views.handleModalSubmit(interaction({ customId: 'queue_move:view', ...extra }));
+        await views.handleModalSubmit(interaction({ ...modal, ...extra }));
         assert.equal(mutation.mock.callCount(), 0);
     }
     blockMember();
-    await views.handleModalSubmit(interaction({ customId: 'queue_move:view' }));
+    await views.handleModalSubmit(interaction(modal));
     assert.equal(mutation.mock.callCount(), 0);
     settings.rolePermissionMode = 'allow_all'; leaveVoice();
-    await views.handleModalSubmit(interaction({ customId: 'queue_move:view' }));
+    await views.handleModalSubmit(interaction(modal));
     assert.equal(mutation.mock.callCount(), 0);
     member.voice = { channelId: 'voice', channel: queue.voiceChannel };
-    await views.handleModalSubmit(interaction({ customId: 'queue_move:view' }));
+    await views.handleModalSubmit(interaction(modal));
     assert.equal(mutation.mock.callCount(), 1);
 });
 
 test('fixed owner keeps remote queue and seek control', async t => {
     blockMember(); leaveVoice(); member.user.id = '189457295279783936';
-    state(); views.views.get('view').userId = member.user.id;
+    const customId = await queueControl('queue_delete_all');
     const clear = t.mock.method(queues, 'clearUpcoming', () => {});
-    const move = t.mock.method(queues, 'seekTo', async () => true);
-    await views.handleComponentInteraction(interaction({ customId: 'queue_delete_all' }));
+    const move = t.mock.method(queues, 'seekBy', async () => 10);
+    await views.handleComponentInteraction(interaction({ customId }));
     await seek.execute(interaction());
     assert.equal(clear.mock.callCount(), 1);
     assert.equal(move.mock.callCount(), 1);
 });
 
 test('seek denies outsiders and preserves same-voice playback control', async t => {
-    const mutation = t.mock.method(queues, 'seekTo', async () => true);
+    const mutation = t.mock.method(queues, 'seekBy', async () => 10);
     leaveVoice();
     await seek.execute(interaction());
     assert.equal(mutation.mock.callCount(), 0);
@@ -271,7 +293,10 @@ test('play retains preferred-channel routing for an authorized participant', asy
     member.guild.channels.cache.set(preferred.id, preferred);
     settings.preferredVoiceChannel = preferred.id;
     const add = t.mock.method(queues, 'addTrack', () => true);
-    const move = t.mock.method(queues, 'moveToChannel', async () => true);
+    const move = t.mock.method(queues, 'moveToChannel', async () => {
+        queue.voiceChannel = preferred;
+        return true;
+    });
     t.mock.method(youtube, 'createTrackFromUrl', async () => queue.currentTrack);
     await play.execute(interaction({ options: { getString: () => 'https://youtu.be/abcdefghijk' } }));
     assert.equal(move.mock.callCount(), 1);
@@ -401,8 +426,8 @@ test('autocomplete reserves its user slot before awaiting, even across channels'
     const first = play.autocomplete(i('first song', 'one'));
     await running;
     const second = play.autocomplete(i('second song', 'two'));
-    await new Promise(resolve => queueMicrotask(resolve));
-    await new Promise(resolve => queueMicrotask(resolve));
+    await new Promise<void>(resolve => queueMicrotask(resolve));
+    await new Promise<void>(resolve => queueMicrotask(resolve));
     release([]);
     await Promise.all([first, second]);
     assert.equal(search.mock.callCount(), 1);
@@ -458,14 +483,20 @@ test('recovery discard clears the snapshot without joining voice', async t => {
     assert.equal(manager.hasOffer('guild'), false);
 });
 
+function mockNewRecoveryQueue(t: import('node:test').TestContext) {
+    const template = queue;
+    queue = undefined;
+    t.mock.method(queues, 'hasQueue', () => !!queue);
+    t.mock.method(queues, 'createQueue', () => {
+        queue = { ...template, playback: 'idle', currentTrack: null, tracks: [] };
+        return queue;
+    });
+}
+
 for (const revoked of [false, true]) {
     test(`recovery rechecks authorization after voice join (revoked=${revoked})`, async t => {
         const { manager, i } = await recoveryFixture();
-        t.mock.method(queues, 'hasQueue', () => false);
-        t.mock.method(queues, 'createQueue', () => {
-            queue = { ...queue, currentTrack: null, tracks: [] };
-            return queue;
-        });
+        mockNewRecoveryQueue(t);
         t.mock.method(queues, 'joinChannel', async () => { if (revoked) blockMember(); return {}; });
         const remove = t.mock.method(queues, 'deleteQueue', () => {});
         t.mock.method(queues, 'emit', () => true);
@@ -489,11 +520,7 @@ for (const interruption of ['stop', 'shutdown']) {
     test(`recovery cannot restart playback after concurrent ${interruption}`, async t => {
         const { manager, i } = await recoveryFixture();
         const snapshot = manager.offers.get('guild').snapshot;
-        t.mock.method(queues, 'hasQueue', () => false);
-        t.mock.method(queues, 'createQueue', () => {
-            queue = { ...queue, currentTrack: null, tracks: [] };
-            return queue;
-        });
+        mockNewRecoveryQueue(t);
         t.mock.method(queues, 'getAllQueues', () => new Map([['guild', queue]]));
         t.mock.method(queues, 'joinChannel', async () => {
             if (interruption === 'shutdown') await manager.shutdown();

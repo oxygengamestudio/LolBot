@@ -5,9 +5,8 @@ import { commandDescriptionLocalizations, t } from '../utils/i18n.js';
 import { ensureCanUseBot, getInteractionLocale, replyEphemeral } from '../utils/commandHelpers.js';
 import { logger } from '../utils/Logger.js';
 import { safeContent } from '../utils/text.js';
-import { runtimeTelemetry } from '../services/RuntimeTelemetry.js';
+import { LATENCY_WINDOW_SIZE, runtimeTelemetry } from '../services/RuntimeTelemetry.js';
 import { guildSettingsManager } from '../services/GuildSettingsManager.js';
-import { botVersion } from '../utils/version.js';
 import { queueRecoveryManager } from '../services/QueueRecoveryManager.js';
 
 const log = logger.createModuleLogger('StatsCmd');
@@ -45,7 +44,7 @@ export async function execute(interaction: ChatInputCommandInteraction): Promise
 
     const playerStatus = queue?.player?.state?.status ?? 'idle';
     const currentTrack = queue?.currentTrack;
-    const volume = queue?.volume ?? 100;
+    const volume = queue?.volume;
     const telemetry = queue?.lastStartMetrics;
 
     await interaction.deferReply({ flags: 64 });
@@ -58,7 +57,14 @@ export async function execute(interaction: ChatInputCommandInteraction): Promise
     const runtime = runtimeTelemetry.getSnapshot();
     const diagnostics = audioWrapper.getDiagnostics();
     const settings = await guildSettingsManager.getSettings(guildId);
-    const build = /^[a-f0-9]{7,40}$/i.test(process.env.BOT_BUILD_SHA ?? '') ? process.env.BOT_BUILD_SHA!.slice(0, 8) : 'local';
+    const fr = locale === 'fr';
+    const volumeLabel = volume !== undefined && volume !== settings.volume
+        ? (fr ? `Volume de la session : ${volume}% • Réglage enregistré : ${settings.volume}%`
+            : `Session volume: ${volume}% • Saved setting: ${settings.volume}%`)
+        : `Volume: ${volume ?? settings.volume ?? 100}%`;
+    const noMeasurement = fr ? 'aucune mesure' : 'no samples';
+    const latency = (ms: number | null, samples: number) =>
+        `${ms === null ? noMeasurement : `${ms} ms`} (n=${samples})`;
 
     const audioQuality = [
         `${t(locale, 'stats.source')}: ${sourceBitrate ? `${sourceBitrate} kbps` : 'n/a'}`,
@@ -67,9 +73,9 @@ export async function execute(interaction: ChatInputCommandInteraction): Promise
 
     const telemetryValue = telemetry
         ? t(locale, 'stats.telemetryValue', {
-            joinMs: telemetry.joinMs ?? 'n/a',
-            warmup: telemetry.warmHit ? `hit (${telemetry.warmupMs ?? 0}ms)` : `${telemetry.warmupMs ?? 'n/a'}ms`,
-            resourceMs: telemetry.resourceMs ?? 'n/a',
+            joinMs: telemetry.joinMs == null ? noMeasurement : `${telemetry.joinMs} ms`,
+            warmup: `${telemetry.warmHit ? 'hit • ' : ''}${telemetry.warmupMs == null ? noMeasurement : `${telemetry.warmupMs} ms`}`,
+            resourceMs: telemetry.resourceMs == null ? noMeasurement : `${telemetry.resourceMs} ms`,
             sourceMode,
             crossfade: settings.crossfadeSeconds > 0 ? `${settings.crossfadeSeconds}s` : 'off (gapless)',
         })
@@ -79,21 +85,33 @@ export async function execute(interaction: ChatInputCommandInteraction): Promise
         .setColor(0x5865F2)
         .setTitle(t(locale, 'stats.title'))
         .addFields(
-            { name: 'Diagnostic', value: `FFmpeg: ${diagnostics.ffmpeg ? 'OK' : (locale === 'fr' ? 'indisponible' : 'unavailable')} | yt-dlp: ${diagnostics.ytdlp ? 'OK' : (locale === 'fr' ? 'indisponible' : 'unavailable')}\nLolBot v${botVersion} | Node ${process.version} | build ${build}\n${locale === 'fr' ? 'Reglages en attente' : 'Pending settings'}: ${guildSettingsManager.pendingWrites}`, inline: false },
+            { name: 'Diagnostic', value: `FFmpeg: ${diagnostics.ffmpeg ? 'OK' : (locale === 'fr' ? 'indisponible' : 'unavailable')} | yt-dlp: ${diagnostics.ytdlp ? 'OK' : (locale === 'fr' ? 'indisponible' : 'unavailable')}\nLolBot v${runtime.version} | Node ${process.version} | build ${runtime.build}\n${locale === 'fr' ? 'Reglages en attente' : 'Pending settings'}: ${guildSettingsManager.pendingWrites}`, inline: false },
             { name: locale === 'fr' ? 'File et reprise' : 'Queue and recovery', value: `${queue?.tracks.length ?? 0} ${locale === 'fr' ? 'pistes en attente' : 'upcoming tracks'}\n${locale === 'fr' ? 'Reprise' : 'Recovery'}: ${settings.queueRecoveryEnabled ? 'ON' : 'OFF'}${queueRecoveryManager.hasOffer(guildId) ? ' (confirmation)' : ''}`, inline: true },
             { name: t(locale, 'stats.voiceConnection'), value: `Etat: ${connectionStatus}`, inline: true },
             { name: t(locale, 'stats.ping'), value: formatPing(wsPing, udpPing), inline: true },
             { name: t(locale, 'stats.voiceChannel'), value: t(locale, 'stats.queuedMembers', { channel: safeContent(voiceChannelName), count: membersCount }), inline: false },
-            { name: t(locale, 'stats.player'), value: `Etat: ${playerStatus}\nVolume: ${volume}%`, inline: true },
+            { name: t(locale, 'stats.player'), value: `${fr ? 'État' : 'Status'}: ${playerStatus}\n${volumeLabel}`, inline: true },
             { name: t(locale, 'stats.audioQuality'), value: audioQuality, inline: false },
             { name: t(locale, 'stats.telemetry'), value: telemetryValue, inline: false },
             {
                 name: 'Runtime',
                 value: [
-                    `CPU: ${runtime.cpuPercent}% • RSS: ${runtime.rssMb} MB • event-loop p95: ${runtime.eventLoopP95Ms} ms`,
-                    `Média observé: ${runtime.mediaKbps} kb/s • cache: ${runtime.cacheHits} hit / ${runtime.cacheMisses} miss`,
-                    `Démarrage p95: ${runtime.startLatencyP95Ms} ms • join: ${runtime.joinLatencyP95Ms} ms • résolution: ${runtime.resolutionLatencyP95Ms} ms`,
-                    `Retries: ${runtime.playbackRetries} • reconnexions: ${runtime.reconnectAttempts}`,
+                    `CPU: ${runtime.cpuPercent}% • RSS: ${runtime.rssMb} MiB • event-loop p95: ${latency(runtime.eventLoopP95Ms, runtime.eventLoopSamples)}`,
+                    `${fr ? 'Lectures actives' : 'Active playbacks'}: ${runtime.activePlaybacks ?? noMeasurement} • ${fr ? 'Média observé' : 'Observed media'}: ${runtime.mediaKbps} kb/s`,
+                    `${fr ? 'Vérifications du cache' : 'Cache checks'}: ${runtime.cacheHits} hit / ${runtime.cacheMisses} miss`,
+                    `${fr ? 'Relances' : 'Retries'}: source ${runtime.sourceRetries} • ${fr ? 'démarrage non confirmé' : 'unconfirmed start'} ${runtime.playbackRetries} • ${fr ? 'reconnexions' : 'reconnects'} ${runtime.reconnectAttempts}`,
+                    `${fr ? 'Incidents non écrits' : 'Dropped incident records'}: ${runtime.droppedIncidents}`,
+                ].join('\n'),
+                inline: false,
+            },
+            {
+                name: fr ? `Latences p95 • ${LATENCY_WINDOW_SIZE} dernières mesures par étape` : `Latency p95 • last ${LATENCY_WINDOW_SIZE} samples per stage`,
+                value: [
+                    `${fr ? 'Recherche' : 'Search'}: ${latency(runtime.searchLatencyP95Ms, runtime.searchSamples)}`,
+                    `${fr ? 'Préparation de la ressource' : 'Resource preparation'}: ${latency(runtime.resolutionLatencyP95Ms, runtime.resolutionSamples)}`,
+                    `${fr ? 'Connexion vocale' : 'Voice connection'}: ${latency(runtime.joinLatencyP95Ms, runtime.joinSamples)}`,
+                    `${fr ? 'Démarrage interne' : 'Internal start'}: ${latency(runtime.startLatencyP95Ms, runtime.startSamples)}`,
+                    `${fr ? '/play complet (lecture immédiate)' : 'End-to-end /play (immediate playback)'}: ${latency(runtime.commandStartLatencyP95Ms, runtime.commandStartSamples)}`,
                 ].join('\n'),
                 inline: false,
             },

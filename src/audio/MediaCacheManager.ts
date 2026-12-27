@@ -73,14 +73,13 @@ export class MediaCacheManager {
     private readonly ffmpegPath: string;
     private readonly entries: Map<string, CacheEntry> = new Map();
     private readonly inFlight: Map<string, Promise<string | null>> = new Map();
-    private readonly inFlightAbortControllers = new Map<string, AbortController>();
     private readonly activeLeases = new Map<string, number>();
     private readonly pendingRemovals = new Set<string>();
     private readonly pendingUnlinks = new Map<string, Promise<void>>();
     private readonly preloadQueues = new Map<string, Track[]>();
     private readonly preloadGuildOrder: string[] = [];
     private readonly activePreloadGuilds = new Set<string>();
-    private readonly activePreloads = new Map<string, { cacheKey: string; controller: AbortController }>();
+    private readonly activePreloads = new Map<string, AbortController>();
     private readonly desiredPreloadKeys = new Map<string, Set<string>>();
     private readonly downloadWaiters: Array<() => void> = [];
     private readonly ready: Promise<void>;
@@ -300,6 +299,7 @@ export class MediaCacheManager {
             return null;
         }
         const existing = await this.getTrackPath(track);
+        if (signal?.aborted) return null;
         if (existing && !force) {
             return existing;
         }
@@ -308,21 +308,13 @@ export class MediaCacheManager {
             return this.waitForInFlight(pending, signal);
         }
 
-        const downloadController = new AbortController();
-        const relayAbort = () => downloadController.abort();
-        signal?.addEventListener('abort', relayAbort, { once: true });
-        this.inFlightAbortControllers.set(identity.cacheKey, downloadController);
-        const download = this.withDownloadSlot(() => this.downloadTrack(track, force, downloadController.signal))
+        const download = this.withDownloadSlot(() => this.downloadTrack(track, force, signal))
             .catch((error) => {
                 log.warn(`Échec du pré-téléchargement de ${identity.cacheKey}`, error);
                 return null;
             })
             .finally(() => {
-                signal?.removeEventListener('abort', relayAbort);
                 this.inFlight.delete(identity.cacheKey);
-                if (this.inFlightAbortControllers.get(identity.cacheKey) === downloadController) {
-                    this.inFlightAbortControllers.delete(identity.cacheKey);
-                }
             });
         this.inFlight.set(identity.cacheKey, download);
         return download;
@@ -331,22 +323,26 @@ export class MediaCacheManager {
     preloadTracks(tracks: Track[], guildId = 'global'): void {
         const candidates = tracks.slice(0, config.audio.cacheAhead);
         const desiredKeys = new Set(candidates.map((track) => this.normalizeIdentity(track).cacheKey));
-        this.desiredPreloadKeys.set(guildId, desiredKeys);
-        const active = this.activePreloads.get(guildId);
-        if (
-            active &&
-            !desiredKeys.has(active.cacheKey) &&
-            !this.isDesiredByAnotherGuild(active.cacheKey, guildId)
-        ) {
-            active.controller.abort();
-            this.inFlightAbortControllers.get(active.cacheKey)?.abort();
+        const previousKeys = this.desiredPreloadKeys.get(guildId);
+        if (desiredKeys.size > 0) {
+            this.desiredPreloadKeys.set(guildId, desiredKeys);
+        } else {
+            this.desiredPreloadKeys.delete(guildId);
+        }
+        // Le dernier serveur intéressé peut être différent de celui qui a lancé le téléchargement.
+        for (const key of previousKeys ?? []) {
+            const active = this.activePreloads.get(key);
+            if (active && !desiredKeys.has(key) && !this.isDesiredByAnotherGuild(key, guildId)) {
+                active.abort();
+            }
         }
         const queue: Track[] = [];
         for (const track of candidates) {
             const key = this.normalizeIdentity(track).cacheKey;
+            const active = this.activePreloads.get(key);
+            // ensureCached vérifie une seule fois le fichier et son expiration pour les guildes intéressées.
             if (
-                this.entries.has(key) ||
-                this.inFlight.has(key) ||
+                (active ? !active.signal.aborted : this.inFlight.has(key)) ||
                 queue.some((candidate) => this.normalizeIdentity(candidate).cacheKey === key)
             ) {
                 continue;
@@ -354,9 +350,13 @@ export class MediaCacheManager {
             queue.push(track);
         }
 
-        this.preloadQueues.set(guildId, queue);
         this.removeGuildFromPreloadOrder(guildId);
-        if (queue.length > 0 && !this.activePreloadGuilds.has(guildId)) {
+        if (queue.length === 0) {
+            this.preloadQueues.delete(guildId);
+            return;
+        }
+        this.preloadQueues.set(guildId, queue);
+        if (!this.activePreloadGuilds.has(guildId)) {
             this.preloadGuildOrder.push(guildId);
         }
         this.startPreloadWorkers();
@@ -383,18 +383,17 @@ export class MediaCacheManager {
             const { guildId, track } = next;
             const cacheKey = this.normalizeIdentity(track).cacheKey;
             const controller = new AbortController();
-            this.activePreloads.set(guildId, { cacheKey, controller });
             try {
-                if (await this.getTrackPath(track)) {
-                    log.trace(`Cache hit: ${track.title}`);
-                    continue;
-                }
+                const previous = this.activePreloads.get(cacheKey);
+                if (previous && !previous.signal.aborted) continue;
+                this.activePreloads.set(cacheKey, controller);
+                // Une nouvelle demande doit attendre la fin de l'annulation, sans partager son résultat.
+                if (previous) await this.inFlight.get(cacheKey);
                 log.debug(`Pré-téléchargement: ${track.title}`);
                 await this.ensureCached(track, false, controller.signal);
             } finally {
-                const active = this.activePreloads.get(guildId);
-                if (active?.controller === controller) {
-                    this.activePreloads.delete(guildId);
+                if (this.activePreloads.get(cacheKey) === controller) {
+                    this.activePreloads.delete(cacheKey);
                 }
                 this.activePreloadGuilds.delete(guildId);
                 const queue = this.preloadQueues.get(guildId);
@@ -404,9 +403,6 @@ export class MediaCacheManager {
                     }
                 } else {
                     this.preloadQueues.delete(guildId);
-                }
-                if ((this.desiredPreloadKeys.get(guildId)?.size ?? 0) === 0) {
-                    this.desiredPreloadKeys.delete(guildId);
                 }
             }
         }
@@ -515,6 +511,7 @@ export class MediaCacheManager {
                 '-acodec', 'libopus', '-b:a', '128k', '-f', 'ogg', '-ar', '48000', '-ac', '2', 'pipe:1',
             ];
 
+        let renamed = false;
         try {
             const result = await this.runProcessToFile(
                 this.ffmpegPath,
@@ -524,21 +521,35 @@ export class MediaCacheManager {
                 signal
             );
             if (!result.success) {
-                await unlink(tempPath).catch(() => undefined);
                 log.warn(`FFmpeg cache ${identity.cacheKey} failed`, result.error);
                 return null;
             }
             const info = await stat(tempPath).catch(() => null);
             if (!info || info.size <= 0 || info.size > outputBudget) {
-                await unlink(tempPath).catch(() => undefined);
                 return null;
             }
 
-            if (force) {
+            // Une éviction précédente ne doit pas supprimer le nouveau fichier au même chemin.
+            const removal = this.pendingUnlinks.get(identity.cacheKey);
+            if (removal) await removal;
+            if (signal?.aborted || this.activeLeases.has(identity.cacheKey)) return null;
+
+            // Le renommage remplace atomiquement la cible, sans détruire l'ancien fichier en cas d'échec.
+            await rename(tempPath, finalPath);
+            renamed = true;
+            const previous = this.entries.get(identity.cacheKey);
+            if (signal?.aborted || this.activeLeases.has(identity.cacheKey)) {
+                if (previous?.path !== finalPath) {
+                    await unlink(finalPath).catch(() => undefined);
+                } else {
+                    previous.size = info.size;
+                    this.scheduleManifestPersist();
+                }
+                return null;
+            }
+            if (force && previous && previous.path !== finalPath) {
                 this.removeEntry(identity.cacheKey);
             }
-            await unlink(finalPath).catch(() => undefined);
-            await rename(tempPath, finalPath);
             const now = Date.now();
             this.entries.set(identity.cacheKey, {
                 ...identity,
@@ -553,6 +564,7 @@ export class MediaCacheManager {
             this.scheduleManifestPersist();
             return finalPath;
         } finally {
+            if (!renamed) await unlink(tempPath).catch(() => undefined);
             this.reservedOutputBytes = Math.max(0, this.reservedOutputBytes - outputBudget);
         }
     }
