@@ -42,10 +42,10 @@ Le [contrôle audio](../scripts/check-audio-offline.mjs) lance FFmpeg sur des si
 
 - À 50 % demandé, les huit premières trames de 20 ms sortaient à plein niveau. Le gain mesuré sur ces 160 ms vaut désormais **0,503**, comme entre 1,4 et 1,7 s. La mesure porte sur l'amplitude efficace du signal.
 - Le fondu de 600 ms entre 500 Hz et 1 500 Hz conserve les deux sources au milieu, sans fuite vers l'autre lecteur. Les 150 et 120 trames utiles sont présentes, avec cinq trames de silence terminales par lecteur.
-- Au dernier essai, les intervalles maximaux étaient de 26,1 et 32,4 ms pour les deux lecteurs. Sur le même Mac très chargé, ils ont atteint 81,3 et 100,0 ms malgré une moyenne proche de 50 trames par seconde. L'avertissement de cadence signale cette irrégularité séparément du contrôle des paquets.
+- Avec Opus natif, les intervalles maximaux entre trames ont été de 23,5 et 25,3 ms pour les deux lecteurs. Lors d'un essai précédent avec le codec de secours sur le même Mac très chargé, ils ont atteint 81,3 et 100,0 ms malgré une moyenne proche de 50 trames par seconde. La charge différait entre ces essais. Ils ne permettent donc pas de comparer les performances des codecs.
 - Un changement de volume sur un flux Opus transmis directement peut nécessiter une nouvelle préparation. Le bot suspend alors brièvement ce flux à la position courante pour éviter de rejouer les dernières secondes. Une application impossible est signalée au membre.
 
-Ces essais utilisent macOS, Node 24.22.2, FFmpeg et `opusscript`. Le module Opus natif était indisponible sur ce Mac. Les connexions vocales, les recherches distantes et les téléchargements sont simulés.
+Pour la version 1.2.5, les 514 tests et le contrôle audio ont réussi sous macOS avec Node 24.22.2 et FFmpeg dans deux installations séparées. La première utilisait `opusscript` et la seconde `@discordjs/opus` compilé sur le Mac. Les deux ont produit les 270 trames attendues. Les connexions vocales, les recherches distantes et les téléchargements sont simulés.
 
 ## Plusieurs serveurs
 
