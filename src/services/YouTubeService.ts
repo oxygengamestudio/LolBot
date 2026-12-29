@@ -1,5 +1,6 @@
 import { config } from '../config.js';
 import type { PlaylistInfo, SearchResult, Track, YouTubeVideoInfo } from '../types/index.js';
+import { BoundedTtlCache } from '../utils/BoundedTtlCache.js';
 import { httpRequest } from '../utils/httpClient.js';
 import type { MediaProvider, MediaSearchContext } from './providers/MediaProvider.js';
 import { ytdlpRunner } from './providers/YtdlpRunner.js';
@@ -32,10 +33,9 @@ type PermitWaiter = {
     onAbort?: () => void;
 };
 
-type TimedCacheEntry<T> = {
-    expiresAt: number;
-    value: T;
-};
+const METADATA_CACHE_CAPACITY = 256;
+const METADATA_TTL_MS = 10 * 60 * 1000;
+const NEGATIVE_METADATA_TTL_MS = 30 * 1000;
 
 class AsyncSemaphore {
     private available: number;
@@ -156,13 +156,14 @@ export class YouTubeService implements MediaProvider {
     private readonly searchCache = new Map<string, { expiresAt: number; results: SearchResult[] }>();
     private readonly searchCacheTtlMs = 3 * 60 * 1000;
     private readonly searchInFlight = new Map<string, Promise<SearchResult[]>>();
-    private readonly videoInfoCache = new Map<string, TimedCacheEntry<YouTubeVideoInfo | null>>();
+    private readonly videoInfoCache = new BoundedTtlCache<string, YouTubeVideoInfo | null>(
+        METADATA_CACHE_CAPACITY, METADATA_TTL_MS
+    );
     private readonly videoInfoInFlight = new Map<string, Promise<YouTubeVideoInfo | null>>();
-    private readonly playlistCache = new Map<string, TimedCacheEntry<PlaylistInfo | null>>();
+    private readonly playlistCache = new BoundedTtlCache<string, PlaylistInfo | null>(
+        METADATA_CACHE_CAPACITY, METADATA_TTL_MS
+    );
     private readonly playlistInFlight = new Map<string, Promise<PlaylistInfo | null>>();
-    private readonly metadataCacheTtlMs = 10 * 60 * 1000;
-    private readonly negativeMetadataCacheTtlMs = 30 * 1000;
-    private readonly metadataCacheMaxEntries = 256;
     private readonly globalProviderSemaphore = new AsyncSemaphore(4);
     private readonly scopedProviderSemaphores = new Map<string, AsyncSemaphore>();
     private readonly dataApiFailureThreshold = 3;
@@ -603,9 +604,9 @@ export class YouTubeService implements MediaProvider {
     }
 
     async getVideoInfo(videoId: string, context?: MediaSearchContext): Promise<YouTubeVideoInfo | null> {
-        const cached = this.getMetadataCacheValue(this.videoInfoCache, videoId);
-        if (cached.hit) {
-            return cached.value;
+        const cached = this.videoInfoCache.get(videoId);
+        if (cached !== undefined) {
+            return cached;
         }
 
         const inFlightKey = this.getMetadataInFlightKey(videoId, context);
@@ -616,7 +617,7 @@ export class YouTubeService implements MediaProvider {
 
         const pending = this.withProviderPermit(context, () => this.fetchVideoInfo(videoId, context?.signal))
             .then((value) => {
-                this.setMetadataCacheValue(this.videoInfoCache, videoId, value);
+                this.videoInfoCache.set(videoId, value, value === null ? NEGATIVE_METADATA_TTL_MS : undefined);
                 return value;
             })
             .finally(() => {
@@ -676,9 +677,9 @@ export class YouTubeService implements MediaProvider {
         requestedById: string,
         context?: MediaSearchContext
     ): Promise<PlaylistInfo | null> {
-        const cached = this.getMetadataCacheValue(this.playlistCache, playlistId);
-        if (cached.hit) {
-            return this.clonePlaylistForRequester(cached.value, requestedBy, requestedById);
+        const cached = this.playlistCache.get(playlistId);
+        if (cached !== undefined) {
+            return this.clonePlaylistForRequester(cached, requestedBy, requestedById);
         }
 
         const inFlightKey = this.getMetadataInFlightKey(playlistId, context);
@@ -689,7 +690,7 @@ export class YouTubeService implements MediaProvider {
 
         const pending = this.withProviderPermit(context, () => this.fetchPlaylistTracks(playlistId, context?.signal))
             .then((value) => {
-                this.setMetadataCacheValue(this.playlistCache, playlistId, value);
+                this.playlistCache.set(playlistId, value, value === null ? NEGATIVE_METADATA_TTL_MS : undefined);
                 return value;
             })
             .finally(() => {
@@ -735,49 +736,6 @@ export class YouTubeService implements MediaProvider {
 
     private getMetadataInFlightKey(key: string, context?: MediaSearchContext): string {
         return `${context?.scopeKey?.trim() || 'unscoped'}:${context?.signal ? 'abortable' : 'stable'}:${key}`;
-    }
-
-    private getMetadataCacheValue<T>(
-        cache: Map<string, TimedCacheEntry<T>>,
-        key: string
-    ): { hit: true; value: T } | { hit: false } {
-        const now = Date.now();
-        this.pruneExpiredMetadataCache(cache, now);
-        const cached = cache.get(key);
-        if (!cached) {
-            return { hit: false };
-        }
-
-        // Refresh insertion order so bounded eviction behaves as a small LRU.
-        cache.delete(key);
-        cache.set(key, cached);
-        return { hit: true, value: cached.value };
-    }
-
-    private setMetadataCacheValue<T>(cache: Map<string, TimedCacheEntry<T>>, key: string, value: T): void {
-        const now = Date.now();
-        this.pruneExpiredMetadataCache(cache, now);
-        cache.delete(key);
-        cache.set(key, {
-            expiresAt: now + (value === null ? this.negativeMetadataCacheTtlMs : this.metadataCacheTtlMs),
-            value,
-        });
-
-        while (cache.size > this.metadataCacheMaxEntries) {
-            const oldestKey = cache.keys().next().value;
-            if (oldestKey === undefined) {
-                break;
-            }
-            cache.delete(oldestKey);
-        }
-    }
-
-    private pruneExpiredMetadataCache<T>(cache: Map<string, TimedCacheEntry<T>>, now: number): void {
-        for (const [key, entry] of cache) {
-            if (entry.expiresAt <= now) {
-                cache.delete(key);
-            }
-        }
     }
 
     private canUseDataApi(): boolean {

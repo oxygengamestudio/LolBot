@@ -57,6 +57,47 @@ test('bounded TTL cache evicts LRU, preserves null values and expires entries', 
     assert.equal(cache.size, 0);
 });
 
+test('TTL inserts and hits skip full scans while every entry is fresh', t => {
+    let now = 1_000;
+    t.mock.method(Date, 'now', () => now);
+    const cache = new BoundedTtlCache<number, number>(500, 60_000);
+    const { entries } = cache as unknown as { entries: Map<number, unknown> };
+    const scans = t.mock.method(entries, Symbol.iterator);
+    for (let i = 0; i < 1_500; i++) cache.set(i, i);
+    for (let i = 1_000; i < 1_500; i++) assert.equal(cache.get(i), i);
+    assert.equal(cache.size, 500);
+    assert.equal(scans.mock.callCount(), 0);
+
+    now += 60_000;
+    assert.equal(cache.size, 0);
+    assert.equal(scans.mock.callCount(), 1);
+    cache.prune();
+    assert.equal(scans.mock.callCount(), 1);
+});
+
+test('short deadlines, overwrites and a clock rollback keep expiry independent from LRU order', t => {
+    let now = 1_000;
+    t.mock.method(Date, 'now', () => now);
+    const cache = new BoundedTtlCache<string, number | null>(3, 100);
+    cache.set('long', 1);
+    cache.set('short', null, 10);
+    cache.set('renewed', 2, 5);
+    cache.set('renewed', 3);
+    assert.equal(cache.get('short'), null);
+    now = 1_010;
+    cache.set('new', 4);
+    assert.equal(cache.get('long'), 1, 'expire the recently read short entry before evicting any live key');
+    assert.equal(cache.get('renewed'), 3);
+    assert.equal(cache.get('short'), undefined);
+    now = 800;
+    cache.set('new', 5);
+    now = 900;
+    assert.equal(cache.get('new'), undefined);
+    assert.equal(cache.size, 2);
+    now = 1_100;
+    assert.equal(cache.size, 0);
+});
+
 function snapshot() {
     return { version: 1, guildId: guild, textChannelId: guild, voiceChannelId: guild, updatedAt: Date.now(),
         tracks: [{ id: 'abcdefghijk', title: 'Track', duration: 120, url: 'http://internal/secret',
