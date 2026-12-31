@@ -3,6 +3,8 @@ export class BoundedTtlCache<K, V> {
     // Access reorders the LRU, not the deadlines. Removing the earliest key
     // can leave this bound too early, which only causes one extra sweep.
     private nextExpiry = Infinity;
+    // Keep crossed deadlines expired until the next sweep, even if the clock rolls back.
+    private latestReadTime = -Infinity;
 
     constructor(private readonly capacity: number, private readonly ttlMs: number) {
         if (capacity < 1 || ttlMs <= 0) throw new Error('Invalid cache limits');
@@ -11,10 +13,11 @@ export class BoundedTtlCache<K, V> {
     get(key: K): V | undefined {
         // An unrelated expiry must not turn a single lookup into a full scan.
         // Inserts, explicit pruning and size observations reclaim other stale keys.
+        this.latestReadTime = Math.max(this.latestReadTime, Date.now());
         const entry = this.entries.get(key);
         if (!entry) return undefined;
         this.entries.delete(key);
-        if (entry.expires <= Date.now()) return undefined;
+        if (entry.expires <= this.latestReadTime) return undefined;
         this.entries.set(key, entry);
         return entry.value;
     }
@@ -31,10 +34,13 @@ export class BoundedTtlCache<K, V> {
     }
 
     private pruneExpired(now: number): void {
-        if (now < this.nextExpiry) return;
+        const cutoff = Math.max(now, this.latestReadTime);
+        // After pruning, writes can use the current wall clock for their full TTL.
+        this.latestReadTime = now;
+        if (cutoff < this.nextExpiry) return;
         this.nextExpiry = Infinity;
         for (const [key, entry] of this.entries) {
-            if (entry.expires <= now) this.entries.delete(key);
+            if (entry.expires <= cutoff) this.entries.delete(key);
             else this.nextExpiry = Math.min(this.nextExpiry, entry.expires);
         }
     }

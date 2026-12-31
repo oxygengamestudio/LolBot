@@ -122,6 +122,35 @@ test('short deadlines, overwrites and a clock rollback keep expiry independent f
     assert.equal(cache.size, 0);
 });
 
+test('a clock rollback cannot revive deadlines observed on a cache miss', t => {
+    let now = 1_000;
+    t.mock.method(Date, 'now', () => now);
+    for (const sweep of ['set', 'prune', 'size']) {
+        now = 1_000;
+        const cache = new BoundedTtlCache<string, number | null>(3, 100);
+        cache.set('negative', null, 10);
+        cache.set('expired', 1, 20);
+        cache.set('live', 2);
+        now = 1_020;
+        assert.equal(cache.get('absent'), undefined);
+        now = 1_005;
+        assert.equal(cache.get('negative'), undefined);
+        if (sweep === 'set') cache.set('new', 3, 10);
+        if (sweep === 'prune') cache.prune();
+        if (sweep === 'size') assert.equal(cache.size, 1);
+        assert.equal(cache.get('expired'), undefined);
+        assert.equal(cache.get('live'), 2);
+
+        cache.set('new', 3, 10);
+        now = 1_014;
+        assert.equal(cache.get('new'), 3, 'a write after rollback gets its full TTL');
+        now = 1_015;
+        assert.equal(cache.get('new'), undefined);
+        now = 1_100;
+        assert.equal(cache.size, 0);
+    }
+});
+
 function snapshot() {
     return { version: 1, guildId: guild, textChannelId: guild, voiceChannelId: guild, updatedAt: Date.now(),
         tracks: [{ id: 'abcdefghijk', title: 'Track', duration: 120, url: 'http://internal/secret',

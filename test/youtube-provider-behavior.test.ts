@@ -247,3 +247,45 @@ test('negative metadata results use the short TTL and are fetched again after ex
     assert.equal((await service.getVideoInfo('present')).id, 'present');
     assert.equal(fetchCount, 3, 'a successful result keeps its ten-minute TTL');
 });
+
+test('video and playlist lookups never reuse expired metadata after a clock rollback', async t => {
+    let now = 1_000;
+    t.mock.method(Date, 'now', () => now);
+    const service = new YouTubeService();
+    let videoFetches = 0;
+    let playlistFetches = 0;
+    service.fetchVideoInfo = async (id: string) => {
+        if (id === 'target' && ++videoFetches === 1) return null;
+        return { ...videoInfo(id), title: `Video ${videoFetches}` };
+    };
+    service.fetchPlaylistTracks = async (id: string) => {
+        if (id === 'target' && ++playlistFetches === 1) return null;
+        return { id, title: `Playlist ${playlistFetches}`, itemCount: 0, tracks: [] };
+    };
+    const lookup = (id: string) => Promise.all([
+        service.getVideoInfo(id),
+        service.getPlaylistTracks(id, 'Requester', '1'),
+    ]);
+
+    assert.deepEqual(await lookup('target'), [null, null]);
+    await lookup('other');
+    now = 30_999;
+    assert.deepEqual(await lookup('target'), [null, null]);
+    now = 31_000;
+    await lookup('other');
+    now = 20_000;
+    const recovered = await lookup('target');
+    assert.deepEqual(recovered.map(item => item?.title), ['Video 2', 'Playlist 2']);
+    now = 31_000;
+    assert.deepEqual(await lookup('target'), recovered);
+
+    now = 619_999;
+    await lookup('other');
+    assert.deepEqual(await lookup('target'), recovered);
+    now = 620_000;
+    await lookup('other');
+    now = 600_000;
+    assert.deepEqual((await lookup('target')).map(item => item?.title), ['Video 3', 'Playlist 3']);
+    assert.equal(videoFetches, 3);
+    assert.equal(playlistFetches, 3);
+});
