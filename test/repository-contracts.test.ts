@@ -72,16 +72,29 @@ test('deployment workflows cannot skip the shared quality gate', async () => {
 
 test('the quality gate runs audit, tests, typecheck, build, and CodeQL', async () => {
     const source = await read('.github/workflows/quality.yml');
-    for (const command of [
+    const quality = source.split('\n  codeql:')[0];
+    // One checked emit replaces tsc --noEmit followed by a second full compile.
+    // The blocking audit must still run immediately after the locked install.
+    const commands = [...quality.matchAll(/^        run: (.+)$/gm)].map(match => match[1]);
+    const required = commands.filter(command => /^npm (?:ci|run (?:audit:high|typecheck|build|test:coverage))\b/.test(command));
+    assert.deepEqual(required, [
+        'npm ci --no-audit',
         'npm run audit:high',
-        'npm run typecheck',
+        'npm run build -- --noEmitOnError --project tsconfig.json',
         'npm run test:coverage',
-        'npm run build',
-        'github/codeql-action/init',
-        'github/codeql-action/analyze',
-    ]) {
-        assert.ok(source.includes(command), `quality.yml doit contenir ${command}`);
-    }
+    ]);
+    assert.doesNotMatch(quality, /^\s+(?:if|continue-on-error):/m);
+    const { scripts } = JSON.parse(await read('package.json'));
+    assert.equal(scripts['audit:high'], 'node scripts/audit-high.mjs');
+    assert.equal(scripts.build, 'tsc');
+    assert.equal(scripts.typecheck, 'tsc --noEmit -p tsconfig.json');
+    assert.equal(scripts['test:coverage'], 'node scripts/test.mjs --coverage');
+    const { compilerOptions } = JSON.parse(await read('tsconfig.json'));
+    assert.equal(compilerOptions.strict, true);
+    assert.notEqual(compilerOptions.noCheck, true);
+    assert.notEqual(compilerOptions.noEmit, true);
+    assert.ok(source.includes('github/codeql-action/init'));
+    assert.ok(source.includes('github/codeql-action/analyze'));
     assert.doesNotMatch(source, /permissions:[\s\S]{0,80}security-events:\s*write[\s\S]*jobs:/);
     assert.match(source, /codeql:[\s\S]*permissions:[\s\S]*security-events:\s*write/);
 

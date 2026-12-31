@@ -32,19 +32,17 @@ jobs:
           cache: npm
 
       - name: Install locked dependencies
-        run: npm ci
+        # The next step performs the blocking audit on the same lockfile.
+        run: npm ci --no-audit
 
       - name: Audit all locked dependencies
         run: npm run audit:high
 
-      - name: Typecheck
-        run: npm run typecheck
+      - name: Typecheck and build
+        run: npm run build -- --noEmitOnError --project tsconfig.json
 
       - name: Test with coverage
         run: npm run test:coverage
-
-      - name: Build
-        run: npm run build
 
   codeql:
     name: CodeQL
