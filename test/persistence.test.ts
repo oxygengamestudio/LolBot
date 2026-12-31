@@ -75,6 +75,30 @@ test('TTL inserts and hits skip full scans while every entry is fresh', t => {
     assert.equal(scans.mock.callCount(), 1);
 });
 
+test('staggered expiry never turns a direct read into a full cache scan', t => {
+    let now = 0;
+    t.mock.method(Date, 'now', () => now);
+    const cache = new BoundedTtlCache<number, number>(500, 1_000);
+    for (let i = 0; i < 500; i++) {
+        now = i;
+        cache.set(i, i);
+    }
+    const { entries } = cache as unknown as { entries: Map<number, unknown> };
+    const scans = t.mock.method(entries, Symbol.iterator);
+    assert.equal(cache.get(-1), undefined);
+    for (let i = 0; i < 499; i++) {
+        now = 1_000 + i;
+        assert.equal(cache.get(499), 499);
+    }
+    assert.equal(cache.get(0), undefined);
+    assert.equal(scans.mock.callCount(), 0);
+    assert.equal(cache.size, 1);
+    assert.equal(scans.mock.callCount(), 1);
+    now = 1_499;
+    assert.equal(cache.get(499), undefined);
+    assert.equal(cache.size, 0);
+});
+
 test('short deadlines, overwrites and a clock rollback keep expiry independent from LRU order', t => {
     let now = 1_000;
     t.mock.method(Date, 'now', () => now);

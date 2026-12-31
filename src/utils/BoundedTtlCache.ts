@@ -9,10 +9,12 @@ export class BoundedTtlCache<K, V> {
     }
 
     get(key: K): V | undefined {
-        this.prune();
+        // An unrelated expiry must not turn a single lookup into a full scan.
+        // Inserts, explicit pruning and size observations reclaim other stale keys.
         const entry = this.entries.get(key);
         if (!entry) return undefined;
         this.entries.delete(key);
+        if (entry.expires <= Date.now()) return undefined;
         this.entries.set(key, entry);
         return entry.value;
     }
