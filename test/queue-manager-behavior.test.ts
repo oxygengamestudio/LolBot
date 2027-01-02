@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict';
 import { EventEmitter } from 'node:events';
+import { ChannelType, Client, Guild, GuildMember, StageChannel, VoiceChannel, VoiceState } from 'discord.js';
 import { after, before, test } from 'node:test';
 import { mkdir, rm } from 'node:fs/promises';
 import { join } from 'node:path';
@@ -797,20 +798,100 @@ test('Stop keeps idle voice recovery enabled without restarting playback', async
     }
 });
 
-test('a member returning during the settings read prevents stale empty-channel disconnection', async () => {
+type VoiceChannelType = ChannelType.GuildVoice | ChannelType.GuildStageVoice;
+
+// Use the runtime constructor signatures for offline SDK fixtures.
+function makeVoiceChannel(guild: Guild, type: VoiceChannelType, id: string) {
+    const Channel = type === ChannelType.GuildStageVoice ? StageChannel : VoiceChannel;
+    return Reflect.construct(Channel, [guild, { id, name: 'voice', type }, guild.client]) as VoiceChannel | StageChannel;
+}
+
+function createVoiceChannel(t: import('node:test').TestContext, type: VoiceChannelType = ChannelType.GuildVoice) {
+    const client = new Client({ intents: [] });
+    t.after(() => client.destroy());
+    const guild = Reflect.construct(Guild, [client, { id: '100000000000000001', unavailable: true }]) as Guild;
+    return makeVoiceChannel(guild, type, '100000000000000002');
+}
+
+function addVoiceState(guild: Guild, id: string, channelId: string | null, bot: boolean) {
+    const member = Reflect.construct(GuildMember, [guild.client, { user: { id, bot } }, guild]) as GuildMember;
+    guild.members.cache.set(id, member);
+    const state = Reflect.construct(VoiceState, [guild, { user_id: id, channel_id: channelId }]) as VoiceState;
+    guild.voiceStates.cache.set(id, state);
+    return state;
+}
+
+for (const type of [ChannelType.GuildVoice, ChannelType.GuildStageVoice] as const) {
+    test(`voice evaluation agrees with Discord's members getter for ${ChannelType[type]}`, async (t) => {
+        const manager = modules.queueModule.queueManager as any;
+        const { guildSettingsManager } = modules;
+        const voiceChannel = createVoiceChannel(t, type);
+        const { guild } = voiceChannel;
+        const otherChannelId = '100000000000000003';
+        const listenerId = '100000000000000010';
+        const listener = addVoiceState(guild, listenerId, voiceChannel.id, false);
+        listener.selfDeaf = true;
+        listener.suppress = type === ChannelType.GuildStageVoice;
+        const member = listener.member;
+        assert.ok(member);
+        guild.members.cache.delete(listenerId);
+        addVoiceState(guild, '100000000000000011', voiceChannel.id, true);
+        addVoiceState(guild, '100000000000000012', otherChannelId, false);
+        addVoiceState(guild, '100000000000000013', null, false);
+        const queue = createQueue(guild.id, new FakeAudioPlayer(false));
+        queue.voiceChannel = voiceChannel;
+        queue.playback = 'playing';
+        t.after(() => manager.deleteQueue(guild.id, true));
+
+        const settings = await guildSettingsManager.getSettings(guild.id);
+        t.mock.method(guildSettingsManager, 'getSettings', async () => ({
+            ...settings,
+            stayConnectedAlways: true,
+            pauseOnEmptyChannelWhenAlwaysConnected: true,
+        }));
+        const sdkHasHuman = () => voiceChannel.members.some(member => !member.user.bot);
+
+        assert.equal(sdkHasHuman(), false);
+        await manager.evaluateVoiceChannel(guild.id);
+        assert.equal(queue.playback, 'paused');
+        assert.equal(queue.pauseReason, 'empty_channel');
+
+        guild.members.cache.set(listenerId, member);
+        assert.equal(sdkHasHuman(), true);
+        await manager.evaluateVoiceChannel(guild.id);
+        assert.equal(queue.playback, 'playing');
+        assert.equal(queue.pauseReason, null);
+
+        assert.equal(manager.pause(guild.id), true);
+        assert.equal(queue.pauseReason, 'user');
+        await manager.evaluateVoiceChannel(guild.id);
+        assert.equal(queue.playback, 'paused');
+        assert.equal(queue.pauseReason, 'user');
+
+        assert.equal(await manager.resume(guild.id), true);
+        guild.members.cache.delete(listenerId);
+        assert.equal(sdkHasHuman(), false);
+        await manager.evaluateVoiceChannel(guild.id);
+        assert.equal(queue.playback, 'paused');
+        assert.equal(queue.pauseReason, 'empty_channel');
+    });
+}
+
+test('a member returning during the settings read prevents stale empty-channel disconnection', async (t) => {
     const manager = modules.queueModule.queueManager as any;
     const settings = modules.guildSettingsManager as any;
     const originalSettings = settings.getSettings;
-    const queue = createQueue('guild-member-return-race', new FakeAudioPlayer(false));
+    const voiceChannel = createVoiceChannel(t);
+    const queue = createQueue(voiceChannel.guild.id, new FakeAudioPlayer(false));
+    queue.voiceChannel = voiceChannel;
     const savedSettings = await originalSettings(queue.guildId);
-    let members = 0;
-    queue.voiceChannel.members.filter = () => ({ size: members });
+    const state = addVoiceState(voiceChannel.guild, '100000000000000010', null, false);
     let resolveSettings!: (value: unknown) => void;
     settings.getSettings = () => new Promise((resolve) => { resolveSettings = resolve; });
 
     try {
         const evaluation = manager.evaluateVoiceChannel(queue.guildId);
-        members = 1;
+        state.channelId = voiceChannel.id;
         resolveSettings(savedSettings);
         await evaluation;
         assert.equal(manager.getQueue(queue.guildId), queue);
@@ -820,13 +901,14 @@ test('a member returning during the settings read prevents stale empty-channel d
     }
 });
 
-test('an empty-channel evaluation cannot delete a replacement queue', async () => {
+test('an empty-channel evaluation cannot delete a replacement queue', async (t) => {
     const manager = modules.queueModule.queueManager as any;
     const settings = modules.guildSettingsManager as any;
     const originalSettings = settings.getSettings;
-    const queue = createQueue('guild-member-queue-race', new FakeAudioPlayer(false));
+    const voiceChannel = createVoiceChannel(t);
+    const queue = createQueue(voiceChannel.guild.id, new FakeAudioPlayer(false));
+    queue.voiceChannel = voiceChannel;
     const savedSettings = await originalSettings(queue.guildId);
-    queue.voiceChannel.members.filter = () => ({ size: 0 });
     let resolveSettings!: (value: unknown) => void;
     settings.getSettings = () => new Promise((resolve) => { resolveSettings = resolve; });
 
@@ -834,6 +916,7 @@ test('an empty-channel evaluation cannot delete a replacement queue', async () =
         const evaluation = manager.evaluateVoiceChannel(queue.guildId);
         manager.deleteQueue(queue.guildId, true);
         const replacement = createQueue(queue.guildId, new FakeAudioPlayer(false));
+        replacement.voiceChannel = voiceChannel;
         resolveSettings(savedSettings);
         await evaluation;
         assert.equal(manager.getQueue(queue.guildId), replacement);
@@ -843,19 +926,21 @@ test('an empty-channel evaluation cannot delete a replacement queue', async () =
     }
 });
 
-test('an empty-channel evaluation cannot act on a voice channel changed during the settings read', async () => {
+test('an empty-channel evaluation cannot act on a voice channel changed during the settings read', async (t) => {
     const manager = modules.queueModule.queueManager as any;
     const settings = modules.guildSettingsManager as any;
     const originalSettings = settings.getSettings;
-    const queue = createQueue('guild-member-channel-race', new FakeAudioPlayer(false));
+    const voiceChannel = createVoiceChannel(t);
+    const queue = createQueue(voiceChannel.guild.id, new FakeAudioPlayer(false));
+    queue.voiceChannel = voiceChannel;
     const savedSettings = await originalSettings(queue.guildId);
-    queue.voiceChannel.members.filter = () => ({ size: 0 });
+    const replacementChannel = makeVoiceChannel(voiceChannel.guild, ChannelType.GuildVoice, '100000000000000003');
     let resolveSettings!: (value: unknown) => void;
     settings.getSettings = () => new Promise((resolve) => { resolveSettings = resolve; });
 
     try {
         const evaluation = manager.evaluateVoiceChannel(queue.guildId);
-        queue.voiceChannel = { ...queue.voiceChannel, id: 'replacement-channel' };
+        queue.voiceChannel = replacementChannel;
         resolveSettings(savedSettings);
         await evaluation;
         assert.equal(manager.getQueue(queue.guildId), queue);

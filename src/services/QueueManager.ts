@@ -26,6 +26,16 @@ import { applyPlaybackTransition, canBeginPlayback, createGuildRuntime, isPlayba
 
 const log = logger.createModuleLogger('QueueManager');
 
+function hasHumanListener({ guild, id: channelId }: VoiceChannel | StageChannel): boolean {
+    // Comme le getter Discord, ne considérer que les membres en cache dans ce salon.
+    for (const state of guild.voiceStates.cache.values()) {
+        if (state.channelId !== channelId) continue;
+        const member = state.member;
+        if (member && !member.user.bot) return true;
+    }
+    return false;
+}
+
 export type PlaybackStartFailureCode =
     | 'queue_missing'
     | 'voice_join_failed'
@@ -417,9 +427,7 @@ class QueueManager extends EventEmitter {
         if (this.queues.get(guildId) !== queue || queue.voiceChannel !== voiceChannel) {
             return;
         }
-        const members = voiceChannel.members.filter((member) => !member.user.bot);
-
-        if (members.size === 0) {
+        if (!hasHumanListener(voiceChannel)) {
             if (settings.stayConnectedAlways) {
                 if (
                     settings.pauseOnEmptyChannelWhenAlwaysConnected &&
