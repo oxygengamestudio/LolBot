@@ -261,6 +261,7 @@ log.info(`${commandsMap.size} commandes chargées`);
 
 // Événement: Bot prêt
 client.once(Events.ClientReady, async (readyClient) => {
+    if (isShuttingDown) return;
     initialDiscordReadyObserved = true;
     refreshDiscordRuntimeReady();
     log.info(`Bot connecté en tant que ${readyClient.user.tag}`);
@@ -276,6 +277,7 @@ client.once(Events.ClientReady, async (readyClient) => {
 
     // Enregistrer les commandes au démarrage
     await registerCommands();
+    if (isShuttingDown) return;
     await queueRecoveryManager.start(client);
 
     if (!isShuttingDown) {
@@ -998,6 +1000,7 @@ async function updateSettingsMessage(
 async function registerCommands(): Promise<void> {
     try {
         const { REST, Routes } = await import('discord.js');
+        if (isShuttingDown) return;
         const rest = new REST({ version: '10' }).setToken(config.discord.token);
 
         log.info('Actualisation des commandes slash...');
@@ -1022,6 +1025,7 @@ async function registerCommands(): Promise<void> {
                 Routes.applicationGuildCommands(config.discord.clientId, config.discord.guildId),
                 { body: commandsData }
             );
+            if (isShuttingDown) return;
 
             log.debug('Nettoyage des commandes globales (évite les doublons)...');
             await rest.put(
@@ -1042,6 +1046,7 @@ async function registerCommands(): Promise<void> {
             Routes.applicationCommands(config.discord.clientId),
             { body: commandsData }
         );
+        if (isShuttingDown) return;
 
         // D'anciennes commandes de serveur (enregistrées quand DISCORD_GUILD_ID était défini)
         // restent sinon affichées en double à côté des commandes globales.
@@ -1049,17 +1054,20 @@ async function registerCommands(): Promise<void> {
         if (config.discord.guildId) {
             guildIds.add(config.discord.guildId);
         }
-        const cleanup = await clearStaleGuildCommands(
+        // Une fois le PUT global acquitté, la passe séquentielle peut coexister avec les reprises.
+        void clearStaleGuildCommands(
             rest,
             (guildId) => Routes.applicationGuildCommands(config.discord.clientId, guildId),
-            guildIds
-        );
-        if (cleanup.cleaned.length > 0) {
-            log.info(`Commandes de serveur périmées supprimées sur ${cleanup.cleaned.length} serveur(s)`);
-        }
-        if (cleanup.failed.length > 0) {
-            log.warn(`Commandes de serveur non vérifiables sur ${cleanup.failed.length} serveur(s)`);
-        }
+            guildIds,
+            () => isShuttingDown
+        ).then(({ cleaned, failed }) => {
+            if (cleaned.length > 0) {
+                log.info(`Commandes de serveur périmées supprimées sur ${cleaned.length} serveur(s)`);
+            }
+            if (failed.length > 0) {
+                log.warn(`Commandes de serveur non vérifiables sur ${failed.length} serveur(s)`);
+            }
+        }).catch(error => log.error('Erreur lors du nettoyage des commandes de serveur :', error));
 
         log.info(
             `${commandsData.length} commande(s) actualisée(s) (configured: ${configuredScope}, effective: global)`

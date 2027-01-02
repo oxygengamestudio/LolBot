@@ -36,3 +36,28 @@ test('stale guild commands are removed only where some exist, and one failing gu
         { route: '/guilds/guild-after-failure', body: [] },
     ]);
 });
+
+for (const [stopAt, expected] of [
+    ['before', []],
+    ['get', ['GET /guilds/first']],
+    ['put', ['GET /guilds/first', 'PUT /guilds/first']],
+] as const) {
+    test(`guild cleanup starts no further request after shutdown (${stopAt})`, async () => {
+        const calls: string[] = [];
+        let stopping = stopAt === 'before';
+        const result = await clearStaleGuildCommands({
+            async get(route) {
+                calls.push(`GET ${route}`);
+                stopping = stopAt === 'get';
+                return [{ name: 'play' }];
+            },
+            async put(route) {
+                calls.push(`PUT ${route}`);
+                stopping = true;
+            },
+        }, id => `/guilds/${id}`, ['first', 'second'], () => stopping);
+
+        assert.deepEqual(calls, expected);
+        assert.deepEqual(result, { cleaned: stopAt === 'put' ? ['first'] : [], failed: [] });
+    });
+}

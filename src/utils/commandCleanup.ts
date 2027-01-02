@@ -19,13 +19,16 @@ export interface GuildCommandCleanupResult {
 export async function clearStaleGuildCommands(
     rest: CommandRest,
     guildCommandsRoute: (guildId: string) => `/${string}`,
-    guildIds: Iterable<string>
+    guildIds: Iterable<string>,
+    shouldStop: () => boolean = () => false
 ): Promise<GuildCommandCleanupResult> {
     const result: GuildCommandCleanupResult = { cleaned: [], failed: [] };
 
     for (const guildId of guildIds) {
+        if (shouldStop()) break;
         try {
             const existing = await rest.get(guildCommandsRoute(guildId));
+            if (shouldStop()) break;
             if (!Array.isArray(existing) || existing.length === 0) {
                 continue;
             }
