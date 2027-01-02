@@ -57,7 +57,6 @@ test('deployment workflows cannot skip the shared quality gate', async () => {
         assert.match(trivyGate, /scanners:\s*vuln/);
         assert.match(trivyGate, /severity:\s*HIGH,CRITICAL/);
         assert.match(trivyGate, /ignore-unfixed:\s*false/);
-        assert.match(trivyGate, /trivyignores:\s*\.trivyignore\.yaml/);
         assert.match(trivyGate, /exit-code:\s*'1'/);
         assert.doesNotMatch(trivyGate, /continue-on-error:|\n\s+if:/);
         assert.doesNotMatch(source, /ignore-unfixed:\s*true/);
@@ -72,19 +71,17 @@ test('deployment workflows cannot skip the shared quality gate', async () => {
 test('the quality gate runs audit, tests, typecheck, build, and CodeQL', async () => {
     const source = await read('.github/workflows/quality.yml');
     const quality = source.split('\n  codeql:')[0];
-    // One checked emit replaces tsc --noEmit followed by a second full compile.
-    // The blocking audit must still run immediately after the locked install.
-    const commands = [...quality.matchAll(/^        run: (.+)$/gm)].map(match => match[1]);
-    const required = commands.filter(command => /^npm (?:ci|run (?:audit:high|typecheck|build|test:coverage))\b/.test(command));
-    assert.deepEqual(required, [
-        'npm ci --no-audit',
+    const commands = [...quality.matchAll(/^        (?:run: |  )(npm .+)$/gm)].map(match => match[1]);
+    assert.deepEqual(commands, [
+        'npm ci --no-audit --ignore-scripts',
         'npm run audit:high',
+        'npm rebuild',
         'npm run build -- --noEmitOnError --project tsconfig.json',
         'npm run test:coverage',
     ]);
     assert.doesNotMatch(quality, /^\s+(?:if|continue-on-error):/m);
     const { scripts } = JSON.parse(await read('package.json'));
-    assert.equal(scripts['audit:high'], 'node scripts/audit-high.mjs');
+    assert.equal(scripts['audit:high'], 'npm audit --audit-level=high');
     assert.equal(scripts.build, 'tsc');
     assert.equal(scripts.typecheck, 'tsc --noEmit -p tsconfig.json');
     assert.equal(scripts['test:coverage'], 'node scripts/test.mjs --coverage');
@@ -97,22 +94,10 @@ test('the quality gate runs audit, tests, typecheck, build, and CodeQL', async (
     assert.doesNotMatch(source, /permissions:[\s\S]{0,80}security-events:\s*write[\s\S]*jobs:/);
     assert.match(source, /codeql:[\s\S]*permissions:[\s\S]*security-events:\s*write/);
 
-    const auditGate = await read('scripts/audit-high.mjs');
-    assert.match(auditGate, /GHSA-mh99-v99m-4gvg/);
-    assert.match(auditGate, /PATCHED_BRACE_VERSION = '1\.1\.18'/);
-    assert.match(auditGate, /EXPANSION_MAX_LENGTH/);
-    assert.match(auditGate, /Blocking HIGH\/CRITICAL audit findings/);
-
-    const trivyIgnore = await read('.trivyignore.yaml');
-    assert.equal(
-        [...trivyIgnore.matchAll(/^\s*- id:/gm)].length,
-        1,
-        'Trivy doit limiter cette exception au seul CVE rétroporté',
-    );
-    assert.match(trivyIgnore, /^\s*- id: CVE-2026-14257$/m);
-    assert.match(trivyIgnore, /^\s*- pkg:npm\/brace-expansion@1\.1\.18$/m);
-    assert.match(trivyIgnore, /^\s*expired_at: 2026-08-31$/m);
-    assert.match(trivyIgnore, /EXPANSION_MAX_LENGTH/);
+    const binding = quality.match(/path: node_modules\/@discordjs\/opus\/prebuild\n +key: (.+)/);
+    assert.ok(binding && binding[1].includes("hashFiles('package-lock.json')"));
+    assert.match(binding[1], /steps\.node\.outputs\.node-version/);
+    assert.match(quality, /node -e "require\('@discordjs\/opus'\)"/);
 });
 
 test('preprod tolerates only optional cache export failures and serializes deployments', async () => {
