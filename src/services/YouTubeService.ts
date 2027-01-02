@@ -107,6 +107,14 @@ function createAbortError(): Error {
     return error;
 }
 
+function isSearchCancellation(error: unknown, signal?: AbortSignal): boolean {
+    return signal?.aborted === true
+        && typeof error === 'object'
+        && error !== null
+        && 'name' in error
+        && error.name === 'AbortError';
+}
+
 export interface RankedSearchResult extends SearchResult {
     score: number;
 }
@@ -235,7 +243,16 @@ export class YouTubeService implements MediaProvider {
             return current;
         }
 
-        const pending = this.withProviderPermit(context, () => this.fetchIndependentSearch(query, maxResults, context))
+        const pending = this.withProviderPermit(context, async () => {
+            // Another search can populate the cache while this request waits for admission.
+            const latest = this.searchCache.get(cacheKey);
+            // An empty or entirely filtered suggestion list must not suppress a queued retry.
+            if (latest && latest !== cached && latest.expiresAt > Date.now()
+                && this.rankSearchResults(query, latest.results).some(result => result.score >= 0)) {
+                return latest.results;
+            }
+            return this.fetchIndependentSearch(query, maxResults, context);
+        })
             .finally(() => {
                 if (this.searchInFlight.get(inFlightKey) === pending) {
                     this.searchInFlight.delete(inFlightKey);
@@ -255,8 +272,11 @@ export class YouTubeService implements MediaProvider {
 
         const unique = new Map<string, SearchResult>();
         const webLimit = Math.min(Math.max(maxResults * 2, maxResults), 20);
-        const webResults = await this.searchWithYouTubeWeb(query, webLimit, context?.signal).catch((error) => {
-            console.warn('YouTube web search failed, falling back to yt-dlp:', this.formatError(error));
+        const signal = context?.signal;
+        const webResults = await this.searchWithYouTubeWeb(query, webLimit, signal).catch((error) => {
+            if (!isSearchCancellation(error, signal)) {
+                console.warn('YouTube web search failed, falling back to yt-dlp:', this.formatHttpErrorForLog(error));
+            }
             return [] as SearchResult[];
         });
         this.throwIfAborted(context?.signal);
@@ -642,7 +662,7 @@ export class YouTubeService implements MediaProvider {
         } catch (error) {
             this.throwIfAborted(signal);
             this.noteDataApiFailure(error);
-            console.warn('YouTube Data API video lookup failed, falling back to yt-dlp:', this.formatError(error));
+            console.warn('YouTube Data API video lookup failed, falling back to yt-dlp:', this.formatHttpErrorForLog(error));
             return this.getVideoInfoWithYtdlp(videoId, signal);
         }
     }
@@ -717,7 +737,7 @@ export class YouTubeService implements MediaProvider {
         } catch (error) {
             this.throwIfAborted(signal);
             this.noteDataApiFailure(error);
-            console.warn('YouTube Data API playlist lookup failed, falling back to yt-dlp:', this.formatError(error));
+            console.warn('YouTube Data API playlist lookup failed, falling back to yt-dlp:', this.formatHttpErrorForLog(error));
             return this.getPlaylistTracksWithYtdlp(playlistId, cacheRequester, cacheRequesterId, signal);
         }
     }
@@ -764,6 +784,7 @@ export class YouTubeService implements MediaProvider {
     ): Promise<PlaylistInfo | null> {
         const playlistParams = new URLSearchParams({
             part: 'snippet',
+            fields: 'items/snippet/title',
             id: playlistId,
             key: this.apiKey!,
         });
@@ -776,6 +797,7 @@ export class YouTubeService implements MediaProvider {
 
         const itemsParams = new URLSearchParams({
             part: 'snippet',
+            fields: 'items(snippet(title,resourceId/videoId,thumbnails(high/url,default/url)))',
             playlistId,
             maxResults: config.audio.maxPlaylistTracks.toString(),
             key: this.apiKey!,
@@ -796,6 +818,7 @@ export class YouTubeService implements MediaProvider {
 
         const detailsParams = new URLSearchParams({
             part: 'contentDetails',
+            fields: 'items(id,contentDetails/duration)',
             id: videoIds.join(','),
             key: this.apiKey!,
         });
@@ -860,6 +883,7 @@ export class YouTubeService implements MediaProvider {
         maxResults: number,
         context?: MediaSearchContext
     ): Promise<SearchResult[]> {
+        const signal = context?.signal;
         try {
             const payload = await this.runYtdlpJson([
                 '--no-warnings',
@@ -867,7 +891,7 @@ export class YouTubeService implements MediaProvider {
                 '--flat-playlist',
                 '--dump-single-json',
                 `${prefix}${Math.max(1, maxResults)}:${query}`,
-            ], context?.signal);
+            ], signal);
 
             const entries = Array.isArray(payload?.entries) ? payload.entries : [];
             return entries
@@ -875,7 +899,9 @@ export class YouTubeService implements MediaProvider {
                 .filter((entry: SearchResult | null): entry is SearchResult => entry !== null)
                 .slice(0, maxResults);
         } catch (error) {
-            console.warn(`yt-dlp ${prefix} fallback failed:`, this.formatError(error));
+            if (!isSearchCancellation(error, signal)) {
+                console.warn(`yt-dlp ${prefix} fallback failed:`, this.formatError(error));
+            }
             return [];
         }
     }
@@ -1409,6 +1435,13 @@ export class YouTubeService implements MediaProvider {
         }
 
         return JSON.parse(response.body as string) as T;
+    }
+
+    private formatHttpErrorForLog(error: unknown): string {
+        // Keep the original error for cooldown decisions. Only trim URLs issued by httpRequest.
+        const message = this.formatError(error);
+        const httpFailure = /^(?:HTTP \d+ from |Request timeout after \d+ms for |Response too large for |Too many redirects for )https?:\/\//;
+        return httpFailure.test(message) ? message.split(/[?#]/, 1)[0] : message;
     }
 
     private formatError(error: unknown): string {

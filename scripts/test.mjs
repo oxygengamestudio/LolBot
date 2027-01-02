@@ -11,8 +11,11 @@ const isolatedDir = mkdtempSync(join(tmpdir(), 'lolbot-tests-'));
 // Each worker loads Discord and may start media subprocesses. Limit the burst
 // on developer machines and CI hosts with many logical cores.
 const workers = Math.min(4, availableParallelism());
+// A leading ** skips hidden checkout ancestors and can report 100% of zero files.
+// Anchor the glob to this project, including when tests run from the temporary directory.
+const sourceDir = fileURLToPath(new URL('../src/', import.meta.url)).replaceAll('\\', '/');
 const coverage = process.argv.includes('--coverage')
-    ? ['--experimental-test-coverage', '--test-coverage-include=**/src/**/*.ts'] : [];
+    ? ['--experimental-test-coverage', `--test-coverage-include=${sourceDir}**/*.ts`] : [];
 
 // Run outside the checkout so dotenv cannot read real bot credentials.
 const env = {};
