@@ -30,7 +30,7 @@ const { queueRecoveryManager: recovery } = await import('../src/services/QueueRe
 const { capturePlaybackControl } = await import('../src/services/PendingPlaybackCommands.js');
 const { execute: joinVoice } = await import('../src/commands/join.js');
 const { guildSettingsManager: settings } = await import('../src/services/GuildSettingsManager.js');
-const { RECOVERY_TTL } = await import('../src/services/QueueRecoveryStore.js');
+const { RECOVERY_TTL, snapshotQueue } = await import('../src/services/QueueRecoveryStore.js');
 const { audioWrapper } = await import('../src/audio/AudioWrapper.js');
 const store = recovery['store'];
 mock.method(queues as any, 'refreshWarmup', () => {});
@@ -337,6 +337,106 @@ for (const count of [1, 10, 100]) {
         assert.equal(saves.mock.callCount(), 0);
     });
 }
+
+test('a burst of enabled recovery events shares the timer and only unchanged saved tracks', async t => {
+    const { id, create } = await fixture(t, true);
+    const queue = create();
+    const timers = t.mock.method(globalThis, 'setTimeout');
+    const saves = t.mock.method(store, 'save');
+    const seen = new Set<Track>();
+    const live = { ...track(), duration: 180 };
+    queues.addTrack(id, live);
+    const first = recovery['pending'].get(id)!;
+    for (let n = 1; n <= 100; n++) {
+        if (n > 1) queues.addTrack(id, { ...track(), requestedBy: 'DJ' + n });
+        for (const saved of recovery['pending'].get(id)!.tracks) seen.add(saved);
+    }
+    const last = recovery['pending'].get(id)!;
+    assert.equal(seen.size, 100);
+    assert.equal(last.tracks.length, 100);
+    assert.equal(last.tracks[0], first.tracks[0]);
+    assert.notEqual(last.tracks[0], queue.tracks[0]);
+    assert.equal(last.tracks[99].requestedBy, 'DJ100');
+    assert.equal(timers.mock.calls.filter(call => call.arguments[1] === 500).length, 1);
+    // SponsorBlock can change a live track between capture and the delayed write.
+    queue.tracks[0].duration = 150;
+    queue.tracks.reverse();
+    mock.timers.tick(500);
+    await recovery['writes'].get(id);
+    assert.equal(saves.mock.callCount(), 1);
+    assert.deepEqual(await store.load(id), last);
+    assert.equal(last.tracks[0].duration, 180);
+    assert.equal(last.updatedAt, Date.now() - 500);
+});
+
+test('each new recovery event rechecks changed metadata and SoundCloud locations', async t => {
+    const { id, create, flush } = await fixture(t, true);
+    const queue = create();
+    const item = { ...track('soundcloud:1234'), provider: 'soundcloud', duration: 180,
+        canonicalUrl: 'https://soundcloud.com/artist/track' };
+    queue.currentTrack = item;
+    queues.emit('trackStart', queue);
+    const first = recovery['pending'].get(id)!;
+    item.duration = 150;
+    item.requestedBy = 'Jane';
+    mock.timers.tick(20);
+    queues.emit('queueChanged', queue);
+    const second = recovery['pending'].get(id)!;
+    assert.equal(first.tracks[0].duration, 180);
+    assert.equal(second.tracks[0].duration, 150);
+    assert.equal(second.tracks[0].requestedBy, 'Jane');
+    assert.equal(second.updatedAt, first.updatedAt + 20);
+    item.canonicalUrl = 'https://soundcloud.com/artist/track?secret_token=invalid';
+    queues.emit('queueChanged', queue);
+    assert.equal(recovery['pending'].get(id), null);
+    await flush();
+    assert.equal(await store.load(id), null);
+});
+
+test('reused captures agree with a fresh copy for repeated IDs, edits and reordered occurrences', async t => {
+    const { create } = await fixture(t, true);
+    const queue = create();
+    const first = { ...track(), requestedBy: 'A', channelTitle: 'Original' };
+    const second = { ...track(), requestedBy: 'B', requestedById: '200000000000000007' };
+    queue.currentTrack = track();
+    queue.tracks = [first, second];
+    let last: QueueSnapshot | null = snapshotQueue(queue);
+    assert.ok(last);
+    for (const edit of [
+        () => { first.channelTitle = 'Updated'; },
+        () => { first.requestedById = second.requestedById; },
+        () => { second.title = 'B'.repeat(300); },
+        () => { queue.tracks.reverse(); },
+        () => { queue.currentTrack = queue.tracks.shift()!; },
+        () => { first.requestedById = 'invalid'; },
+    ]) {
+        const original: QueueSnapshot | null = structuredClone(last);
+        edit();
+        const saved = snapshotQueue(queue, last);
+        assert.deepEqual(saved, snapshotQueue(queue));
+        assert.deepEqual(last, original);
+        last = saved;
+    }
+    assert.equal(last, null);
+});
+
+test('a new change replaces a failed write retry with a fresh 500 ms debounce', async t => {
+    const { id, create, flush } = await fixture(t, true);
+    create();
+    const save = t.mock.method(store, 'save');
+    save.mock.mockImplementationOnce(async () => { throw new Error('one-off save failure'); });
+    queues.addTrack(id, track());
+    await assert.rejects(flush(), /one-off save failure/);
+    queues.addTrack(id, track('replacement'));
+    mock.timers.tick(499);
+    assert.equal(save.mock.callCount(), 1);
+    mock.timers.tick(1);
+    await recovery['writes'].get(id);
+    assert.deepEqual((await store.load(id))?.tracks.map(item => item.id), ['abcdefghijk', 'replacement']);
+    mock.timers.tick(1_000);
+    await recovery['writes'].get(id);
+    assert.equal(save.mock.callCount(), 2);
+});
 
 test('a cached opt-out skips copies even before startup reaches this guild', async t => {
     const { id, client, create } = await fixture(t, false);

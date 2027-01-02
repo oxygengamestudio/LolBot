@@ -12,7 +12,9 @@ import type { GuildQueue } from '../types/index.js';
 
 const log = logger.createModuleLogger('QueueRecovery');
 const WRITE_RETRIES = 2;
+const SAVE_DELAY_MS = 500;
 const STARTUP_CONCURRENCY = 4;
+type PendingWrite = { handle: NodeJS.Timeout; revision: number; delay: number };
 type Offer = { snapshot: QueueSnapshot; nonce: string; message: Message; timer: NodeJS.Timeout };
 type Restore = {
     queue: GuildQueue;
@@ -29,7 +31,7 @@ export class QueueRecoveryManager {
     private store = new QueueRecoveryStore();
     private offers = new Map<string, Offer>();
     private writes = new Map<string, Promise<void>>();
-    private timers = new Map<string, NodeJS.Timeout>();
+    private timers = new Map<string, PendingWrite>();
     private pending = new Map<string, QueueSnapshot | null>();
     private busy = new Set<string>();
     private restoring = new Map<string, Restore>();
@@ -133,35 +135,46 @@ export class QueueRecoveryManager {
         await Promise.all([this.dismiss(guildId), this.flush(guildId)]);
     }
 
-    private stage(guildId: string, snapshot: QueueSnapshot | null): number {
+    private stage(guildId: string, snapshot: QueueSnapshot | null, defer = false): void {
         const revision = (this.revisions.get(guildId) ?? 0) + 1;
         this.revisions.set(guildId, revision);
-        clearTimeout(this.timers.get(guildId));
-        this.timers.delete(guildId);
         this.pending.set(guildId, snapshot);
-        return revision;
+        const timer = this.timers.get(guildId);
+        // Renew only the ordinary debounce. A retry belongs to the failed revision.
+        if (defer && timer?.delay === SAVE_DELAY_MS) {
+            timer.revision = revision;
+            timer.handle.refresh();
+            return;
+        }
+        clearTimeout(timer?.handle);
+        this.timers.delete(guildId);
+        if (defer) this.schedule(guildId, revision, SAVE_DELAY_MS, WRITE_RETRIES);
     }
 
     private capture(queue: GuildQueue, stopped = false): void {
         const { guildId } = queue;
         if (this.closed || this.skipDisabled(guildId)) return;
-        const revision = this.stage(guildId, stopped ? null : snapshotQueue(queue));
+        // Reuse only the last unpublished copy. A flush removes it before any I/O.
+        this.stage(guildId, stopped ? null : snapshotQueue(queue, this.pending.get(guildId)), !stopped);
         void this.dismiss(guildId);
         if (stopped) void this.flush(guildId).catch(error => log.warn('Recovery cleanup failed', error));
-        else this.schedule(guildId, revision, 500, WRITE_RETRIES);
     }
 
     private schedule(guildId: string, revision: number, delay: number, retries: number): void {
-        const timer = setTimeout(() => {
-            if (this.closed || this.revisions.get(guildId) !== revision || this.timers.get(guildId) !== timer) return;
-            void this.flush(guildId, retries).catch(error => log.warn('Recovery save failed', error));
-        }, delay);
-        timer.unref();
+        const timer: PendingWrite = {
+            revision,
+            delay,
+            handle: setTimeout(() => {
+                if (this.closed || this.revisions.get(guildId) !== timer.revision || this.timers.get(guildId) !== timer) return;
+                void this.flush(guildId, retries).catch(error => log.warn('Recovery save failed', error));
+            }, delay),
+        };
+        timer.handle.unref();
         this.timers.set(guildId, timer);
     }
 
     private async flush(guildId: string, retries = WRITE_RETRIES): Promise<void> {
-        clearTimeout(this.timers.get(guildId));
+        clearTimeout(this.timers.get(guildId)?.handle);
         this.timers.delete(guildId);
         const previous = this.writes.get(guildId) ?? Promise.resolve();
         const work = previous.catch(() => undefined).then(async () => {
