@@ -142,3 +142,35 @@ test('a next source without enough lead is never switched to: the current track 
     assert.equal(handovers, 0, 'aucune bascule vers une source fragile');
     assert.equal(starving.destroyed, true);
 });
+
+test('both channels of a stereo frame use the same gain across fragmented blocks', async () => {
+    const first = constantPcm(1, 30_000);
+    const second = constantPcm(1, -30_000);
+    const mixer = new CrossfadeMixer(sourceOf(first, 3501), 2);
+    mixer.once('tail', () => {
+        assert.ok(mixer.attachNext(new PcmDeck(sourceOf(second, 5531), PCM_BYTES_PER_SECOND), 0.5, () => true));
+    });
+    const output = await collect(mixer);
+    const fade = PCM_BYTES_PER_SECOND / 2;
+    assert.equal(output.length, first.length + second.length - fade);
+    for (let i = 0; i < fade; i += 4) {
+        const offset = first.length - fade + i;
+        const angle = (i / fade) * (Math.PI / 2);
+        const expected = Math.round(30_000 * Math.cos(angle) - 30_000 * Math.sin(angle));
+        assert.equal(output.readInt16LE(offset), expected);
+        assert.equal(output.readInt16LE(offset + 2), expected);
+    }
+});
+
+test('overlapping stereo sources clip independently without wrapping either channel', async () => {
+    const pcm = constantPcm(1, 30_000);
+    for (let i = 2; i < pcm.length; i += 4) pcm.writeInt16LE(-30_000, i);
+    const mixer = new CrossfadeMixer(sourceOf(pcm), 2);
+    mixer.once('tail', () => {
+        assert.ok(mixer.attachNext(new PcmDeck(sourceOf(pcm), PCM_BYTES_PER_SECOND), 0.5, () => true));
+    });
+    const output = await collect(mixer);
+    const middle = PCM_BYTES_PER_SECOND * 0.75;
+    assert.equal(output.readInt16LE(middle), 32767);
+    assert.equal(output.readInt16LE(middle + 2), -32768);
+});

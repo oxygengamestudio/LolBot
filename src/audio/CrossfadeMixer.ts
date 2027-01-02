@@ -330,12 +330,16 @@ export class CrossfadeMixer extends Readable {
 
         const incoming = this.current.read(out.length);
         const mixed = Buffer.allocUnsafe(out.length);
-        for (let offset = 0; offset < out.length; offset += 2) {
-            const progress = (fade.done + offset) / fade.total;
-            const angle = progress * (Math.PI / 2);
-            const incomingSample = offset < incoming.length ? incoming.readInt16LE(offset) : 0;
-            const sample = Math.round(out.readInt16LE(offset) * Math.cos(angle) + incomingSample * Math.sin(angle));
-            mixed.writeInt16LE(Math.max(-32768, Math.min(32767, sample)), offset);
+        // Les deux canaux d'une trame stéréo ont le même instant et les mêmes gains.
+        for (let frame = 0; frame < out.length; frame += BYTES_PER_FRAME) {
+            const angle = ((fade.done + frame) / fade.total) * (Math.PI / 2);
+            const outgoingGain = Math.cos(angle);
+            const incomingGain = Math.sin(angle);
+            for (let offset = frame; offset < frame + BYTES_PER_FRAME; offset += 2) {
+                const incomingSample = offset < incoming.length ? incoming.readInt16LE(offset) : 0;
+                const sample = Math.round(out.readInt16LE(offset) * outgoingGain + incomingSample * incomingGain);
+                mixed.writeInt16LE(Math.max(-32768, Math.min(32767, sample)), offset);
+            }
         }
         fade.done += out.length;
         if (fade.done >= fade.total) {
