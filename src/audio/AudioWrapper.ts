@@ -2046,7 +2046,7 @@ export class AudioWrapper extends EventEmitter {
         return dropper;
     }
 
-    async warmTrack(guildId: string, track: Pick<Track, 'id' | 'url' | 'title'>): Promise<void> {
+    async warmTrack(guildId: string, track: Pick<Track, 'id' | 'url' | 'title' | 'provider' | 'sourceId'>): Promise<void> {
         const cacheKey = this.getScopedTrackKey(guildId, track.id);
         const existing = this.warmTracks.get(cacheKey);
         if (existing) {
@@ -2079,7 +2079,9 @@ export class AudioWrapper extends EventEmitter {
             if (!isCurrent()) return;
             const startedAt = Date.now();
             await this.withWarmupSlot(controller.signal, async () => {
-                if (!isCurrent()) return;
+                // A download can finish while this request waits for a slot. Playback
+                // still acquires its own lease and falls back if the file disappears.
+                if (!isCurrent() || mediaCacheManager.hasFreshTrack(track)) return;
                 const includeCookies = this.hasCookieEnv();
                 let streamResult = await this.fetchDirectStreamUrl(
                     guildId,
