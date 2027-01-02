@@ -472,6 +472,38 @@ test('the global cache download semaphore never exceeds two operations', async (
     assert.equal(maximum, 2);
 });
 
+test('ensureCached reserves the released slot for the oldest queued download', async () => {
+    const manager = await managerFor(join(testDataDir, 'semaphore-handoff'));
+    const starts: string[] = [];
+    let finishFirst!: () => void;
+    let finishOthers!: () => void;
+    const first = new Promise<null>((resolve) => { finishFirst = () => resolve(null); });
+    const others = new Promise<null>((resolve) => { finishOthers = () => resolve(null); });
+    (manager as any).downloadTrack = ({ id }: Track) => {
+        starts.push(id);
+        return id === 'a' ? first : others;
+    };
+    manager.getTrackPath = async (item) => {
+        // A libère sa place pendant que D termine sa recherche, avant le réveil de C.
+        if (typeof item !== 'string' && item.id === 'd') finishFirst();
+        return null;
+    };
+
+    const pending = ['a', 'b', 'c'].map((id) => manager.ensureCached(track(id)));
+    await setImmediate();
+    assert.deepEqual(starts, ['a', 'b']);
+    pending.push(manager.ensureCached(track('d')));
+    try {
+        await setImmediate();
+        assert.deepEqual(starts, ['a', 'b', 'c']);
+    } finally {
+        finishOthers();
+        await Promise.all(pending);
+    }
+    assert.deepEqual(starts, ['a', 'b', 'c', 'd']);
+    assert.equal((manager as any).activeDownloads, 0);
+});
+
 test('concurrent cache outputs share the aggregate disk budget', async () => {
     const root = join(testDataDir, 'output-reservations');
     const manager = await managerFor(root) as any;
