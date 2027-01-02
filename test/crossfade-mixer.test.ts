@@ -38,7 +38,6 @@ test('without a next source the mixer is a byte-exact passthrough that ends with
     mixer.on('tail', () => { tails += 1; });
 
     const output = await collect(mixer);
-    assert.equal(output.length, input.length);
     assert.ok(output.equals(input));
     assert.equal(tails, 1, 'la fin de piste est annoncée une seule fois');
 });

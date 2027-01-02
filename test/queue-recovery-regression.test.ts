@@ -99,6 +99,7 @@ async function fixture(t: TestContext, enabled: boolean, age = 60_000) {
 for (const delay of ['fetch', 'send', 'rejected send']) {
     test(`only the latest disconnected queue is offered after a slow ${delay}`, async t => {
         const { id, client, create, flush, guild, text, send, message } = await fixture(t, true);
+        const obsolete = { ...message, id: 'previous-offer', delete: t.mock.fn(async () => {}) };
         const blocked = Promise.withResolvers<void>();
         const release = Promise.withResolvers<void>();
         const wait = () => { blocked.resolve(); return release.promise; };
@@ -111,7 +112,7 @@ for (const delay of ['fetch', 'send', 'rejected send']) {
             send.mock.mockImplementationOnce(async () => {
                 await wait();
                 if (delay === 'rejected send') throw new Error('send failed');
-                return message;
+                return obsolete;
             });
         }
         const startup = recovery.start(client);
@@ -125,7 +126,9 @@ for (const delay of ['fetch', 'send', 'rejected send']) {
         assert.equal(send.mock.callCount(), initialSends);
         release.resolve();
         await startup;
-        assert.equal(message.delete.mock.callCount(), delay === 'send' ? 1 : 0);
+        assert.equal(obsolete.delete.mock.callCount(), delay === 'send' ? 1 : 0);
+        assert.equal(message.delete.mock.callCount(), 0);
+        assert.equal(recovery['offers'].get(id)?.message.id, message.id);
         assert.equal(send.mock.callCount(), initialSends + 1);
         assert.equal(recovery['offers'].get(id)?.snapshot.tracks[0].id, 'replacement');
     });

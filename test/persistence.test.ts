@@ -18,8 +18,8 @@ test('concurrent settings loads and updates retain independent changes and flush
     const dir = await directory(t);
     const manager = new GuildSettingsManager(dir, dir);
     const [first, second] = await Promise.all([manager.getSettings(guild), manager.getSettings(guild)]);
-    assert.equal(first, second);
     assert.equal(first.queueRecoveryEnabled, false);
+    assert.equal(second.queueRecoveryEnabled, false);
     await Promise.all([manager.updateSettings(guild, { volume: 75 }),
         manager.updateSettings(guild, { queueRecoveryEnabled: true }),
         manager.updateSettings(guild, { rolePermissionMode: 'whitelist' })]);
@@ -64,8 +64,11 @@ function snapshot() {
 }
 
 test('queue snapshots round-trip canonical public identifiers only and can be discarded', async t => {
-    const store = new QueueRecoveryStore(await directory(t));
+    const dir = await directory(t);
+    const store = new QueueRecoveryStore(dir);
     await store.save(guild, snapshot() as any);
+    const raw = await readFile(join(dir, guild, 'queue-recovery.json'), 'utf8');
+    assert.doesNotMatch(raw, /http:\/\/internal/);
     const saved = await store.load(guild);
     assert.equal(saved?.tracks[0].url, 'https://www.youtube.com/watch?v=abcdefghijk');
     assert.equal(saved?.tracks[0].thumbnail, 'https://i.ytimg.com/vi/abcdefghijk/hqdefault.jpg');

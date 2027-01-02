@@ -178,7 +178,8 @@ for (const stage of ['resolution', 'fallback']) {
         wrapper.lastSourceModeByGuild.set(guild, 'direct');
         finish.resolve();
         assert.equal(await previous, null);
-        assert.equal(fetch.mock.callCount() + stream.mock.callCount(), 1);
+        assert.equal(fetch.mock.callCount(), stage === 'resolution' ? 1 : 0);
+        assert.equal(stream.mock.callCount(), stage === 'fallback' ? 1 : 0);
         assert.equal(wrapper.cache.has(`${guild}:same`), false);
         assert.equal(wrapper.getLastSourceMode(guild), 'direct');
     });

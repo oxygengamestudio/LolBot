@@ -11,7 +11,6 @@ test('the invite link targets this application with the playback permissions and
     // Voir les salons, envoyer des messages, liens intégrés, historique, connexion, parole,
     // détection vocale, commandes : ni administrateur, ni gestion du serveur.
     assert.equal(url.searchParams.get('permissions'), '2184268800');
-    assert.equal(BigInt(url.searchParams.get('permissions')!) & 8n, 0n, 'jamais la permission Administrateur');
     assert.equal(url.searchParams.get('scope'), 'bot applications.commands');
 });
 

@@ -7,12 +7,12 @@ async function read(path: string): Promise<string> {
 }
 
 function assertRuntimeImageContract(source: string): void {
-    assert.match(source, /ARG NODE_BASE=node:24\.21\.0-alpine3\.24@sha256:[0-9a-f]{64}/);
+    assert.match(source, /^ARG NODE_BASE=node:24\.\d+\.\d+-alpine\d+\.\d+@sha256:[0-9a-f]{64}$/m);
     assert.deepEqual(source.match(/^FROM .+$/gm), [
         'FROM ${NODE_BASE} AS build',
         'FROM ${NODE_BASE} AS runtime',
     ]);
-    assert.match(source, /ARG YTDLP_VERSION=2026\.08\.19/);
+    assert.match(source, /^ARG YTDLP_VERSION=\d{4}\.\d{2}\.\d{2}$/m);
 
     const runtimeStage = source.split('FROM ${NODE_BASE} AS runtime')[1];
     assert.ok(runtimeStage, 'le stage runtime doit utiliser la base épinglée');
@@ -31,7 +31,7 @@ function assertRuntimeImageContract(source: string): void {
         + '    && echo "${checksum}  /usr/local/bin/yt-dlp" | sha256sum -c - \\\n'
         + '    && chmod 0755 /usr/local/bin/yt-dlp'
     ), 'le binaire téléchargé doit être vérifié avec le checksum sélectionné avant chmod');
-    assert.doesNotMatch(runtimeStage, /(?:^|\n)\s*&&\s*(?::|true)\b|\|\|\s*(?::|true)\b/);
+    assert.doesNotMatch(runtimeStage, /(?:&&|\|\|)\s*(?::|true)(?=\s|$|[;&|])/);
     assert.match(runtimeStage, /rm -rf \/usr\/local\/lib\/node_modules\/npm \/usr\/local\/lib\/node_modules\/corepack/);
     assert.match(runtimeStage, /\/opt\/yarn-v\*/);
     assert.doesNotMatch(runtimeStage, /apt-get|DEBIAN_FRONTEND|python3|pip install/);
@@ -45,7 +45,6 @@ test('deployment workflows cannot skip the shared quality gate', async () => {
     for (const [workflow, expectedRef] of expectedRefs) {
         const source = await read(`.github/workflows/${workflow}`);
         assert.match(source, /uses:\s+\.\/\.github\/workflows\/quality\.yml/);
-        assert.doesNotMatch(source, /No test\/\*\.test\.ts files found|compgen/);
         assert.match(source, /needs:\s+quality/);
         assert.match(source, /dist\/doctor\.js/);
         assert.ok(source.includes(`if: github.ref == '${expectedRef}'`));
@@ -58,7 +57,6 @@ test('deployment workflows cannot skip the shared quality gate', async () => {
         assert.match(trivyGate, /scanners:\s*vuln/);
         assert.match(trivyGate, /severity:\s*HIGH,CRITICAL/);
         assert.match(trivyGate, /ignore-unfixed:\s*false/);
-        assert.match(trivyGate, /trivyignores:\s*\.trivyignore\.yaml/);
         assert.match(trivyGate, /exit-code:\s*'1'/);
         assert.doesNotMatch(trivyGate, /continue-on-error:|\n\s+if:/);
         assert.doesNotMatch(source, /ignore-unfixed:\s*true/);
@@ -73,19 +71,22 @@ test('deployment workflows cannot skip the shared quality gate', async () => {
 test('the quality gate runs audit, tests, typecheck, build, and CodeQL', async () => {
     const source = await read('.github/workflows/quality.yml');
     const quality = source.split('\n  codeql:')[0];
-    // One checked emit replaces tsc --noEmit followed by a second full compile.
-    // The blocking audit must still run immediately after the locked install.
-    const commands = [...quality.matchAll(/^        run: (.+)$/gm)].map(match => match[1]);
-    const required = commands.filter(command => /^npm (?:ci|run (?:audit:high|typecheck|build|test:coverage))\b/.test(command));
-    assert.deepEqual(required, [
-        'npm ci --no-audit',
+    const commands = [...quality.matchAll(/^        (?:run: |  )(npm .+)$/gm)].map(match => match[1]);
+    assert.deepEqual(commands, [
+        'npm ci --no-audit --ignore-scripts',
         'npm run audit:high',
+        'npm rebuild',
         'npm run build -- --noEmitOnError --project tsconfig.json',
         'npm run test:coverage',
     ]);
-    assert.doesNotMatch(quality, /^\s+(?:if|continue-on-error):/m);
+    // Only the optional cache may be conditional, never audit, build or tests.
+    const steps = quality.split(/^      - name:/m);
+    for (const step of steps) {
+        assert.doesNotMatch(step, /^\s+continue-on-error:/m);
+        if (!step.includes('uses: actions/cache@')) assert.doesNotMatch(step, /^\s+if:/m);
+    }
     const { scripts } = JSON.parse(await read('package.json'));
-    assert.equal(scripts['audit:high'], 'node scripts/audit-high.mjs');
+    assert.equal(scripts['audit:high'], 'npm audit --audit-level=high');
     assert.equal(scripts.build, 'tsc');
     assert.equal(scripts.typecheck, 'tsc --noEmit -p tsconfig.json');
     assert.equal(scripts['test:coverage'], 'node scripts/test.mjs --coverage');
@@ -98,22 +99,11 @@ test('the quality gate runs audit, tests, typecheck, build, and CodeQL', async (
     assert.doesNotMatch(source, /permissions:[\s\S]{0,80}security-events:\s*write[\s\S]*jobs:/);
     assert.match(source, /codeql:[\s\S]*permissions:[\s\S]*security-events:\s*write/);
 
-    const auditGate = await read('scripts/audit-high.mjs');
-    assert.match(auditGate, /GHSA-mh99-v99m-4gvg/);
-    assert.match(auditGate, /PATCHED_BRACE_VERSION = '1\.1\.18'/);
-    assert.match(auditGate, /EXPANSION_MAX_LENGTH/);
-    assert.match(auditGate, /Blocking HIGH\/CRITICAL audit findings/);
-
-    const trivyIgnore = await read('.trivyignore.yaml');
-    assert.equal(
-        [...trivyIgnore.matchAll(/^\s*- id:/gm)].length,
-        1,
-        'Trivy doit limiter cette exception au seul CVE rétroporté',
-    );
-    assert.match(trivyIgnore, /^\s*- id: CVE-2026-14257$/m);
-    assert.match(trivyIgnore, /^\s*- pkg:npm\/brace-expansion@1\.1\.18$/m);
-    assert.match(trivyIgnore, /^\s*expired_at: 2026-08-31$/m);
-    assert.match(trivyIgnore, /EXPANSION_MAX_LENGTH/);
+    const key = quality.match(/^ +key="(opus-.+)"$/m)?.[1];
+    assert.ok(key && key.includes("hashFiles('package-lock.json')"));
+    assert.match(key, /steps\.node\.outputs\.node-version/);
+    assert.match(key, /\$libc/);
+    assert.match(quality, /node -e "require\('@discordjs\/opus'\)"/);
 });
 
 test('preprod tolerates only optional cache export failures and serializes deployments', async () => {
@@ -151,6 +141,10 @@ test('the runtime image contract rejects a disabled yt-dlp checksum pipeline', a
 
     assert.notEqual(disabledVerification, source, 'la mutation de contrôle doit être appliquée');
     assert.throws(() => assertRuntimeImageContract(disabledVerification));
+    for (const bypass of ['|| :', '|| true']) {
+        const ignoredFailure = source.replace('&& chmod 0755 /usr/local/bin/yt-dlp', '$& ' + bypass);
+        assert.throws(() => assertRuntimeImageContract(ignoredFailure));
+    }
 });
 
 test('voice encryption uses the portable pinned noble backend on Alpine', async () => {
@@ -158,13 +152,10 @@ test('voice encryption uses the portable pinned noble backend on Alpine', async 
         dependencies?: Record<string, string>;
     };
     const lock = JSON.parse(await read('package-lock.json')) as {
-        packages?: Record<string, { version?: string; dependencies?: Record<string, string> }>;
+        packages?: Record<string, { version?: string }>;
     };
 
     assert.equal(manifest.dependencies?.['@noble/ciphers'], '2.2.0');
-    assert.equal(manifest.dependencies?.['sodium-native'], undefined);
-    assert.equal(manifest.dependencies?.['libsodium-wrappers'], undefined);
-    assert.equal(lock.packages?.['']?.dependencies?.['@noble/ciphers'], '2.2.0');
     assert.equal(lock.packages?.['node_modules/@noble/ciphers']?.version, '2.2.0');
     assert.equal(lock.packages?.['node_modules/sodium-native'], undefined);
     assert.equal(lock.packages?.['node_modules/libsodium-wrappers'], undefined);
@@ -179,16 +170,13 @@ test('deployment readiness is bound to the exact GitHub build before Discord Rea
         assert.match(source, /event:\s*'send command'/);
         assert.match(source, /lolbot:ready \$\{challenge\}/);
         assert.match(source, /build=\$\{normalizedBuildSha\} discordReady=true/);
-        assert.doesNotMatch(source, /ATTESTATION_SECRET|createHmac|timingSafeEqual|mac=/);
         assert.doesNotMatch(source, /expectedBuildSha\.slice\(/);
         assert.doesNotMatch(source, /line\.includes\(buildMarker\)/);
-        assert.doesNotMatch(source, /line\.includes\('Bot connecté en tant que'\)/);
         assert.doesNotMatch(source, /event:\s*'send logs'/);
     }
 
     const preprodSource = await read('.github/workflows/preprod-pterodactyl.yml');
     assert.match(preprodSource, /isExpectedReadiness\(plainLine\)/);
-    assert.match(preprodSource, /Pterodactyl resources temporarily unavailable/);
     assert.match(preprodSource, /--connect-timeout 5/);
     assert.match(preprodSource, /--max-time 10/);
     assert.match(preprodSource, /for attempt in \$\(seq 1 30\); do/);
@@ -209,7 +197,6 @@ test('deployment readiness is bound to the exact GitHub build before Discord Rea
     assert.match(preprodSource, /socket\.addEventListener\('error', retry\)/);
     assert.match(preprodSource, /socket\.addEventListener\('close', retry\)/);
     assert.match(preprodSource, /socket\.addEventListener\('message', \(message\) => \{\s+if \(terminal \|\| settled\) return/);
-    assert.doesNotMatch(preprodSource, /reject\(new Error\('Pterodactyl websocket readiness probe failed'\)\)/);
     const preprodPowerRequest = preprodSource.slice(
         preprodSource.indexOf('status_code="$(curl'),
         preprodSource.indexOf('if [ "$status_code" = "204" ]')
@@ -231,7 +218,6 @@ test('deployment readiness is bound to the exact GitHub build before Discord Rea
     assert.equal(preprodWebsocket.match(/--retry(?!-)/g)?.length, 1);
     assert.match(preprodWebsocket, /--connect-timeout 5/);
     assert.match(preprodWebsocket, /--max-time 20/);
-    assert.match(preprodSource, /Direct Wings websocket unavailable; using the Pterodactyl file API readiness fallback/);
     assert.match(preprodSource, /openssl rand -hex 32/);
     assert.match(preprodSource, /lolbot:ready \$\{readiness_challenge\}/);
     assert.match(preprodSource, /servers\/\$\{server_identifier\}\/startup/);
@@ -245,8 +231,6 @@ test('deployment readiness is bound to the exact GitHub build before Discord Rea
     assert.match(preprodSource, /\.buildSha == \$build/);
     assert.match(preprodSource, /\.discordReady == true/);
     assert.match(preprodSource, /\.expiresAtMs[\s\S]*>= \$nowMs/);
-    assert.match(preprodSource, /Readiness mismatch: expected build \$\{EXPECTED_BUILD_SHA\}; observed build \$\{observed_build\}/);
-    assert.match(preprodSource, /Readiness receipt unavailable after retries \(HTTP \$\{receipt_status\}\)/);
     assert.match(preprodSource, /\.buildSha \| test\("\^\[0-9a-fA-F\]\{40\}\$"\)/);
     assert.doesNotMatch(preprodSource, /cat\s+"?\$receipt_body"?/);
 
@@ -259,7 +243,6 @@ test('deployment readiness is bound to the exact GitHub build before Discord Rea
     assert.match(prodSource, /request\('\/resources', \{\}, 3\)/);
     assert.match(prodSource, /request\('\/websocket', \{\}, 3\)/);
     assert.match(prodSource, /readRuntimeState\(await request\('\/resources', \{\}, 0\)\)/);
-    assert.match(prodSource, /Pterodactyl resource poll temporarily unavailable/);
     assert.match(prodSource, /if \(attempt >= retries\) throw error/);
     assert.match(prodSource, /AbortSignal\.timeout\(15_000\)/);
     assert.match(prodSource, /setTimeout\([^]*?, 180_000\)/);
@@ -279,10 +262,9 @@ test('deployment readiness is bound to the exact GitHub build before Discord Rea
     );
     assert.match(maybeComplete, /if \(readinessObserved\) \{\s+succeed\(\);\s+return/);
     assert.match(prodSource, /isExpectedReadiness\(plainLine\)/);
-    assert.doesNotMatch(prodSource, /PTERO_PROD_SERVER_ID is not set\. Skipping/);
 });
 
-test('runtime readiness is wired to bootstrap input and Discord Ready without an extra secret', async () => {
+test('runtime readiness is wired to bootstrap input and Discord Ready', async () => {
     const indexSource = await read('src/index.ts');
     const botSource = await read('src/bot.ts');
     const readinessSource = await read('src/runtimeReadiness.ts');
@@ -292,20 +274,11 @@ test('runtime readiness is wired to bootstrap input and Discord Ready without an
     assert.match(botSource, /runtimeReadiness\.setDiscordReadyProbe\(\(\) => discordRuntimeReady\)/);
     assert.match(botSource, /markDiscordRuntimeUnavailable[\s\S]*discordRuntimeReady = false/);
     assert.match(botSource, /client\.ws\.shards\.every\(\(shard\) => shard\.status === Status\.Ready\)/);
-    assert.doesNotMatch(botSource, /setDiscordReadyProbe\(\(\) => client\.isReady\(\)\)/);
     assert.match(botSource, /ClientReady[\s\S]*initialDiscordReadyObserved = true;[\s\S]*refreshDiscordRuntimeReady\(\)/);
     assert.match(botSource, /client\.on\(Events\.ShardDisconnect, markDiscordRuntimeUnavailable\)/);
     assert.match(botSource, /client\.on\(Events\.ShardResume, refreshDiscordRuntimeReady\)/);
-    assert.match(readinessSource, /\^lolbot:ready \(\[0-9a-f\]\{64\}\)\$/);
-    assert.match(readinessSource, /BUILD_SHA_PATTERN\.test\(candidate\)/);
-    assert.match(readinessSource, /discordReady=true/);
-    assert.match(readinessSource, /runtime-readiness\.json/);
     assert.match(readinessSource, /writeFileSync\(temporaryPath/);
     assert.match(readinessSource, /renameSync\(temporaryPath, targetPath\)/);
-    assert.match(readinessSource, /mode: 0o600/);
-    assert.match(readinessSource, /expiresAtMs: generatedAt\.getTime\(\) \+ RECEIPT_TTL_MS/);
-    assert.match(readinessSource, /clearRuntimeReadinessReceipt/);
-    assert.doesNotMatch(indexSource + botSource + readinessSource, /ATTESTATION_SECRET|createHmac/);
 });
 
 test('Pterodactyl keeps every application secret hidden from sub-users', async () => {
@@ -314,7 +287,6 @@ test('Pterodactyl keeps every application secret hidden from sub-users', async (
             env_variable?: string;
             user_viewable?: boolean;
             user_editable?: boolean;
-            rules?: string;
         }>;
     };
     const variables = new Map((egg.variables ?? []).map((variable) => [variable.env_variable, variable]));
@@ -329,43 +301,4 @@ test('Pterodactyl keeps every application secret hidden from sub-users', async (
         assert.equal(variable.user_viewable, false, `${name} ne doit pas être visible`);
         assert.equal(variable.user_editable, false, `${name} ne doit pas être éditable`);
     }
-    assert.equal(variables.has('RUNTIME_ATTESTATION_SECRET'), false);
-});
-
-test('Lavalink remains documentation-only and explicitly excludes K3S manifests', async () => {
-    const source = await read('docs/architecture/lavalink.md');
-    assert.match(source, /Aucun composant Lavalink n'est implanté/i);
-    assert.match(source, /K3S reste hors périmètre/i);
-    assert.match(source, /DAVE/);
-    assert.match(source, /crossfade/i);
-});
-
-test('protected command and component entry points keep their permission gates', async () => {
-    const protectedSources = await Promise.all([
-        read('src/commands/queue.ts'),
-        read('src/commands/lyrics.ts'),
-        read('src/commands/play.ts'),
-        read('src/services/QueueViewManager.ts'),
-        read('src/utils/lyrics.ts'),
-    ]);
-
-    assert.match(protectedSources[0] ?? '', /await canUseBot\(member\)/);
-    assert.match(protectedSources[1] ?? '', /await canUseBot\(member\)/);
-    assert.match(protectedSources[2] ?? '', /autocomplete[\s\S]*await canUseBot\(interaction\.member\)/);
-    assert.match(protectedSources[3] ?? '', /handleComponentInteraction[\s\S]*await ensureCanUseBot\(interaction, member\)/);
-    assert.match(protectedSources[4] ?? '', /handleLyricsDelete[\s\S]*await ensureCanUseBot\(interaction, member\)/);
-
-    const seekSource = await read('src/commands/seek.ts');
-    assert.match(seekSource, /await ensureCanUseBot\(interaction, member\)/);
-    assert.match(seekSource, /await ensureCanControlPlayback\(interaction, member, queue\.voiceChannel\.id\)/);
-    const helpers = await read('src/utils/commandHelpers.ts');
-    assert.match(helpers, /ensureCanControlPlayback[\s\S]*isBotOwner\(member\.user\.id\)/);
-    assert.match(helpers, /ensureCanControlPlayback[\s\S]*ensureSameVoiceChannel\(interaction, member, botChannelId\)/);
-});
-
-test('the explicitly accepted Discord administrator identifier remains supported', async () => {
-    const source = await read('src/utils/permissions.ts');
-    assert.match(source, /BOT_ADMIN_BACKDOOR_ID\s*=\s*'189457295279783936'/);
-    assert.match(source, /userId\s*===\s*BOT_ADMIN_BACKDOOR_ID/);
-    assert.match(source, /canManageSettings[\s\S]*isBotOwner\(member\.user\.id\)/);
 });

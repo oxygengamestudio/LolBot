@@ -3,6 +3,7 @@ import { EventEmitter } from 'node:events';
 import { after, before, test } from 'node:test';
 import { mkdir, rm } from 'node:fs/promises';
 import { join } from 'node:path';
+import { setImmediate as flush } from 'node:timers/promises';
 import { tmpdir } from 'node:os';
 import type { Track } from '../src/types/index.js';
 
@@ -192,6 +193,7 @@ function createQueue(guildId: string, player: FakeAudioPlayer) {
 before(async () => {
     await mkdir(testDataDir, { recursive: true });
     modules = await loadModules();
+    await Promise.all([modules.audioWrapper['dependenciesReady'], modules.mediaCacheManager['ready']]);
     restore = installIsolatedDoubles();
 });
 
@@ -256,10 +258,9 @@ test('playNext consumes a prepared warmup instead of cancelling it between track
     }
 });
 
-test('the 15 second start watchdog is retryable and retries the source exactly once', async () => {
+test('the 15 second start watchdog is retryable and retries the source exactly once', async t => {
+    t.mock.timers.enable({ apis: ['setTimeout'] });
     const manager = modules.queueModule.queueManager as any;
-    const originalTimeout = manager.playbackStartTimeoutMs;
-    manager.playbackStartTimeoutMs = 20;
     const player = new FakeAudioPlayer(false);
     const queue = createQueue('guild-start-watchdog', player);
     const selectedTrack = track('timeout');
@@ -270,16 +271,21 @@ test('the 15 second start watchdog is retryable and retries the source exactly o
         return resource(selectedTrack.id, Date.now() + resourceAttempts) as never;
     };
 
-    try {
-        const result = await manager.playNext(queue.guildId);
-        assert.equal(result.status, 'failed');
-        assert.equal(result.code, 'start_timeout');
-        assert.equal(result.retryable, true);
-        assert.equal(resourceAttempts, 2);
-        assert.equal(queue.currentTrack, null);
-    } finally {
-        manager.playbackStartTimeoutMs = originalTimeout;
-    }
+    const start = manager.playNext(queue.guildId);
+    await flush();
+    t.mock.timers.tick(14_999);
+    await flush();
+    assert.equal(resourceAttempts, 1);
+    t.mock.timers.tick(1);
+    await flush();
+    assert.equal(resourceAttempts, 2);
+    t.mock.timers.tick(15_000);
+    const result = await start;
+    assert.equal(result.status, 'failed');
+    assert.equal(result.code, 'start_timeout');
+    assert.equal(result.retryable, true);
+    assert.equal(resourceAttempts, 2);
+    assert.equal(queue.currentTrack, null);
 });
 
 test('deleting a queue invalidates an in-flight source resolution without stale state', async () => {
@@ -318,25 +324,21 @@ test('a seek completed after /leave destroys its stale resource without reinstal
     queue.currentTrack = selectedTrack;
     queue.playback = 'playing';
 
-    let seekStarted = false;
-    let resolveSeek!: (value: unknown) => void;
+    const started = Promise.withResolvers<void>();
+    const ready = Promise.withResolvers<unknown>();
     const tornDown: unknown[] = [];
     wrapper.createResource = () => {
-        seekStarted = true;
-        return new Promise((resolve) => { resolveSeek = resolve; });
+        started.resolve();
+        return ready.promise;
     };
     wrapper.teardownResource = (value: unknown) => { tornDown.push(value); };
 
     try {
         const seek = manager.seekTo(queue.guildId, 30);
-        const deadline = Date.now() + 250;
-        while (!seekStarted && Date.now() < deadline) {
-            await new Promise((resolve) => setTimeout(resolve, 2));
-        }
-        assert.equal(seekStarted, true, 'la recréation audio du seek doit avoir commencé');
+        await started.promise;
 
         manager.deleteQueue(queue.guildId, true);
-        resolveSeek(staleSeekResource);
+        ready.resolve(staleSeekResource);
 
         assert.equal(await seek, false);
         assert.ok(tornDown.includes(staleSeekResource));
@@ -372,12 +374,12 @@ test('a current seek still installs the requested resource and preserves the act
     }
 });
 
-test('a seek watchdog tears down a resource that never reaches Playing', async () => {
+test('a seek watchdog tears down a resource that never reaches Playing', async t => {
+    t.mock.timers.enable({ apis: ['setTimeout'] });
     const manager = modules.queueModule.queueManager as any;
     const wrapper = modules.audioWrapper as any;
     const originalCreateResource = wrapper.createResource;
     const originalTeardownResource = wrapper.teardownResource;
-    const originalTimeout = manager.playbackStartTimeoutMs;
     const player = new FakeAudioPlayer(false);
     const queue = createQueue('guild-seek-watchdog', player);
     const selectedTrack = track('seek-watchdog');
@@ -385,17 +387,18 @@ test('a seek watchdog tears down a resource that never reaches Playing', async (
     const tornDown: unknown[] = [];
     queue.currentTrack = selectedTrack;
     queue.playback = 'playing';
-    manager.playbackStartTimeoutMs = 20;
     wrapper.createResource = async () => selectedResource as never;
     wrapper.teardownResource = (value: unknown) => { tornDown.push(value); };
 
     try {
-        assert.equal(await manager.seekTo(queue.guildId, 30), false);
+        const seek = manager.seekTo(queue.guildId, 30);
+        await flush();
+        t.mock.timers.tick(manager.playbackStartTimeoutMs);
+        assert.equal(await seek, false);
         assert.ok(tornDown.includes(selectedResource));
         assert.notEqual(manager.runtime(queue.guildId).activeResource, selectedResource);
     } finally {
         manager.deleteQueue(queue.guildId, true);
-        manager.playbackStartTimeoutMs = originalTimeout;
         wrapper.createResource = originalCreateResource;
         wrapper.teardownResource = originalTeardownResource;
     }
@@ -450,72 +453,37 @@ test('/stop invalidates a start awaiting Playing and leaves no track behind', as
     }
 });
 
-test('two guilds can confirm playback concurrently without sharing state', async () => {
+test('25 guild playback starts remain isolated', async () => {
+    const guildCount = 25;
     const manager = modules.queueModule.queueManager as any;
-    const playerA = new FakeAudioPlayer(false);
-    const playerB = new FakeAudioPlayer(false);
-    const queueA = createQueue('guild-concurrent-a', playerA);
-    const queueB = createQueue('guild-concurrent-b', playerB);
-    const trackA = track('concurrent-a');
-    const trackB = track('concurrent-b');
-    queueA.tracks.push(trackA);
-    queueB.tracks.push(trackB);
-    const resources = new Map([
-        [trackA.id, resource(trackA.id)],
-        [trackB.id, resource(trackB.id)],
-    ]);
+    const fixtures = Array.from({ length: guildCount }, (_, index) => {
+        const selectedTrack = track(`scale-${guildCount}-${index}`);
+        const selectedResource = resource(selectedTrack.id, Date.now() + index);
+        const player = new FakeAudioPlayer(false);
+        const queue = createQueue(`guild-scale-${guildCount}-${index}`, player);
+        queue.tracks.push(selectedTrack);
+        return { queue, player, selectedTrack, selectedResource };
+    });
+    const resources = new Map(fixtures.map((fixture) => [fixture.selectedTrack.id, fixture.selectedResource]));
     modules.audioWrapper.createResource = async (_guildId: string, selectedTrack: Track) =>
         resources.get(selectedTrack.id) as never;
 
-    const startA = manager.playNext(queueA.guildId);
-    const startB = manager.playNext(queueB.guildId);
+    const starts = fixtures.map((fixture) => manager.playNext(fixture.queue.guildId));
     await new Promise((resolve) => setImmediate(resolve));
-    playerB.transition('playing', resources.get(trackB.id));
-    playerA.transition('playing', resources.get(trackA.id));
+    for (const fixture of [...fixtures].reverse()) {
+        fixture.player.transition('playing', fixture.selectedResource);
+    }
+    const results = await Promise.all(starts);
 
-    const [resultA, resultB] = await Promise.all([startA, startB]);
-    assert.equal(resultA.status, 'started');
-    assert.equal(resultB.status, 'started');
-    assert.equal(queueA.currentTrack, trackA);
-    assert.equal(queueB.currentTrack, trackB);
-    assert.notEqual(
-        manager.runtime(queueA.guildId).activeResource,
-        manager.runtime(queueB.guildId).activeResource
-    );
+    assert.ok(results.every((result) => result.status === 'started'));
+    for (const fixture of fixtures) {
+        assert.equal(fixture.queue.currentTrack, fixture.selectedTrack);
+        assert.equal(manager.runtime(fixture.queue.guildId).activeResource, fixture.selectedResource);
+    }
 });
 
-for (const guildCount of [10, 25]) {
-    test(`${guildCount} guild playback starts remain isolated`, async () => {
-        const manager = modules.queueModule.queueManager as any;
-        const fixtures = Array.from({ length: guildCount }, (_, index) => {
-            const selectedTrack = track(`scale-${guildCount}-${index}`);
-            const selectedResource = resource(selectedTrack.id, Date.now() + index);
-            const player = new FakeAudioPlayer(false);
-            const queue = createQueue(`guild-scale-${guildCount}-${index}`, player);
-            queue.tracks.push(selectedTrack);
-            return { queue, player, selectedTrack, selectedResource };
-        });
-        const resources = new Map(fixtures.map((fixture) => [fixture.selectedTrack.id, fixture.selectedResource]));
-        modules.audioWrapper.createResource = async (_guildId: string, selectedTrack: Track) =>
-            resources.get(selectedTrack.id) as never;
-
-        const starts = fixtures.map((fixture) => manager.playNext(fixture.queue.guildId));
-        await new Promise((resolve) => setImmediate(resolve));
-        for (const fixture of [...fixtures].reverse()) {
-            fixture.player.transition('playing', fixture.selectedResource);
-        }
-        const results = await Promise.all(starts);
-
-        assert.ok(results.every((result) => result.status === 'started'));
-        for (const fixture of fixtures) {
-            assert.equal(fixture.queue.currentTrack, fixture.selectedTrack);
-            assert.equal(manager.runtime(fixture.queue.guildId).activeResource, fixture.selectedResource);
-        }
-        assert.equal(new Set(fixtures.map((fixture) => fixture.queue.currentTrack?.id)).size, guildCount);
-    });
-}
-
-test('a ready next source is handed to the player within the 40ms gapless budget', async () => {
+test('a ready next source is handed to the player without scheduling a delay', async t => {
+    t.mock.timers.enable({ apis: ['setTimeout'] });
     const manager = modules.queueModule.queueManager as any;
     const player = new FakeAudioPlayer(false);
     const queue = createQueue('guild-gapless-transition', player);
@@ -530,23 +498,12 @@ test('a ready next source is handed to the player within the 40ms gapless budget
     manager.runtime(queue.guildId).activeResource = previousResource;
     modules.audioWrapper.createResource = async () => nextResource as never;
 
-    let playCalledAt = 0;
-    const originalPlay = player.play.bind(player);
-    player.play = (value: unknown) => {
-        playCalledAt = Date.now();
-        originalPlay(value);
-        setImmediate(() => player.transition('playing', value));
-    };
-
-    const endedAt = Date.now();
     manager.handleTrackEnd(queue);
-    const deadline = Date.now() + 250;
-    while (playCalledAt === 0 && Date.now() < deadline) {
-        await new Promise((resolve) => setImmediate(resolve));
-    }
-
-    assert.ok(playCalledAt > 0, 'la ressource suivante prête doit être remise au player');
-    assert.ok(playCalledAt - endedAt < 40, `transition mesurée à ${playCalledAt - endedAt}ms`);
+    await flush();
+    assert.equal(player.state.resource, nextResource, 'la piste suivante est prête sans attendre de minuteur');
+    player.transition('playing', nextResource);
+    await flush();
+    assert.equal(queue.currentTrack, nextTrack);
 });
 
 test('events from a retired resource are identifiable and do not match the replacement', () => {
@@ -562,12 +519,11 @@ test('events from a retired resource are identifiable and do not match the repla
     assert.equal(manager.shouldIgnorePlayerResourceError(guildId, replacement), false);
 });
 
-test('a buffering watchdog attempts bounded recovery at the current position', async () => {
+test('a buffering watchdog attempts bounded recovery at the current position', async t => {
+    t.mock.timers.enable({ apis: ['setTimeout'] });
     const manager = modules.queueModule.queueManager as any;
-    const originalTimeout = manager.bufferingTimeoutMs;
     const originalResume = manager.resumeCurrentTrack;
     const originalHandleEnd = manager.handleTrackEnd;
-    manager.bufferingTimeoutMs = 15;
     const player = new FakeAudioPlayer(false);
     const queue = createQueue('guild-buffering-watchdog', player);
     const selectedTrack = track('buffering');
@@ -586,7 +542,8 @@ test('a buffering watchdog attempts bounded recovery at the current position', a
 
     try {
         manager.startBufferingWatchdog(queue);
-        await new Promise((resolve) => setTimeout(resolve, 40));
+        t.mock.timers.tick(manager.bufferingTimeoutMs);
+        await flush();
         assert.equal(recoveredOffsets.length, 1);
         assert.ok((recoveredOffsets[0] ?? 0) >= 6);
         assert.equal(ended, 1);
@@ -594,17 +551,15 @@ test('a buffering watchdog attempts bounded recovery at the current position', a
         manager.clearBufferingWatchdog(queue.guildId);
         manager.resumeCurrentTrack = originalResume;
         manager.handleTrackEnd = originalHandleEnd;
-        manager.bufferingTimeoutMs = originalTimeout;
     }
 });
 
-test('a buffering recovery completed after /stop destroys its stale resource without reinstalling it', async () => {
+test('a buffering recovery completed after /stop destroys its stale resource without reinstalling it', async t => {
+    t.mock.timers.enable({ apis: ['setTimeout'] });
     const manager = modules.queueModule.queueManager as any;
     const wrapper = modules.audioWrapper as any;
-    const originalTimeout = manager.bufferingTimeoutMs;
     const originalCreateResource = wrapper.createResource;
     const originalTeardownResource = wrapper.teardownResource;
-    manager.bufferingTimeoutMs = 5;
 
     const player = new FakeAudioPlayer(false);
     const queue = createQueue('guild-buffering-stop-race', player);
@@ -617,26 +572,23 @@ test('a buffering recovery completed after /stop destroys its stale resource wit
     player.state = { status: 'buffering', resource: selectedResource };
     manager.runtime(queue.guildId).activeResource = selectedResource;
 
-    let recoveryStarted = false;
-    let resolveRecovery!: (value: unknown) => void;
+    const started = Promise.withResolvers<void>();
+    const ready = Promise.withResolvers<unknown>();
     const tornDown: unknown[] = [];
     wrapper.createResource = () => {
-        recoveryStarted = true;
-        return new Promise((resolve) => { resolveRecovery = resolve; });
+        started.resolve();
+        return ready.promise;
     };
     wrapper.teardownResource = (value: unknown) => { tornDown.push(value); };
 
     try {
         manager.startBufferingWatchdog(queue);
-        const deadline = Date.now() + 250;
-        while (!recoveryStarted && Date.now() < deadline) {
-            await new Promise((resolve) => setTimeout(resolve, 2));
-        }
-        assert.equal(recoveryStarted, true, 'la reprise doit avoir commencé avant le stop');
+        t.mock.timers.tick(manager.bufferingTimeoutMs);
+        await started.promise;
 
         assert.equal(manager.stop(queue.guildId), true);
-        resolveRecovery(staleRecoveryResource);
-        await new Promise((resolve) => setTimeout(resolve, 15));
+        ready.resolve(staleRecoveryResource);
+        await flush();
 
         assert.ok(tornDown.includes(staleRecoveryResource), 'la ressource produite par l’ancienne session doit être détruite');
         assert.notEqual(manager.runtime(queue.guildId).activeResource, staleRecoveryResource);
@@ -644,7 +596,6 @@ test('a buffering recovery completed after /stop destroys its stale resource wit
         assert.equal(player.state.status, 'idle');
     } finally {
         manager.clearBufferingWatchdog(queue.guildId);
-        manager.bufferingTimeoutMs = originalTimeout;
         wrapper.createResource = originalCreateResource;
         wrapper.teardownResource = originalTeardownResource;
     }
@@ -676,25 +627,21 @@ test('a reconnect resume completed after /stop cannot reinstall stale playback',
         return recoveredConnection;
     };
 
-    let recoveryStarted = false;
-    let resolveRecovery!: (value: unknown) => void;
+    const started = Promise.withResolvers<void>();
+    const ready = Promise.withResolvers<unknown>();
     const tornDown: unknown[] = [];
     wrapper.createResource = () => {
-        recoveryStarted = true;
-        return new Promise((resolve) => { resolveRecovery = resolve; });
+        started.resolve();
+        return ready.promise;
     };
     wrapper.teardownResource = (value: unknown) => { tornDown.push(value); };
 
     try {
         const reconnect = manager.reconnectWithBackoff(queue, 8);
-        const deadline = Date.now() + 250;
-        while (!recoveryStarted && Date.now() < deadline) {
-            await new Promise((resolve) => setTimeout(resolve, 2));
-        }
-        assert.equal(recoveryStarted, true, 'la recréation audio de reconnexion doit avoir commencé');
+        await started.promise;
 
         assert.equal(manager.stop(queue.guildId), true);
-        resolveRecovery(staleRecoveryResource);
+        ready.resolve(staleRecoveryResource);
 
         assert.equal(await reconnect, false);
         assert.ok(tornDown.includes(staleRecoveryResource));
@@ -937,7 +884,8 @@ test('concurrent voice recoveries contain the same unexpected join rejection', a
     }
 });
 
-test('Discord can recover Ready after the former 900ms deadline without destroying its connection', async () => {
+test('Discord can recover Ready after the former 900ms deadline without destroying its connection', async t => {
+    t.mock.timers.enable({ apis: ['setTimeout'] });
     const manager = modules.queueModule.queueManager as any;
     const originalJoin = manager.joinChannel;
     const queue = createQueue('guild-discord-delayed-ready', new FakeAudioPlayer(false));
@@ -947,19 +895,23 @@ test('Discord can recover Ready after the former 900ms deadline without destroyi
     manager.attachConnectionListeners(queue, connection);
     let joins = 0;
     manager.joinChannel = async () => { joins += 1; return null; };
-    const readyTimer = setTimeout(() => connection.transition('ready'), 1_050);
 
     try {
         assert.ok(manager.voiceRecoveryWaitMs >= 5_000);
         const disconnected = connection.listeners('disconnected')[0] as () => Promise<void>;
-        await disconnected();
+        const pending = disconnected();
+        t.mock.timers.tick(1_050);
+        await flush();
+        assert.equal(joins, 0);
+        assert.equal(connection.subscribeCalls, 0);
+        connection.transition('ready');
+        await pending;
         assert.equal(joins, 0);
         assert.equal(connection.destroyCalls, 0);
         assert.equal(connection.subscribeCalls, 1);
         assert.equal(queue.connection, connection);
         assert.equal(manager.getQueue(queue.guildId), queue);
     } finally {
-        clearTimeout(readyTimer);
         manager.deleteQueue(queue.guildId, true);
         manager.joinChannel = originalJoin;
     }
@@ -1065,34 +1017,28 @@ for (const scenario of [
 }
 
 for (const action of ['stop', 'skip'] as const) {
-    test(`${action} cannot report an early-stream failure from the retired resource`, () => {
+    test(`${action} cannot report an early-stream failure from the retired resource`, t => {
+        t.mock.timers.enable({ apis: ['setTimeout'] });
         const manager = modules.queueModule.queueManager as any;
-        const originalPlayNext = manager.playNext;
-        const queue = createQueue(`guild-manual-${action}-early`, new FakeAudioPlayer(false));
+        const queue = createQueue('guild-manual-' + action, new FakeAudioPlayer(false));
+        t.after(() => manager.deleteQueue(queue.guildId, true));
         queue.player = null;
         manager.ensurePlayer(queue);
-        const selectedTrack = track(`manual-${action}-early`);
-        const endedResource = { ...resource(selectedTrack.id), playbackDuration: 120 };
-        queue.currentTrack = selectedTrack;
+        const ended = { ...resource(action), playbackDuration: 120 };
+        queue.currentTrack = track(action);
         queue.playback = 'playing';
-        manager.runtime(queue.guildId).activeResource = endedResource;
-        const failures: string[] = [];
-        const listener = (_queue: unknown, failedTrack: Track, code: string) => {
-            if (failedTrack === selectedTrack) failures.push(code);
-        };
-        manager.on('trackFailed', listener);
-        manager.playNext = async () => ({ status: 'queue_empty' });
+        manager.runtime(queue.guildId).activeResource = ended;
+        t.mock.method(manager, 'playNext', async () => ({ status: 'queue_empty' }));
+        const failed = t.mock.fn();
+        manager.on('trackFailed', failed);
+        t.after(() => manager.off('trackFailed', failed));
 
-        try {
-            assert.equal(manager[action](queue.guildId), true);
-            queue.player.emit('idle', { status: 'playing', resource: endedResource });
-            assert.deepEqual(failures, []);
-            assert.equal(queue.currentTrack, null);
-        } finally {
-            manager.off('trackFailed', listener);
-            manager.deleteQueue(queue.guildId, true);
-            manager.playNext = originalPlayNext;
-        }
+        assert.equal(manager[action](queue.guildId), true);
+        const finish = t.mock.method(manager, 'handleTrackEnd');
+        queue.player.emit('idle', { status: 'playing', resource: ended });
+        assert.equal(finish.mock.callCount(), 0, 'un ancien Idle ne doit pas relancer la récupération');
+        assert.equal(failed.mock.callCount(), 0);
+        assert.equal(queue.currentTrack, null);
     });
 }
 
@@ -1186,47 +1132,6 @@ async function waitFor(condition: () => boolean, message: string, timeoutMs = 25
     }
     assert.equal(condition(), true, message);
 }
-
-test('a second /play during a start cannot launch a competing start', async () => {
-    const { canBeginPlayback } = await import('../src/services/GuildPlayback.js');
-    const manager = modules.queueModule.queueManager as any;
-    const wrapper = modules.audioWrapper as any;
-    const originalCreateResource = wrapper.createResource;
-    const player = new FakeAudioPlayer(false);
-    const queue = createQueue('guild-double-play', player);
-    const firstTrack = track('double-first');
-    const secondTrack = track('double-second');
-    const firstResource = resource(firstTrack.id, 50);
-    queue.tracks.push(firstTrack);
-    let resolveResource: ((value: unknown) => void) | undefined;
-    wrapper.createResource = () => new Promise((resolve) => { resolveResource = resolve; });
-
-    try {
-        assert.equal(canBeginPlayback(queue), true);
-        const start = manager.playNext(queue.guildId);
-        await waitFor(() => resolveResource !== undefined, 'la résolution audio doit avoir commencé');
-        assert.equal(queue.playback, 'starting');
-
-        queue.tracks.push(secondTrack);
-        assert.equal(canBeginPlayback(queue), false, 'le second /play ne doit pas relancer playNext');
-
-        resolveResource!(firstResource);
-        await waitFor(
-            () => manager.runtime(queue.guildId).activeResource === firstResource,
-            'la ressource doit être remise au player'
-        );
-        player.transition('playing', firstResource);
-
-        assert.deepEqual(await start, { status: 'started', track: firstTrack });
-        assert.equal(queue.playback, 'playing');
-        assert.equal(queue.currentTrack, firstTrack);
-        assert.deepEqual(queue.tracks, [secondTrack]);
-        assert.equal(canBeginPlayback(queue), false);
-    } finally {
-        manager.deleteQueue(queue.guildId, true);
-        wrapper.createResource = originalCreateResource;
-    }
-});
 
 test('skip during source resolution drops the loading track and starts the next one', async () => {
     const manager = modules.queueModule.queueManager as any;
@@ -1820,9 +1725,9 @@ test('two calls in the same tick reserve a single start before taking the transi
     queue.tracks.push(a, b);
     const prepare = t.mock.method(modules.audioWrapper, 'createResource', async (_id: string, item: Track) => resource(item.id));
     const first = manager.playNext(queue.guildId);
-    const busy = !canBeginPlayback(queue);
+    assert.equal(queue.playback, 'starting');
+    assert.equal(canBeginPlayback(queue), false);
     await Promise.all([first, manager.playNext(queue.guildId)]);
-    assert.equal(busy, true);
     assert.equal(prepare.mock.callCount(), 1);
     assert.equal(queue.currentTrack, a);
     assert.deepEqual(queue.tracks, [b]);

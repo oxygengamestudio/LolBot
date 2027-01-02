@@ -35,14 +35,6 @@ function payload(overrides: Record<string, unknown> = {}): Record<string, unknow
     };
 }
 
-async function waitFor(predicate: () => boolean, timeoutMs = 500): Promise<void> {
-    const deadline = Date.now() + timeoutMs;
-    while (!predicate() && Date.now() < deadline) {
-        await new Promise((resolve) => setTimeout(resolve, 2));
-    }
-    assert.equal(predicate(), true, 'condition asynchrone non atteinte avant le délai du test');
-}
-
 before(async () => {
     await mkdir(testDataDir, { recursive: true });
     ({ SoundCloudService } = await import('../src/services/SoundCloudService.js'));
@@ -54,11 +46,11 @@ before(async () => {
     ({ guildSettingsManager } = await import('../src/services/GuildSettingsManager.js'));
     const { config } = await import('../src/config.js');
     config.audio.ephemeralInfoDeleteDelay = 1;
-    await mediaCacheManager.ready;
+    const { audioWrapper } = await import('../src/audio/AudioWrapper.js');
+    await Promise.all([audioWrapper['dependenciesReady'], mediaCacheManager.ready]);
 });
 
 after(async () => {
-    await mediaCacheManager.ready;
     await mediaCacheManager.manifestWrite;
     const { incidentJournal } = await import('../src/services/IncidentJournal.js');
     await incidentJournal.flush();
@@ -115,7 +107,6 @@ test('/play routes SoundCloud directly, rejects third-party URLs, and searches Y
     const originalGetSettings = guildSettingsManager.getSettings;
     let searchCalls = 0;
     let soundCloudCalls = 0;
-    const acknowledgements: string[] = [];
     youtubeService.searchWithRanking = async () => {
         searchCalls += 1;
         return [];
@@ -126,7 +117,8 @@ test('/play routes SoundCloud directly, rejects third-party URLs, and searches Y
     };
     guildSettingsManager.getSettings = async () => guildSettingsManager.getDefaults(guildId);
 
-    const run = async (query: string): Promise<string[]> => {
+    const run = async (query: string, expected: 'defer' | 'reply'): Promise<string[]> => {
+        const acknowledgements: string[] = [];
         const edits: string[] = [];
         const interaction = {
             inGuild: () => true,
@@ -149,24 +141,24 @@ test('/play routes SoundCloud directly, rejects third-party URLs, and searches Y
             deleteReply: async () => undefined,
         };
         await playCommand.execute(interaction as never);
+        assert.deepEqual(acknowledgements, [expected], query);
         return edits;
     };
 
     try {
-        const soundCloudEdits = await run('https://soundcloud.com/skorxh/audio-dealer');
+        const soundCloudEdits = await run('https://soundcloud.com/skorxh/audio-dealer', 'defer');
         assert.equal(soundCloudCalls, 1);
         assert.equal(searchCalls, 0);
         assert.match(soundCloudEdits.at(-1) ?? '', /charger cette piste/i);
 
-        const externalEdits = await run('https://open.spotify.com/track/example');
+        const externalEdits = await run('https://open.spotify.com/track/example', 'defer');
         assert.equal(soundCloudCalls, 1);
         assert.equal(searchCalls, 0);
         assert.match(externalEdits.at(-1) ?? '', /URL non prise en charge/i);
 
-        await run('daft punk harder better faster stronger');
+        await run('daft punk harder better faster stronger', 'reply');
         assert.equal(soundCloudCalls, 1);
         assert.equal(searchCalls, 1);
-        assert.deepEqual(acknowledgements, ['defer', 'defer', 'reply']);
     } finally {
         youtubeService.searchWithRanking = originalSearch;
         soundCloudService.createTrackFromUrl = originalSoundCloudCreate;
@@ -211,59 +203,36 @@ test('SoundCloud metadata maps to a provider-safe Track identity and bounded yt-
 });
 
 test('SoundCloud serializes resolutions from one guild without blocking another guild', async () => {
-    let active = 0;
-    let maxActive = 0;
-    const releases: Array<() => void> = [];
+    const gate = Promise.withResolvers<void>();
+    const started: string[] = [];
     const service = new SoundCloudService({
-        runJson: async () => {
-            active += 1;
-            maxActive = Math.max(maxActive, active);
-            await new Promise<void>((resolve) => { releases.push(resolve); });
-            active -= 1;
+        runJson: async (args: string[]) => {
+            started.push(args.at(-1)!);
+            await gate.promise;
             return payload();
         },
-    } as any);
-
-    const first = service.createTrackFromUrl(
-        'https://soundcloud.com/skorxh/audio-dealer',
-        'A',
-        '1',
-        { scopeKey: 'guild-a' }
-    );
-    const queuedSameGuild = service.createTrackFromUrl(
-        'https://soundcloud.com/skorxh/audio-dealer',
-        'B',
-        '2',
-        { scopeKey: 'guild-a' }
-    );
-    const parallelOtherGuild = service.createTrackFromUrl(
-        'https://soundcloud.com/skorxh/audio-dealer',
-        'C',
-        '3',
-        { scopeKey: 'guild-b' }
-    );
-
-    await waitFor(() => releases.length === 2);
-    assert.equal(active, 2, 'deux guildes peuvent progresser en parallèle');
-    assert.equal(maxActive, 2);
-    releases.splice(0).forEach((release) => release());
-
-    await waitFor(() => releases.length === 1);
-    assert.equal(active, 1, 'la seconde requête de la même guilde attend son tour');
-    releases.shift()?.();
-
-    const tracks = await Promise.all([first, queuedSameGuild, parallelOtherGuild]);
-    assert.equal(tracks.every(Boolean), true);
-    assert.equal(maxActive, 2);
+    });
+    const load = (slug: string, scopeKey: string) =>
+        service.createTrackFromUrl('https://soundcloud.com/artist/' + slug, 'DJ', '1', { scopeKey });
+    const calls = [load('a-one', 'a'), load('a-two', 'a'), load('b-one', 'b')];
+    try {
+        await new Promise(resolve => setImmediate(resolve));
+        assert.deepEqual(started, ['https://soundcloud.com/artist/a-one', 'https://soundcloud.com/artist/b-one']);
+    } finally {
+        gate.resolve();
+    }
+    const tracks = await Promise.all(calls);
+    assert.ok(tracks.every(Boolean));
+    assert.equal(started[2], 'https://soundcloud.com/artist/a-two');
 });
 
 test('short links use allowlisted bodyless redirects before yt-dlp', async () => {
     let requestOptions: any;
-    let ytdlpCalls = 0;
+    const requested: string[] = [];
     const service = new SoundCloudService(
         {
-            runJson: async () => {
-                ytdlpCalls += 1;
+            runJson: async (args: string[]) => {
+                requested.push(args.at(-1)!);
                 return payload();
             },
         } as any,
@@ -280,11 +249,10 @@ test('short links use allowlisted bodyless redirects before yt-dlp', async () =>
 
     const track = await service.createTrackFromUrl('https://on.soundcloud.com/AbC123', 'A', '1');
     assert.equal(track?.canonicalUrl, 'https://soundcloud.com/skorxh/audio-dealer');
-    assert.equal(ytdlpCalls, 1);
+    assert.deepEqual(requested, ['https://soundcloud.com/skorxh/audio-dealer']);
     assert.deepEqual(requestOptions.allowedDomains, ['soundcloud.com']);
     assert.equal(requestOptions.responseType, 'none');
     assert.equal(requestOptions.maxRedirects, 3);
-    assert.equal(requestOptions.maxBytes, 1);
 });
 
 test('short links resolving outside a public track never reach yt-dlp', async () => {

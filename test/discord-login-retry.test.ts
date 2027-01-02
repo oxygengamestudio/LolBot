@@ -1,8 +1,6 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import {
-    DISCORD_LOGIN_RETRY_POLICY,
-    discordLoginRetryDelayMs,
     isRetryableDiscordLoginError,
     loginDiscordWithRetry,
 } from '../src/utils/discordLogin.js';
@@ -19,17 +17,14 @@ test('Discord login retries a transient DNS failure and eventually succeeds', as
         }
         return 'discord-token-redacted';
     }, {
-        maxAttempts: 4,
-        baseDelayMs: 10,
-        maxDelayMs: 100,
-        jitterRatio: 0,
+        random: () => 0,
         sleep: async (delayMs) => { delays.push(delayMs); },
         onRetry: (event) => { retryCodes.push(event.code); },
     });
 
     assert.equal(result, 'discord-token-redacted');
     assert.equal(attempts, 3);
-    assert.deepEqual(delays, [10, 20]);
+    assert.deepEqual(delays, [2_000, 4_000]);
     assert.deepEqual(retryCodes, ['EAI_AGAIN', 'EAI_AGAIN']);
 });
 
@@ -55,11 +50,12 @@ test('nested network errors and retryable HTTP failures are recognized', () => {
     assert.equal(isRetryableDiscordLoginError({ status: 401, code: 'TokenInvalid' }), false);
 });
 
-test('the default retry window keeps the first process alive for at least two minutes', () => {
-    let minimumRetryWindowMs = 0;
-    for (let failedAttempt = 1; failedAttempt < DISCORD_LOGIN_RETRY_POLICY.maxAttempts; failedAttempt += 1) {
-        minimumRetryWindowMs += discordLoginRetryDelayMs(failedAttempt, { random: () => 0 });
-    }
-
-    assert.equal(minimumRetryWindowMs, 120_000);
+test('the default retry window keeps the first process alive for at least two minutes', async () => {
+    const offline = Object.assign(new Error('offline'), { code: 'ECONNRESET' });
+    let elapsed = 0;
+    await assert.rejects(loginDiscordWithRetry(async () => { throw offline; }, {
+        random: () => 0,
+        sleep: async ms => { elapsed += ms; },
+    }), offline);
+    assert.ok(elapsed >= 120_000);
 });

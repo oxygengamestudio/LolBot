@@ -100,6 +100,7 @@ test('one INFO line per four samples retains independent peaks and resets minute
     assert.equal(next.totals.sourceRetries, 1);
     assert.equal(next.totals.playbackRetries, 1);
     assert.equal(next.totals.reconnectAttempts, 1);
+    assert.deepEqual(Object.keys(next.latency).sort(), Object.keys(first.latency).sort());
     for (const stage of Object.values(next.latency)) assert.deepEqual(stage, { samples: 0, p95Ms: null });
     assert.equal(metrics.getSnapshot().startLatencyP95Ms, 345);
 
@@ -172,12 +173,15 @@ test('/stats presents all five stages in French and English within Discord embed
         const fields = embed.toJSON().fields!;
         assert.ok(embed.length <= 6000 && fields.length <= 25);
         assert.ok(fields.every(f => f.value.length <= 1024 && f.name.length <= 256));
+        const fr = locale === 'fr';
         const latency = fields.find(f => f.name.includes('p95'))!.value;
-        assert.match(latency, /(?:Recherche|Search): 0 ms \(n=1\)/);
-        assert.match(latency, /(?:Préparation de la ressource|Resource preparation): 98 ms \(n=1\)/);
-        assert.ok(latency.includes(locale === 'fr' ? 'Connexion vocale: aucune mesure (n=0)' : 'Voice connection: no samples (n=0)'));
-        assert.match(latency, /(?:Démarrage interne|Internal start): 123 ms \(n=1\)/);
-        assert.match(latency, /\/play.*234 ms \(n=1\)/);
-        assert.match(fields.find(f => f.name === 'Runtime')!.value, /(?:Lectures actives|Active playbacks): 2/);
+        assert.deepEqual(latency.split('\n'), [
+            (fr ? 'Recherche' : 'Search') + ': 0 ms (n=1)',
+            (fr ? 'Préparation de la ressource' : 'Resource preparation') + ': 98 ms (n=1)',
+            fr ? 'Connexion vocale: aucune mesure (n=0)' : 'Voice connection: no samples (n=0)',
+            (fr ? 'Démarrage interne' : 'Internal start') + ': 123 ms (n=1)',
+            (fr ? '/play complet (lecture immédiate)' : 'End-to-end /play (immediate playback)') + ': 234 ms (n=1)',
+        ]);
+        assert.ok(fields.find(f => f.name === 'Runtime')!.value.includes(fr ? 'Lectures actives: 2' : 'Active playbacks: 2'));
     }
 });

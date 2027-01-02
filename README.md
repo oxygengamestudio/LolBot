@@ -83,6 +83,16 @@ Optional slash command registration:
 npm run register
 ```
 
+## Running the quality checks
+
+Use Node 24 and run `npm test` or `npm run test:coverage`. The test runner supplies fake credentials, isolates temporary files and excludes installed media tools from its search path. Run `npm run test:audio` separately to exercise real FFmpeg and Opus.
+
+The **Shared quality gate** workflow runs the dependency audit, native Opus check, checked TypeScript build, coverage and CodeQL. Manually running this workflow does not publish an image or restart a bot.
+
+An operator can reserve a disposable Linux worker for a trusted revision. The external launcher temporarily sets `LOLBOT_JIT_TARGET` to the event name and the full head SHA separated by a colon. It checks the workflow, owner and revision before provisioning a runner labelled `lolbot-<run_id>-1` for exactly one job. For pull requests it also checks the merge parents and tree. The worker verifies its assigned run before checkout. Keep the launcher and credentials outside this public repository.
+
+Without a reservation, on retries and for forks, the quality job runs on GitHub-hosted Linux. If provisioning fails, clear the matching reservation and re-run the job on GitHub. CodeQL and deployment jobs stay on GitHub-hosted runners.
+
 ## GitHub Deployment
 
 The deployment split is branch-based:

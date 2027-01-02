@@ -66,24 +66,29 @@ test('yt-dlp runner terminates producers beyond the stdout ceiling', async () =>
     );
 });
 
-test('an aborted waiter never starts after the four-process global limit is occupied', async () => {
+test('an aborted waiter never starts after the four-process global limit is occupied', async t => {
     const runner = new YtdlpRunner();
-    config.audio.ytDlpTimeoutMs = 2_000;
-    const activeControllers = Array.from({ length: 4 }, () => new AbortController());
-    const active = activeControllers.map((controller) =>
-        runner.runText(['-e', 'setInterval(() => {}, 1000)'], controller.signal).catch((error) => error)
+    config.audio.ytDlpTimeoutMs = 5_000;
+    const launches = t.mock.method(runner as any, 'runTextWithPermit');
+    const active = new AbortController();
+    const processes = Array.from({ length: 4 }, () => assert.rejects(
+        runner.runText(['-e', 'setInterval(() => {}, 1000)'], active.signal),
+        { name: 'AbortError' }
+    ));
+    const controller = new AbortController();
+    const waiting = assert.rejects(
+        runner.runText(['-e', 'process.stdout.write("should-not-run")'], controller.signal),
+        { name: 'AbortError' }
     );
-    await new Promise((resolve) => setTimeout(resolve, 50));
-
-    const waitingController = new AbortController();
-    const waiting = runner.runText(
-        ['-e', 'process.stdout.write("should-not-run")'],
-        waitingController.signal
-    );
-    waitingController.abort();
-    await assert.rejects(waiting, (error: any) => error?.name === 'AbortError');
-
-    activeControllers.forEach((controller) => controller.abort());
-    const activeResults = await Promise.all(active);
-    assert.equal(activeResults.every((error) => error?.name === 'AbortError'), true);
+    const next = runner.runText(['-e', 'process.stdout.write("resumed")']);
+    try {
+        await new Promise(resolve => setImmediate(resolve));
+        assert.equal(launches.mock.callCount(), 4);
+    } finally {
+        controller.abort();
+        active.abort();
+        await Promise.all([...processes, waiting]);
+    }
+    assert.equal(await next, 'resumed');
+    assert.equal(launches.mock.callCount(), 5);
 });

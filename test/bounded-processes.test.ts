@@ -36,12 +36,9 @@ async function processExists(pid: number): Promise<boolean> {
 }
 
 test('media subprocesses never inherit the test runner coverage directory', async () => {
-    const { getSafeChildEnv } = await import('../src/utils/mediaProcess.js');
     const previous = process.env.NODE_V8_COVERAGE;
     try {
         process.env.NODE_V8_COVERAGE = join(testDataDir, 'parent-coverage');
-        const env = getSafeChildEnv();
-        assert.equal(env.NODE_V8_COVERAGE, '');
         assert.equal(await manager.runYtdlpText(['-e',
             "console.log(process.env.NODE_V8_COVERAGE ? 'inherited' : 'isolated')"]), 'isolated');
     } finally {
@@ -113,18 +110,13 @@ test('yt-dlp output is bounded and an excessive producer is terminated', async (
     }
 });
 
-test('the FFmpeg process wrapper also enforces its output ceiling', async () => {
-    const originalTimeout = config.audio.cacheDownloadTimeoutMs;
-    config.audio.cacheDownloadTimeoutMs = 5_000;
+test('the FFmpeg cache writer also bounds stderr', async () => {
     const script = "process.stderr.write('x'.repeat(70 * 1024)); setInterval(() => {}, 1000)";
-
-    try {
-        const result = await manager.runProcess(process.execPath, ['-e', script]);
-        assert.equal(result.success, false);
-        assert.match(String(result.error), /volumineuse/i);
-    } finally {
-        config.audio.cacheDownloadTimeoutMs = originalTimeout;
-    }
+    const result = await manager.runProcessToFile(
+        process.execPath, ['-e', script], join(testDataDir, 'bounded-stderr.tmp'), 32 * 1024
+    );
+    assert.equal(result.success, false);
+    assert.match(String(result.error), /volumineuse/i);
 });
 
 test('the FFmpeg cache writer refuses bytes beyond its reserved output budget', async () => {

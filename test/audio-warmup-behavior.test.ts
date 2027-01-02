@@ -3,7 +3,9 @@ import { after, before, test } from 'node:test';
 import { chmod, mkdir, rm, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { tmpdir } from 'node:os';
-import { EventEmitter } from 'node:events';
+import childProcess from 'node:child_process';
+import { EventEmitter, once } from 'node:events';
+import { syncBuiltinESMExports } from 'node:module';
 import { PassThrough } from 'node:stream';
 import type { Track } from '../src/types/index.js';
 
@@ -45,6 +47,9 @@ async function waitFor(predicate: () => boolean, timeoutMs = 1_000): Promise<voi
 before(async () => {
     await mkdir(testDataDir, { recursive: true });
     ({ audioWrapper: wrapper } = await import('../src/audio/AudioWrapper.js'));
+    // The constructor reads ytdlpPath after the FFmpeg probe. Finish both before replacing it.
+    const { mediaCacheManager } = await import('../src/audio/MediaCacheManager.js');
+    await Promise.all([wrapper.dependenciesReady, mediaCacheManager['ready']]);
     originalFetch = wrapper.fetchDirectStreamUrl;
 });
 
@@ -81,45 +86,30 @@ test('warmups are globally bounded and stale guild work is cancelled before publ
     while (releases.length > 0) releases.shift()?.();
     await Promise.all(globalWarmups);
 
-    let firstAborted = false;
-    let firstClosed = false;
-    wrapper.fetchDirectStreamUrl = async (_guildId: string, url: string, _cookies: boolean, _timeout: number, signal: AbortSignal) => {
+    const started = Promise.withResolvers<AbortSignal>();
+    const closed = Promise.withResolvers<void>();
+    let replacementStarted = false;
+    wrapper.fetchDirectStreamUrl = async (_guild: string, url: string, _cookies: boolean, _timeout: number, signal: AbortSignal) => {
         if (url.includes('old')) {
-            await new Promise<void>((resolve) => {
-                signal.addEventListener('abort', () => {
-                    firstAborted = true;
-                    setTimeout(() => {
-                        firstClosed = true;
-                        resolve();
-                    }, 40);
-                }, { once: true });
-            });
-            return { url: `${url}&stale=1`, ytdlpErrors: '' };
+            started.resolve(signal);
+            await closed.promise;
+        } else {
+            replacementStarted = true;
         }
-        assert.equal(firstClosed, true, 'le warmup précédent est fermé avant le suivant de la guilde');
-        return { url: `${url}&direct=1`, ytdlpErrors: '' };
+        return { url: url + '&direct=1', ytdlpErrors: '' };
     };
 
     const oldWarmup = wrapper.warmTrack('guild-race', track('old'));
-    await waitFor(() => (wrapper.warmupInFlight as Map<string, unknown>).has('guild-race:old'));
+    const signal = await started.promise;
     const newWarmup = wrapper.warmTrack('guild-race', track('new'));
+    await new Promise(resolve => setImmediate(resolve));
+    assert.equal(signal.aborted, true);
+    assert.equal(replacementStarted, false, 'attendre la fermeture avant de reprendre le créneau');
+    closed.resolve();
     await Promise.all([oldWarmup, newWarmup]);
-
-    assert.equal(firstAborted, true);
-    assert.equal(wrapper.isTrackWarm('guild-race', 'old'), false, 'le résultat obsolète ne doit jamais être publié');
+    assert.equal(wrapper.isTrackWarm('guild-race', 'old'), false);
     assert.equal(wrapper.isTrackWarm('guild-race', 'new'), true);
-
-    wrapper.fetchDirectStreamUrl = async (_guildId: string, _url: string, _cookies: boolean, _timeout: number, signal: AbortSignal) => {
-        await new Promise<void>((resolve) => signal.addEventListener('abort', () => setTimeout(resolve, 40), { once: true }));
-        return { url: 'https://example.invalid/stale', ytdlpErrors: '' };
-    };
-    const cancelled = wrapper.warmTrack('guild-leave', track('leave'));
-    await waitFor(() => (wrapper.warmupInFlight as Map<string, unknown>).has('guild-leave:leave'));
-    const startedAt = Date.now();
-    await wrapper.cancelGuildWarmups('guild-leave');
-    assert.ok(Date.now() - startedAt >= 30, 'l’annulation attend la fermeture de l’opération active');
-    await cancelled;
-    assert.equal(wrapper.isTrackWarm('guild-leave', 'leave'), false);
+    assert.equal(wrapper.cache.get('guild-race:new')?.streamUrl, track('new').url + '&direct=1');
 });
 
 test('an immediate retry of a cancelled warmup for the same track starts once and publishes fresh data', async (t) => {
@@ -142,10 +132,13 @@ test('an immediate retry of a cancelled warmup for the same track starts once an
 
     const old = wrapper.warmTrack(guildId, song);
     await started.promise;
-    const cancel = wrapper.cancelGuildWarmups(guildId);
+    let cancelled = false;
+    const cancel = wrapper.cancelGuildWarmups(guildId).then(() => { cancelled = true; });
     const retry = wrapper.warmTrack(guildId, song);
     const duplicate = wrapper.warmTrack(guildId, song);
+    await new Promise(resolve => setImmediate(resolve));
     assert.equal(signals[0].aborted, true);
+    assert.equal(cancelled, false, 'l’annulation attend la fermeture de l’opération active');
     closed.resolve();
     await Promise.all([old, cancel, retry, duplicate]);
 
@@ -178,7 +171,7 @@ test('a queued replacement can be cancelled while the previous warmup is closing
     assert.equal(wrapper.activeWarmupSlots, 0);
 });
 
-test('SoundCloud direct streams are trusted only on sndcdn and never use SponsorBlock', () => {
+test('SoundCloud CDN links are recognized without running SponsorBlock', () => {
     const soundCloudTrack: Track = {
         ...track('soundcloud:2011421339'),
         provider: 'soundcloud',
@@ -210,14 +203,13 @@ test('direct media URLs are not published until a complete line or successful pr
 
     try {
         assert.equal(wrapper.findDirectStreamUrl('https://rr1.googlevideo.com/videoplayback?sig=part'), null);
-        assert.equal(wrapper.findDirectStreamUrl(`${expectedUrl}\r\n`), expectedUrl);
         assert.equal(wrapper.findDirectStreamUrl(expectedUrl, true), expectedUrl);
         assert.equal(wrapper.isLikelyDirectStreamUrl('https://googlevideo.com.evil.invalid/videoplayback'), false);
         assert.equal(wrapper.isLikelyDirectStreamUrl('https://evil-googlevideo.com/videoplayback'), false);
 
         const chunked = await resolveWithScript([
             "process.stdout.write('https://rr1.googlevideo.com/videoplayback?expire=123&sig=')",
-            "setTimeout(() => process.stdout.write('complete-signature\\n'), 50)",
+            "setTimeout(() => process.stdout.write('complete-signature\\r\\n'), 50)",
             'setTimeout(() => {}, 5_000)',
         ].join(';'));
         assert.equal(chunked.url, expectedUrl, 'a syntactically valid partial URL must not terminate yt-dlp');
@@ -278,7 +270,9 @@ test('media failure diagnostics classify errors without publishing signed URLs o
     assert.match(safeArgs, /url redacted/);
 });
 
-test('direct FFmpeg failure is visible without leaking its signed input URL', { skip: process.platform === 'win32' }, async () => {
+test('direct FFmpeg failure is visible without leaking its signed input URL', { skip: process.platform === 'win32', timeout: 10_000 }, async t => {
+    // These tests wait for a real child. Its startup time is not the audio readiness budget.
+    t.mock.timers.enable({ apis: ['setTimeout'] });
     const executablePath = join(testDataDir, 'failing-ffmpeg');
     const signedUrl = 'https://media.invalid/audio?sig=private-signature&token=private-token';
     await writeFile(executablePath, [
@@ -306,64 +300,58 @@ test('direct FFmpeg failure is visible without leaking its signed input URL', { 
     }
 });
 
-test('direct FFmpeg drains bounded stderr after audio EOF before classifying its exit', { skip: process.platform === 'win32' }, async () => {
-    const executablePath = join(testDataDir, 'late-error-ffmpeg');
-    await writeFile(executablePath, [
-        `#!${process.execPath}`,
-        'process.stdout.end(() => process.stdout.destroy())',
-        "setTimeout(() => { process.stderr.write('HTTP error 403 Forbidden\\n'); process.exitCode = 1; }, 25)",
-    ].join('\n'));
-    await chmod(executablePath, 0o700);
-    const { logger } = await import('../src/utils/Logger.js');
-    const originalPath = wrapper.ffmpegPath;
-    const originalWarn = logger.warn;
-    const warnings: unknown[] = [];
-    logger.warn = (_module: string, message: string, data?: unknown) => { warnings.push([message, data]); };
-    wrapper.ffmpegPath = executablePath;
-    try {
-        const startedAt = Date.now();
-        const created = await wrapper.createResourceWithDirectUrl('guild-late-error', track('late-error'), 'https://media.invalid/audio', 0);
-        assert.equal(created, null);
-        assert.ok(warnings.some((entry) => JSON.stringify(entry).includes('http_403')),
-            'audio EOF must not destroy stderr or kill the child before its final diagnostic');
-        assert.ok(Date.now() - startedAt < 2_500, 'waiting for the process remains bounded');
-    } finally {
-        wrapper.ffmpegPath = originalPath;
-        logger.warn = originalWarn;
-    }
-});
+for (const [fallback, status, title] of [
+    [false, 403, 'direct FFmpeg drains bounded stderr after audio EOF before classifying its exit'],
+    [true, 503, 'yt-dlp fallback also retains FFmpeg diagnostics delivered after audio EOF'],
+] as const) {
+    test(title, async t => {
+        const { logger } = await import('../src/utils/Logger.js');
+        const warn = t.mock.method(logger, 'warn', () => {});
+        const error = t.mock.method(logger, 'error', () => {});
+        const child = () => Object.assign(new EventEmitter(), {
+            stdin: new PassThrough(), stdout: new PassThrough(), stderr: new PassThrough(),
+            exitCode: null as number | null, signalCode: null, kill: t.mock.fn(() => true),
+        });
+        const producer = child();
+        const ffmpeg = child();
+        const spawned = Promise.withResolvers<void>();
+        const spawn = t.mock.method(childProcess, 'spawn', ((file: string) => {
+            if (file === wrapper.ytdlpPath) return producer;
+            assert.equal(file, wrapper.ffmpegPath);
+            spawned.resolve();
+            return ffmpeg;
+        }) as unknown as typeof childProcess.spawn);
+        syncBuiltinESMExports();
+        t.after(() => { spawn.mock.restore(); syncBuiltinESMExports(); });
 
-test('yt-dlp fallback also retains FFmpeg diagnostics delivered after audio EOF', { skip: process.platform === 'win32' }, async () => {
-    const executablePath = join(testDataDir, 'late-error-fallback-ffmpeg');
-    await writeFile(executablePath, [
-        `#!${process.execPath}`,
-        'process.stdout.end(() => process.stdout.destroy())',
-        "setTimeout(() => { process.stderr.write('HTTP error 503 Service Unavailable\\n'); process.exitCode = 1; }, 25)",
-    ].join('\n'));
-    await chmod(executablePath, 0o700);
-    const { logger } = await import('../src/utils/Logger.js');
-    const originalFfmpegPath = wrapper.ffmpegPath;
-    const originalYtdlpPath = wrapper.ytdlpPath;
-    const originalArgs = wrapper.getYtdlpExtraArgs;
-    const originalWarn = logger.warn;
-    const originalError = logger.error;
-    const diagnostics: unknown[] = [];
-    logger.warn = logger.error = (_module: string, message: string, data?: unknown) => { diagnostics.push([message, data]); };
-    wrapper.ffmpegPath = executablePath;
-    wrapper.ytdlpPath = process.execPath;
-    wrapper.getYtdlpExtraArgs = () => ['-e', "process.stdout.write('input')", '--'];
-    try {
-        const result = await wrapper.createResourceWithYtdlpArgs('guild-late-fallback', track('late-fallback'), false, 0, []);
-        assert.equal(result.resource, null);
-        await waitFor(() => diagnostics.some((entry) => JSON.stringify(entry).includes('http_503')));
-    } finally {
-        wrapper.ffmpegPath = originalFfmpegPath;
-        wrapper.ytdlpPath = originalYtdlpPath;
-        wrapper.getYtdlpExtraArgs = originalArgs;
-        logger.warn = originalWarn;
-        logger.error = originalError;
-    }
-});
+        // Control the order of the two pipes. A delay in a child cannot guarantee
+        // the parent has observed EOF before the diagnostic reaches stderr.
+        t.mock.timers.enable({ apis: ['setTimeout'] });
+        const pending = fallback
+            ? wrapper.createResourceWithYtdlpArgs('fallback', track('late'), false, 0, [])
+            : wrapper.createResourceWithDirectUrl('direct', track('late'), 'https://media.invalid/audio', 0);
+        await spawned.promise;
+        const eof = once(ffmpeg.stdout, 'end');
+        ffmpeg.stdout.end();
+        await eof;
+        t.mock.timers.tick(249);
+        assert.equal(ffmpeg.kill.mock.callCount(), 0);
+        assert.equal(ffmpeg.stderr.destroyed, false);
+
+        ffmpeg.stderr.end(`HTTP error ${status}\n`);
+        ffmpeg.exitCode = 1;
+        ffmpeg.emit('close', 1, null);
+        const result = await pending;
+        assert.equal(fallback ? result.resource : result, null);
+        const calls = [...warn.mock.calls, ...error.mock.calls];
+        assert.ok(calls.some(call => call.arguments[2]?.category === `http_${status}`));
+        if (fallback) {
+            t.mock.timers.tick(1);
+            assert.deepEqual(producer.kill.mock.calls[0]?.arguments, ['SIGTERM']);
+            producer.emit('close', null, 'SIGTERM');
+        }
+    });
+}
 
 test('readiness requires an actual encoded frame and allows FFmpeg to drain after yt-dlp succeeds', async () => {
     const empty = new PassThrough({ objectMode: true });
@@ -480,7 +468,9 @@ test('native explicit teardown consumes abort errors from the upstream response'
     }
 });
 
-test('an explicitly stopped FFmpeg is not reported as a failed media pipeline', { skip: process.platform === 'win32' }, async () => {
+test('an explicitly stopped FFmpeg is not reported as a failed media pipeline', { skip: process.platform === 'win32', timeout: 10_000 }, async t => {
+    // These tests wait for a real child. Its startup time is not the audio readiness budget.
+    t.mock.timers.enable({ apis: ['setTimeout'] });
     const executablePath = join(testDataDir, 'stoppable-ffmpeg');
     await writeFile(executablePath, [
         `#!${process.execPath}`,
@@ -497,7 +487,8 @@ test('an explicitly stopped FFmpeg is not reported as a failed media pipeline', 
     wrapper.ffmpegPath = executablePath;
     try {
         const created = await wrapper.createResourceWithDirectUrl('guild-stop', track('direct-stop'), 'https://media.invalid/audio', 0);
-        assert.ok(created);
+        assert.ok(created?.playStream.readableLength, 'le fils a installé SIGTERM avant sa première trame');
+        t.mock.timers.reset();
         created.metadata.teardown();
         await created.metadata.fullyClosed;
         assert.equal(created.metadata.processExitCode, 255);

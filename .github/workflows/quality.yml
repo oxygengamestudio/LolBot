@@ -18,25 +18,62 @@ concurrency:
 jobs:
   quality:
     name: Audit, typecheck, test, and build
-    runs-on: ubuntu-latest
+    # A one-shot runner is reserved externally for one trusted revision.
+    # Forks, retries and unreserved runs use the standard GitHub image.
+    runs-on: >-
+      ${{ github.repository == 'oxygengamestudio/LolBot' &&
+          github.actor == github.repository_owner && github.run_attempt == 1 &&
+          (github.event_name != 'pull_request' ||
+           github.event.pull_request.head.repo.full_name == github.repository) &&
+          vars.LOLBOT_JIT_TARGET == format('{0}:{1}', github.event_name, github.event.pull_request.head.sha || github.sha) &&
+          format('lolbot-{0}-{1}', github.run_id, github.run_attempt) || 'ubuntu-latest' }}
     timeout-minutes: 20
 
     steps:
       - name: Checkout
-        uses: actions/checkout@93cb6efe18208431cddfb8368fd83d5badbf9bfd # v5
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
 
       - name: Setup Node
-        uses: actions/setup-node@a0853c24544627f65ddf259abe73b1d18a591444 # v5
+        id: node
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: 24
           cache: npm
 
       - name: Install locked dependencies
-        # The next step performs the blocking audit on the same lockfile.
-        run: npm ci --no-audit
+        run: npm ci --no-audit --ignore-scripts
 
       - name: Audit all locked dependencies
         run: npm run audit:high
+
+      # Only reuse a native binding built for this exact lockfile, Node and libc.
+      # The one-shot Linux worker can mount a trusted read-only copy.
+      - name: Select native Opus binding
+        id: opus
+        run: |
+          libc=$(node -p "process.report.getReport().header.glibcVersionRuntime")
+          key="opus-v1-$RUNNER_OS-$RUNNER_ARCH-${{ steps.node.outputs.node-version }}-$libc-${{ hashFiles('package-lock.json') }}"
+          echo "key=$key" >> "$GITHUB_OUTPUT"
+          if [[ -n "${LOLBOT_OPUS_CACHE:-}" && -d "$LOLBOT_OPUS_CACHE/$key" ]]; then
+            cp -R "$LOLBOT_OPUS_CACHE/$key" node_modules/@discordjs/opus/prebuild
+            echo "local=true" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Cache the native Opus binding
+        if: steps.opus.outputs.local != 'true'
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: node_modules/@discordjs/opus/prebuild
+          key: ${{ steps.opus.outputs.key }}
+
+      - name: Run install scripts and verify native Opus
+        env:
+          MAKEFLAGS: -j2
+        run: |
+          npm rebuild
+          node -e "require('@discordjs/opus')"
 
       - name: Typecheck and build
         run: npm run build -- --noEmitOnError --project tsconfig.json
@@ -54,14 +91,19 @@ jobs:
 
     steps:
       - name: Checkout
-        uses: actions/checkout@93cb6efe18208431cddfb8368fd83d5badbf9bfd # v5
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
 
       - name: Initialize CodeQL
-        uses: github/codeql-action/init@b7351df727350dca84cb9d725d57dcf5bc82ba26 # v3
+        # Short-lived setup processes only. Leave the query evaluator fully optimized.
+        env:
+          JAVA_TOOL_OPTIONS: -XX:TieredStopAtLevel=1
+        uses: github/codeql-action/init@536ab0cf61cdc964bbc218ac93b5274e7c297b2c # v4.39.7
         with:
           languages: javascript-typescript
 
       - name: Analyze
-        uses: github/codeql-action/analyze@b7351df727350dca84cb9d725d57dcf5bc82ba26 # v3
+        uses: github/codeql-action/analyze@536ab0cf61cdc964bbc218ac93b5274e7c297b2c # v4.39.7
         with:
           category: /language:javascript-typescript
