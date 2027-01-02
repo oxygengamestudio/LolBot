@@ -1,5 +1,7 @@
 import assert from 'node:assert/strict';
-import { mkdtempSync, readFileSync, readdirSync, rmSync, statSync } from 'node:fs';
+import { spawn } from 'node:child_process';
+import { once } from 'node:events';
+import { copyFileSync, mkdtempSync, readFileSync, readdirSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test from 'node:test';
@@ -145,3 +147,48 @@ test('the readiness receipt is atomically replaced with private permissions', ()
         rmSync(dataDir, { recursive: true, force: true });
     }
 });
+
+for (const failing of [true, false]) {
+    test(failing
+        ? 'a failed bootstrap can exit while the supervisor keeps stdin open'
+        : 'a successful bootstrap still accepts console commands after startup', async t => {
+        const dir = mkdtempSync(join(tmpdir(), 'lolbot-bootstrap-'));
+        t.after(() => rmSync(dir, { recursive: true, force: true }));
+        writeFileSync(join(dir, 'package.json'), '{"type":"module"}');
+        for (const file of ['index.ts', 'runtimeReadiness.ts']) {
+            copyFileSync(new URL('../src/' + file, import.meta.url), join(dir, file));
+        }
+        // Only replace the Discord entry point, keeping the real console and receipt writer.
+        writeFileSync(join(dir, 'bot.js'), failing
+            ? "throw new Error('offline startup failure');"
+            : `import { runtimeReadiness } from './runtimeReadiness.ts';
+               runtimeReadiness.setDiscordReadyProbe(() => true);
+               console.log('offline ready');`);
+        const child = spawn(process.execPath, ['--import', import.meta.resolve('tsx'), 'index.ts'], {
+            cwd: dir,
+            env: { BOT_BUILD_SHA: BUILD_SHA, DATA_DIR: dir, TMPDIR: dir, TMP: dir, TEMP: dir },
+            timeout: 10_000,
+        });
+        let stdout = '';
+        let stderr = '';
+        child.stderr.setEncoding('utf8').on('data', chunk => { stderr += chunk; });
+        child.stdout.setEncoding('utf8').on('data', chunk => {
+            stdout += chunk;
+            if (!failing && stdout.includes('offline ready') && !child.stdin.writableEnded) {
+                child.stdin.end(`lolbot:clear-console\nlolbot:ready ${CHALLENGE}\n`);
+            }
+        });
+        const [code, signal] = await once(child, 'close');
+        assert.equal(signal, null, stderr);
+        assert.equal(code, failing ? 1 : 0, stderr);
+        if (failing) {
+            assert.match(stderr, /Bot startup failed.*offline startup failure/);
+        } else {
+            assert.ok(stdout.includes('\x1b[H\x1b[2J\x1b[3J'));
+            assert.ok(stdout.includes(`challenge=${CHALLENGE} build=${BUILD_SHA} discordReady=true`));
+            const receipt = JSON.parse(readFileSync(join(dir, 'runtime-readiness.json'), 'utf8'));
+            assert.equal(receipt.challenge, CHALLENGE);
+            assert.equal(receipt.buildSha, BUILD_SHA);
+        }
+    });
+}
