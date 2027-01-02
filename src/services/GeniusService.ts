@@ -22,6 +22,10 @@ export interface LyricsResult {
     lyrics: string;
 }
 
+const MAX_RETAINED_PAGES = 8;
+const MAX_RETAINED_URL_LENGTH = 2_048;
+const MAX_RETAINED_LYRICS_LENGTH = 16_384;
+
 class GeniusService {
     private accessToken: string | null = null;
     private tokenExpiresAt = 0;
@@ -72,6 +76,7 @@ class GeniusService {
             return null;
         }
 
+        const lyricsByUrl = queries.length > 1 ? new Map<string, string>() : undefined;
         let fallbackTranslation: LyricsResult | null = null;
 
         for (const q of queries) {
@@ -83,26 +88,40 @@ class GeniusService {
             const originalSongs = songs.filter((song) => !this.isTranslationCandidate(song)).slice(0, 5);
             const translatedSongs = songs.filter((song) => this.isTranslationCandidate(song)).slice(0, 3);
 
-            const originalResult = await this.trySongsForLyrics(originalSongs, true);
+            const originalResult = await this.trySongsForLyrics(originalSongs, true, lyricsByUrl);
             if (originalResult) {
                 return originalResult;
             }
 
             if (!fallbackTranslation) {
-                fallbackTranslation = await this.trySongsForLyrics(translatedSongs, false);
+                fallbackTranslation = await this.trySongsForLyrics(translatedSongs, false, lyricsByUrl);
             }
         }
 
         return fallbackTranslation;
     }
 
-    private async trySongsForLyrics(songs: GeniusSong[], strictQuality: boolean): Promise<LyricsResult | null> {
+    private async trySongsForLyrics(
+        songs: GeniusSong[],
+        strictQuality: boolean,
+        lyricsByUrl: Map<string, string> | undefined
+    ): Promise<LyricsResult | null> {
         for (const song of songs) {
             try {
-                const html = await this.fetchText(song.url);
-                const lyrics = this.extractLyrics(html);
+                const cachedLyrics = lyricsByUrl?.get(song.url);
+                const lyrics = cachedLyrics ?? this.extractLyrics(await this.fetchText(song.url));
                 if (!lyrics) {
                     continue;
+                }
+
+                if (lyricsByUrl && cachedLyrics === undefined &&
+                    song.url.length <= MAX_RETAINED_URL_LENGTH && lyrics.length <= MAX_RETAINED_LYRICS_LENGTH) {
+                    if (lyricsByUrl.size === MAX_RETAINED_PAGES) {
+                        const [oldestUrl] = lyricsByUrl.keys();
+                        lyricsByUrl.delete(oldestUrl);
+                    }
+                    // Copy the extracted text so a short substring cannot retain the full HTML.
+                    lyricsByUrl.set(song.url, Buffer.from(lyrics, 'utf16le').toString('utf16le'));
                 }
 
                 if (!this.isLyricsQualityAcceptable(song, lyrics, strictQuality)) {
