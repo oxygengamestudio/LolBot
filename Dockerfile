@@ -5,6 +5,8 @@ FROM ${NODE_BASE} AS build
 WORKDIR /opt/lolbot
 
 RUN apk upgrade --no-cache && apk add --no-cache build-base py3-setuptools python3
+# Deployments already audited this lockfile in the required quality job.
+ARG NPM_CONFIG_AUDIT=true
 
 COPY package.json package-lock.json tsconfig.json ./
 RUN npm ci
