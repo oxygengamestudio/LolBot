@@ -115,6 +115,7 @@ test('/play routes SoundCloud directly, rejects third-party URLs, and searches Y
     const originalGetSettings = guildSettingsManager.getSettings;
     let searchCalls = 0;
     let soundCloudCalls = 0;
+    const acknowledgements: string[] = [];
     youtubeService.searchWithRanking = async () => {
         searchCalls += 1;
         return [];
@@ -142,7 +143,8 @@ test('/play routes SoundCloud directly, rejects third-party URLs, and searches Y
             },
             channel: { id: 'text-soundcloud-routing' },
             options: { getString: () => query },
-            deferReply: async () => undefined,
+            deferReply: async () => { acknowledgements.push('defer'); },
+            reply: async () => { acknowledgements.push('reply'); },
             editReply: async (value: { content?: string }) => { edits.push(String(value.content ?? '')); },
             deleteReply: async () => undefined,
         };
@@ -164,6 +166,7 @@ test('/play routes SoundCloud directly, rejects third-party URLs, and searches Y
         await run('daft punk harder better faster stronger');
         assert.equal(soundCloudCalls, 1);
         assert.equal(searchCalls, 1);
+        assert.deepEqual(acknowledgements, ['defer', 'defer', 'reply']);
     } finally {
         youtubeService.searchWithRanking = originalSearch;
         soundCloudService.createTrackFromUrl = originalSoundCloudCreate;
