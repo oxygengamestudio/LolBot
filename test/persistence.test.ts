@@ -34,6 +34,37 @@ test('concurrent settings loads and updates retain independent changes and flush
     assert.equal((await reloaded.getSettings(guild)).volume, 75);
 });
 
+test('a startup miss is never shared with a concurrent first read or mutation', async t => {
+    const dir = await directory(t);
+    const manager = new GuildSettingsManager(dir, dir);
+    const inspect = () => manager.getSettings(guild, { createIfMissing: false });
+    const miss = inspect();
+    const first = manager.getSettings(guild);
+    const joined = inspect();
+    const update = manager.updateSettings(guild, { rolePermissionMode: 'whitelist', allowedRoles: [guild] });
+    assert.equal(await miss, undefined);
+    assert.equal(await joined, await first);
+    assert.deepEqual(await first, manager.getDefaults(guild));
+    await update;
+    await manager.flushAll();
+    const saved = JSON.parse(await readFile(join(dir, guild, 'settings.json'), 'utf8'));
+    assert.equal(saved.rolePermissionMode, 'whitelist');
+    assert.deepEqual(saved.allowedRoles, [guild]);
+    await assert.rejects(manager.getSettings('../escape', { createIfMissing: false }));
+});
+
+test('startup joins creation when a first mutation is queued before the load starts', async t => {
+    const dir = await directory(t);
+    const manager = new GuildSettingsManager(dir, dir);
+    const update = manager.updateSettings(guild, { queueRecoveryEnabled: true });
+    const pending = manager.getSettings(guild, { createIfMissing: false });
+    assert.ok(await pending);
+    await update;
+    await manager.flushAll();
+    assert.equal(manager.getCachedQueueRecoveryEnabled(guild), true);
+    assert.equal((await new GuildSettingsManager(dir, dir).getSettings(guild)).queueRecoveryEnabled, true);
+});
+
 test('corrupt settings fail closed without replacing the original policy', async t => {
     const dir = await directory(t);
     await mkdir(join(dir, guild));

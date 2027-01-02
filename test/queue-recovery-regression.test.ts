@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict';
 import childProcess from 'node:child_process';
 import { EventEmitter } from 'node:events';
+import fsSync from 'node:fs';
 import fs from 'node:fs/promises';
 import { syncBuiltinESMExports } from 'node:module';
 import { tmpdir } from 'node:os';
@@ -13,6 +14,7 @@ import type { GuildQueue, Track } from '../src/types/index.js';
 
 // Keep the real queue events and atomic store, without audio, Discord or binary probes.
 const directory = await fs.mkdtemp(join(tmpdir(), 'lolbot-recovery-'));
+process.env.DATA_DIR = join(directory, 'data');
 process.env.GUILDS_DIR = directory;
 mock.timers.enable({ apis: ['Date', 'setTimeout', 'setInterval'], now: Date.now() });
 mock.method(childProcess, 'spawn', () => {
@@ -23,6 +25,8 @@ mock.method(childProcess, 'spawn', () => {
     return child;
 });
 const unlink = mock.method(fs, 'unlink');
+const lstat = mock.method(fs, 'lstat');
+const rename = mock.method(fs, 'rename');
 syncBuiltinESMExports();
 
 const { queueManager: queues } = await import('../src/services/QueueManager.js');
@@ -60,15 +64,17 @@ function track(id = 'abcdefghijk'): Track {
     return { id, title: id, url: '', thumbnail: '', requestedBy: 'DJ', requestedById: user.id, duration: 90 };
 }
 
-async function fixture(t: TestContext, enabled: boolean, age = 60_000) {
+async function fixture(t: TestContext, enabled?: boolean, age = 60_000) {
     const id = String(100000000000000000n + BigInt(++nextGuild));
-    await settings.updateSettings(id, { queueRecoveryEnabled: enabled });
-    await settings.flushAll();
     const snapshot: QueueSnapshot = {
         version: 1, guildId: id, voiceChannelId: voiceId, textChannelId: textId,
         updatedAt: Date.now() - age, tracks: [track(), track('secondtrack')],
     };
-    await store.save(id, snapshot);
+    if (enabled !== undefined) {
+        await settings.updateSettings(id, { queueRecoveryEnabled: enabled });
+        await settings.flushAll();
+        await store.save(id, snapshot);
+    }
     const message = { id: 'offer', edit: t.mock.fn(async () => {}), delete: t.mock.fn(async () => {}) };
     const send = t.mock.fn(async (_payload: any) => message);
     const text = { id: textId, type: 0, send, permissionsFor: () => ({ has: () => true }) } as unknown as TextChannel;
@@ -93,8 +99,142 @@ async function fixture(t: TestContext, enabled: boolean, age = 60_000) {
         await recovery['dismiss'](id);
         await flush();
     });
-    return { id, client, create, flush, click, deferReply, editReply, member, message, send, guild, text };
+    return { id, client, create, flush, click, deferReply, editReply, member, message, send, guild, text, snapshot };
 }
+
+test('startup leaves a new guild untouched until concurrent first reads create one settings file', async t => {
+    const { id, client } = await fixture(t);
+    const dir = join(directory, id);
+    const file = join(dir, 'settings.json');
+    await recovery.start(client);
+    assert.equal(settings.getCachedQueueRecoveryEnabled(id), undefined);
+    assert.equal(unlink.mock.calls.some(call => call.arguments[0] === join(dir, 'queue-recovery.json')), false);
+    await assert.rejects(fs.stat(dir), { code: 'ENOENT' });
+
+    const reads = await Promise.all(Array.from({ length: 10 }, () => settings.getSettings(id)));
+    assert.ok(reads.every(value => value === reads[0]));
+    assert.deepEqual(reads[0], settings.getDefaults(id));
+    assert.deepEqual(await fs.readdir(dir), ['settings.json']);
+    assert.deepEqual(JSON.parse(await fs.readFile(file, 'utf8')), { ...reads[0], _meta: { localeConfigured: false } });
+    assert.equal(rename.mock.calls.filter(call => call.arguments[1] === file).length, 1);
+});
+
+test('startup discovers legacy policy after a miss even without a recovery file', async t => {
+    const { id, client } = await fixture(t);
+    await fs.mkdir(join(directory, id));
+    await recovery.start(client);
+    assert.equal(settings.getCachedQueueRecoveryEnabled(id), undefined);
+    const legacy = join(directory, 'data', 'guilds');
+    await fs.mkdir(legacy, { recursive: true });
+    const policy = { locale: 'en', queueRecoveryEnabled: true, rolePermissionMode: 'whitelist', allowedRoles: [user.id] };
+    await fs.writeFile(join(legacy, id + '.json'), JSON.stringify(policy));
+    await recovery.start(client);
+    assert.equal(settings.getCachedQueueRecoveryEnabled(id), true);
+    const migrated = JSON.parse(await fs.readFile(join(directory, id, 'settings.json'), 'utf8'));
+    assert.deepEqual(migrated, { ...settings.getDefaults(id), ...policy, _meta: { localeConfigured: true } });
+});
+
+test('cold startup checks a current settings file only once and shares the load with a command', async t => {
+    const { id, client, send } = await fixture(t, true);
+    settings.clearCache(id);
+    const file = join(directory, id, 'settings.json');
+    const probes = [t.mock.method(fsSync, 'statSync'), t.mock.method(fsSync, 'lstatSync'), t.mock.method(fsSync, 'existsSync')];
+    syncBuiltinESMExports();
+    try {
+        const startup = recovery.start(client);
+        const command = settings.getSettings(id);
+        await startup;
+        assert.equal((await command).queueRecoveryEnabled, true);
+        assert.equal(send.mock.callCount(), 1);
+        const checks = probes.map(probe => probe.mock.calls.filter(call => call.arguments[0] === file).length);
+        assert.equal(checks.reduce((sum, n) => sum + n, 0), 1);
+    } finally {
+        for (const probe of probes) probe.mock.restore();
+        syncBuiltinESMExports();
+    }
+});
+
+test('a settings metadata error cannot fall back to defaults and delete a saved queue', async t => {
+    const { id, client, snapshot } = await fixture(t);
+    await store.save(id, snapshot);
+    const probe = t.mock.method(fsSync, 'statSync');
+    probe.mock.mockImplementationOnce(() => { throw Object.assign(new Error('metadata error'), { code: 'EIO' }); });
+    syncBuiltinESMExports();
+    try {
+        await recovery.start(client);
+        assert.equal(settings.getCachedQueueRecoveryEnabled(id), undefined);
+        assert.ok(await store.load(id));
+        await assert.rejects(fs.stat(join(directory, id, 'settings.json')), { code: 'ENOENT' });
+    } finally {
+        probe.mock.restore();
+        syncBuiltinESMExports();
+    }
+});
+
+test('startup cleans up an orphan snapshot but preserves one protected by unreadable settings', async t => {
+    const orphan = await fixture(t);
+    const broken = await fixture(t);
+    await store.save(orphan.id, orphan.snapshot);
+    await store.save(broken.id, broken.snapshot);
+    const file = join(directory, broken.id, 'settings.json');
+    await fs.writeFile(file, '{broken');
+    orphan.client.guilds.cache.set(broken.id, broken.client.guilds.cache.get(broken.id)!);
+    await recovery.start(orphan.client);
+    assert.equal(settings.getCachedQueueRecoveryEnabled(orphan.id), false);
+    await assert.rejects(fs.stat(join(directory, orphan.id, 'queue-recovery.json')), { code: 'ENOENT' });
+    assert.equal(await fs.readFile(file, 'utf8'), '{broken');
+    assert.equal(settings.getCachedQueueRecoveryEnabled(broken.id), undefined);
+    assert.ok(await store.load(broken.id));
+    assert.equal(broken.send.mock.callCount(), 0);
+});
+
+test('a failed snapshot probe leaves the file intact and a later startup can clean it up', async t => {
+    const { id, client, snapshot } = await fixture(t);
+    await store.save(id, snapshot);
+    const fail = async () => { throw Object.assign(new Error('read error'), { code: 'EIO' }); };
+    lstat.mock.mockImplementationOnce(fail);
+    await assert.rejects(store.exists(id), { code: 'EIO' });
+    lstat.mock.mockImplementationOnce(fail);
+    await recovery.start(client);
+    assert.equal(settings.getCachedQueueRecoveryEnabled(id), undefined);
+    assert.ok(await store.load(id));
+    await recovery.start(client);
+    assert.equal(settings.getCachedQueueRecoveryEnabled(id), false);
+    assert.equal(await store.load(id), null);
+});
+
+test('startup uses cached settings even before their first write', async t => {
+    const { id, client } = await fixture(t);
+    await settings.saveSettings(id, { ...settings.getDefaults(id), queueRecoveryEnabled: true });
+    const load = t.mock.method(store, 'load');
+    await recovery.start(client);
+    assert.equal(load.mock.callCount(), 1);
+    assert.equal(settings.getCachedQueueRecoveryEnabled(id), true);
+    await settings.flushAll();
+    assert.equal(JSON.parse(await fs.readFile(join(directory, id, 'settings.json'), 'utf8')).queueRecoveryEnabled, true);
+});
+
+test('a late missing snapshot probe cannot override a concurrent activation and queue change', async t => {
+    const { id, client, create } = await fixture(t);
+    const probe = Promise.withResolvers<boolean>();
+    const checking = Promise.withResolvers<void>();
+    t.mock.method(store, 'exists', () => {
+        checking.resolve();
+        return probe.promise;
+    });
+    const startup = recovery.start(client);
+    await checking.promise;
+    await Promise.all([settings.updateSettings(id, { queueRecoveryEnabled: true }), settings.updateSettings(id, { volume: 74 })]);
+    create();
+    queues.addTrack(id, track('replacement'));
+    await recovery.settingsChanged(id);
+    probe.resolve(false);
+    await startup;
+    await settings.flushAll();
+    assert.equal(settings.getCachedQueueRecoveryEnabled(id), true);
+    assert.equal((await settings.getSettings(id)).volume, 74);
+    assert.equal((await store.load(id))?.tracks[0].id, 'replacement');
+});
 
 for (const delay of ['fetch', 'send', 'rejected send']) {
     test(`only the latest disconnected queue is offered after a slow ${delay}`, async t => {

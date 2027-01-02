@@ -208,7 +208,13 @@ export class QueueRecoveryManager {
         for (const guildId of guilds) {
             if (this.closed) return;
             try {
-                const settings = await guildSettingsManager.getSettings(guildId);
+                let settings = await guildSettingsManager.getSettings(guildId, { createIfMissing: false });
+                if (!settings) {
+                    // A snapshot without settings still needs the normal opt-out cleanup.
+                    if (this.closed || !(await this.store.exists(guildId))) continue;
+                    if (this.closed) return;
+                    settings = await guildSettingsManager.getSettings(guildId);
+                }
                 if (this.closed) return;
                 if (!settings.queueRecoveryEnabled) {
                     await this.disable(guildId);
