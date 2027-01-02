@@ -18,14 +18,15 @@ concurrency:
 jobs:
   quality:
     name: Audit, typecheck, test, and build
-    # Only owner-triggered work from this repository is eligible for the isolated runner.
-    # An unset label or an outside contribution always uses a GitHub-hosted VM.
+    # A one-shot runner is reserved externally for one trusted revision.
+    # Forks, retries and unreserved runs use the standard GitHub image.
     runs-on: >-
       ${{ github.repository == 'oxygengamestudio/LolBot' &&
-          github.actor == github.repository_owner &&
+          github.actor == github.repository_owner && github.run_attempt == 1 &&
           (github.event_name != 'pull_request' ||
            github.event.pull_request.head.repo.full_name == github.repository) &&
-          vars.LOLBOT_CI_RUNNER || 'ubuntu-latest' }}
+          vars.LOLBOT_JIT_TARGET == format('{0}:{1}', github.event_name, github.event.pull_request.head.sha || github.sha) &&
+          format('lolbot-{0}-{1}', github.run_id, github.run_attempt) || 'ubuntu-latest' }}
     timeout-minutes: 20
 
     steps:
@@ -47,13 +48,17 @@ jobs:
       - name: Audit all locked dependencies
         run: npm run audit:high
 
+      - name: Identify the native runtime
+        id: platform
+        run: node -p "'libc=' + process.report.getReport().header.glibcVersionRuntime" >> "$GITHUB_OUTPUT"
+
       # Opus otherwise compiles libopus from source on every Node 24 install.
       # Never restore the dependency tree or use a partial key.
       - name: Cache the native Opus binding
         uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: node_modules/@discordjs/opus/prebuild
-          key: opus-v1-${{ runner.os }}-${{ runner.arch }}-${{ steps.node.outputs.node-version }}-${{ hashFiles('package-lock.json') }}
+          key: opus-v1-${{ runner.os }}-${{ runner.arch }}-${{ steps.node.outputs.node-version }}-${{ steps.platform.outputs.libc }}-${{ hashFiles('package-lock.json') }}
 
       - name: Run install scripts and verify native Opus
         env:

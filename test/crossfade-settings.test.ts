@@ -17,8 +17,9 @@ test('crossfade duration is clamped, persisted, and never enabled by the legacy 
     });
 
     await mkdir(join(dir, 'guilds'));
-    await writeFile(join(dir, 'guilds', guild + '.json'), JSON.stringify({ crossfadeEnabled: true }));
+    await writeFile(join(dir, 'guilds', guild + '.json'), JSON.stringify({ crossfadeEnabled: true, volume: 65 }));
     const migrated = await manager.getSettings(guild);
+    assert.equal(migrated.volume, 65, 'les préférences existantes doivent être migrées');
     assert.equal(migrated.crossfadeSeconds, 0);
     assert.equal(migrated.crossfadeEnabled, false);
     assert.equal((await manager.updateSettings(guild, { crossfadeSeconds: 99 })).crossfadeSeconds, MAX_CROSSFADE_SECONDS);

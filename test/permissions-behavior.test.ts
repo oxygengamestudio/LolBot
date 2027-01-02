@@ -3,6 +3,7 @@ import { after, before, test } from 'node:test';
 import { mkdir, rm } from 'node:fs/promises';
 import { join } from 'node:path';
 import { tmpdir } from 'node:os';
+import type { GuildSettings } from '../src/types/index.js';
 
 const testDataDir = join(tmpdir(), `lolbot-permissions-${process.pid}`);
 process.env.NODE_ENV = 'test';
@@ -10,32 +11,16 @@ process.env.DISCORD_TOKEN = process.env.DISCORD_TOKEN || 'test-token';
 process.env.DISCORD_CLIENT_ID = process.env.DISCORD_CLIENT_ID || '123456789012345678';
 process.env.DATA_DIR = testDataDir;
 
-type Settings = {
-    guildId: string;
-    locale: 'fr' | 'en';
-    volume: number;
-    stayConnected: boolean;
-    stayConnectedAlways: boolean;
-    pauseOnEmptyChannelWhenAlwaysConnected: boolean;
-    crossfadeEnabled: boolean;
-    sponsorBlockEnabled: boolean;
-    preferredVoiceChannel: string | null;
-    voiceChannelMode: 'allow_all' | 'whitelist' | 'blacklist';
-    allowedVoiceChannels: string[];
-    blockedVoiceChannels: string[];
-    rolePermissionMode: 'allow_all' | 'whitelist' | 'blacklist';
-    allowedRoles: string[];
-    blockedRoles: string[];
-};
-
-const deniedSettings: Settings = {
+const deniedSettings: GuildSettings = {
     guildId: 'guild-permissions',
     locale: 'fr',
     volume: 100,
     stayConnected: false,
     stayConnectedAlways: false,
     pauseOnEmptyChannelWhenAlwaysConnected: false,
+    crossfadeSeconds: 0,
     crossfadeEnabled: false,
+    queueRecoveryEnabled: false,
     sponsorBlockEnabled: false,
     preferredVoiceChannel: null,
     voiceChannelMode: 'allow_all',
@@ -86,7 +71,7 @@ function member(userId: string, roleIds: string[] = []) {
                 map: (mapper: (role: { id: string }) => string) => roleIds.map((id) => mapper({ id })),
             },
         },
-        voice: { channel: null, channelId: null },
+        voice: { channel: null as { id: string } | null, channelId: null as string | null },
     };
 }
 
@@ -205,7 +190,7 @@ test('a delayed playlist choice is rejected when a server administrator has left
         channels: { cache: channels },
     };
     acceptedAdministrator.guild = guild as never;
-    acceptedAdministrator.voice.channel = voiceChannel as never;
+    acceptedAdministrator.voice.channel = voiceChannel;
     acceptedAdministrator.voice.channelId = voiceChannel.id;
 
     const commandUpdates: Array<Record<string, unknown>> = [];

@@ -97,6 +97,7 @@ test('the quality gate runs audit, tests, typecheck, build, and CodeQL', async (
     const binding = quality.match(/path: node_modules\/@discordjs\/opus\/prebuild\n +key: (.+)/);
     assert.ok(binding && binding[1].includes("hashFiles('package-lock.json')"));
     assert.match(binding[1], /steps\.node\.outputs\.node-version/);
+    assert.match(binding[1], /steps\.platform\.outputs\.libc/);
     assert.match(quality, /node -e "require\('@discordjs\/opus'\)"/);
 });
 

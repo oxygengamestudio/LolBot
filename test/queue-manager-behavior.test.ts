@@ -1016,6 +1016,32 @@ for (const scenario of [
     });
 }
 
+for (const action of ['stop', 'skip'] as const) {
+    test(`${action} cannot report an early-stream failure from the retired resource`, t => {
+        t.mock.timers.enable({ apis: ['setTimeout'] });
+        const manager = modules.queueModule.queueManager as any;
+        const queue = createQueue('guild-manual-' + action, new FakeAudioPlayer(false));
+        t.after(() => manager.deleteQueue(queue.guildId, true));
+        queue.player = null;
+        manager.ensurePlayer(queue);
+        const ended = { ...resource(action), playbackDuration: 120 };
+        queue.currentTrack = track(action);
+        queue.playback = 'playing';
+        manager.runtime(queue.guildId).activeResource = ended;
+        t.mock.method(manager, 'playNext', async () => ({ status: 'queue_empty' }));
+        const failed = t.mock.fn();
+        manager.on('trackFailed', failed);
+        t.after(() => manager.off('trackFailed', failed));
+
+        assert.equal(manager[action](queue.guildId), true);
+        const finish = t.mock.method(manager, 'handleTrackEnd');
+        queue.player.emit('idle', { status: 'playing', resource: ended });
+        assert.equal(finish.mock.callCount(), 0, 'un ancien Idle ne doit pas relancer la récupération');
+        assert.equal(failed.mock.callCount(), 0);
+        assert.equal(queue.currentTrack, null);
+    });
+}
+
 test('an old resource ending immediately cannot fail the replacement track', () => {
     const manager = modules.queueModule.queueManager as any;
     const queue = createQueue('guild-early-retired-resource', new FakeAudioPlayer(false));

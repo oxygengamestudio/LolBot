@@ -208,6 +208,7 @@ test('concurrent Now Playing cleanup deletes one Discord message and awaits the 
     releaseDelete();
     await Promise.all(pending);
     assert.equal(deleteCalls, 1);
+    assert.equal(nowPlayingManager.nowPlayingDeletes.has(queue.guildId), false);
 });
 
 test('slow cleanup never deletes a replacement Now Playing message created while it waits', async () => {
@@ -562,6 +563,23 @@ test('a slow previous-track send is deleted and the next track gets its own card
     assert.equal(nextDeletes, 0, 'le nettoyage ancien ne doit pas capturer la carte suivante après await');
     assert.equal(queue.nowPlayingMessage, nextMessage);
     assert.equal(nowPlayingManager.updateIntervals.has(queue.guildId), true);
+});
+
+test('a deleted queue cleans its late send without starting an update interval', async () => {
+    const started = Promise.withResolvers<void>();
+    const sent = Promise.withResolvers<unknown>();
+    const queue = createQueue('guild-deleted-during-send', async () => undefined);
+    queue.nowPlayingMessage = null;
+    queue.textChannel.send = (async () => { started.resolve(); return sent.promise; }) as never;
+    const creation = nowPlayingManager.onTrackStart(queue);
+    await started.promise;
+    queueManager.queues.delete(queue.guildId);
+    let deletes = 0;
+    sent.resolve({ delete: async () => { deletes++; } });
+    await creation;
+    assert.equal(deletes, 1);
+    assert.equal(queue.nowPlayingMessage, null);
+    assert.equal(nowPlayingManager.updateIntervals.has(queue.guildId), false);
 });
 
 test('a replaced queue keeps its new card, interval, and retry when the old send completes', async () => {

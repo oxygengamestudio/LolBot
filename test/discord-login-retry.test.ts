@@ -17,17 +17,14 @@ test('Discord login retries a transient DNS failure and eventually succeeds', as
         }
         return 'discord-token-redacted';
     }, {
-        maxAttempts: 4,
-        baseDelayMs: 10,
-        maxDelayMs: 100,
-        jitterRatio: 0,
+        random: () => 0,
         sleep: async (delayMs) => { delays.push(delayMs); },
         onRetry: (event) => { retryCodes.push(event.code); },
     });
 
     assert.equal(result, 'discord-token-redacted');
     assert.equal(attempts, 3);
-    assert.deepEqual(delays, [10, 20]);
+    assert.deepEqual(delays, [2_000, 4_000]);
     assert.deepEqual(retryCodes, ['EAI_AGAIN', 'EAI_AGAIN']);
 });
 
