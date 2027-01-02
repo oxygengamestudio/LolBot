@@ -999,9 +999,9 @@ async function updateSettingsMessage(
 // Fonction pour enregistrer les commandes
 async function registerCommands(): Promise<{ cleanup: Promise<void> } | undefined> {
     try {
-        const { REST, Routes } = await import('discord.js');
         if (isShuttingDown) return;
-        const rest = new REST({ version: '10' }).setToken(config.discord.token);
+        // Partager la temporisation globale du jeton avec les offres de reprise.
+        const rest = client.rest;
 
         log.info('Actualisation des commandes slash...');
 
@@ -1112,10 +1112,13 @@ async function gracefulShutdown(reason: NodeJS.Signals | 'unhandledRejection' | 
     settingsPromptStates.clear();
     settingsPromptByUser.clear();
 
-    await queueRecoveryManager.shutdown().catch(error => {
+    const recoveryFlush = queueRecoveryManager.shutdown().catch(error => {
         log.error('Queue recovery flush failed:', error);
         exitCode = exitCode || 1;
     });
+    // Laisser les envois déjà engagés retirer leur carte en parallèle des écritures.
+    const offerDrain = queueRecoveryManager.drainOfferSends(1_000);
+    await recoveryFlush;
 
     const guildIds = Array.from(queueManager.getAllQueues().keys());
     for (const guildId of guildIds) {
@@ -1128,6 +1131,7 @@ async function gracefulShutdown(reason: NodeJS.Signals | 'unhandledRejection' | 
     });
     await incidentJournal.flush();
 
+    await offerDrain;
     try {
         processLock?.release();
         processLock = null;
