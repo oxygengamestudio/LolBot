@@ -66,6 +66,16 @@ function snapshot() {
 }
 
 test('queue snapshots round-trip canonical public identifiers only and can be discarded', async t => {
+    const store = new QueueRecoveryStore(await directory(t));
+    await store.save(guild, snapshot() as any);
+    const saved = await store.load(guild);
+    assert.equal(saved?.tracks[0].url, 'https://www.youtube.com/watch?v=abcdefghijk');
+    assert.equal(saved?.tracks[0].thumbnail, 'https://i.ytimg.com/vi/abcdefghijk/hqdefault.jpg');
+    await store.save(guild, null);
+    assert.equal(await store.load(guild), null);
+});
+
+test('indented recovery files remain readable after compact rewrites', async t => {
     const dir = await directory(t);
     const store = new QueueRecoveryStore(dir);
     const path = join(dir, guild, 'queue-recovery.json');
@@ -77,12 +87,7 @@ test('queue snapshots round-trip canonical public identifiers only and can be di
     assert.equal(canonical?.tracks[0].title, legacy.tracks[0].title);
     await store.save(guild, { ...legacy, version: 1 });
     assert.equal(await readFile(path, 'utf8'), JSON.stringify(canonical));
-    const saved = await store.load(guild);
-    assert.deepEqual(saved, canonical);
-    assert.equal(saved?.tracks[0].url, 'https://www.youtube.com/watch?v=abcdefghijk');
-    assert.equal(saved?.tracks[0].thumbnail, 'https://i.ytimg.com/vi/abcdefghijk/hqdefault.jpg');
-    await store.save(guild, null);
-    assert.equal(await store.load(guild), null);
+    assert.deepEqual(await store.load(guild), canonical);
 });
 
 test('queue snapshots reject expired, cross-guild, malformed and unsafe identifiers', () => {
