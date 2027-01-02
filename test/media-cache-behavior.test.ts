@@ -516,3 +516,45 @@ test('SoundCloud cache resolution requires a Track URL and keeps provider identi
     assert.equal(await manager.resolveStream('soundcloud:2011421339'), null);
     assert.equal(observedArgs.length, 0, 'une URL SoundCloud ne doit jamais être reconstruite depuis le seul identifiant');
 });
+
+test('cache resolution tries each distinct selector and cookie mode only once', async t => {
+    const manager = await managerFor(join(testDataDir, 'selectors')) as any;
+    const calls: string[][] = [];
+    manager.runYtdlpText = async (args: string[]) => { calls.push(args); return null; };
+    for (const key of ['YTDLP_COOKIES', 'YTDLP_COOKIES_FROM_BROWSER', 'YTDLP_EXTRA_ARGS']) {
+        const original = process.env[key];
+        t.after(() => {
+            if (original === undefined) delete process.env[key];
+            else process.env[key] = original;
+        });
+        delete process.env[key];
+    }
+
+    assert.equal(await manager.getStreamUrl(track('plain')), null);
+    assert.equal(calls.length, 2);
+    assert.ok(calls[0].includes('--get-url'));
+    assert.match(calls[0][calls[0].indexOf('-f') + 1], /acodec=opus/);
+    assert.equal(calls[1][calls[1].indexOf('-f') + 1], 'bestaudio/best');
+    const plain = calls.splice(0);
+
+    for (const [key, flag] of [['YTDLP_COOKIES', '--cookies'], ['YTDLP_COOKIES_FROM_BROWSER', '--cookies-from-browser']]) {
+        process.env[key] = 'fixture';
+        assert.equal(await manager.getStreamUrl(track('plain')), null);
+        assert.deepEqual(calls.splice(0), [...plain.map(args => [flag, 'fixture', ...args]), ...plain]);
+        delete process.env[key];
+    }
+});
+
+test('cache resolution stops on a successful fallback or cancellation', async () => {
+    const manager = await managerFor(join(testDataDir, 'resolve-stop')) as any;
+    const controller = new AbortController();
+    let attempts = 0;
+    manager.runYtdlpText = async () => ++attempts === 2 ? 'https://example.invalid/audio.ogg' : null;
+    assert.equal(await manager.getStreamUrl(track('alternative')), 'https://example.invalid/audio.ogg');
+    assert.equal(attempts, 2);
+
+    attempts = 0;
+    manager.runYtdlpText = async () => { attempts++; controller.abort(); return null; };
+    assert.equal(await manager.resolveStream(soundCloudTrack(), controller.signal), null);
+    assert.equal(attempts, 1);
+});

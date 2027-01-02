@@ -585,10 +585,15 @@ export class MediaCacheManager {
             'bestaudio[ext=webm][acodec=opus]/bestaudio[acodec=opus]/bestaudio[ext=webm]/bestaudio[ext=m4a]/bestaudio/best',
             'bestaudio/best',
         ];
-        for (const includeCookies of [true, false]) {
+        // The cookie-free fallback is useful only when it changes the actual command.
+        const primary = getYtdlpRuntimeArgs(true);
+        const fallback = getYtdlpRuntimeArgs(false);
+        const identical = primary.length === fallback.length && primary.every((arg, i) => arg === fallback[i]);
+        for (const runtimeArgs of identical ? [primary] : [primary, fallback]) {
             for (const format of selectors) {
+                if (signal?.aborted) return null;
                 const output = await this.runYtdlpText([
-                    ...getYtdlpRuntimeArgs(includeCookies), '--no-warnings', '--no-playlist',
+                    ...runtimeArgs, '--no-warnings', '--no-playlist',
                     '-f', format, '--get-url', track?.canonicalUrl || track?.url || `https://www.youtube.com/watch?v=${identity.sourceId}`,
                 ], signal);
                 if (output) {
