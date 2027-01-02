@@ -83,11 +83,11 @@ jobs:
 
   codeql:
     name: CodeQL
-    runs-on: ubuntu-24.04
+    runs-on: ubuntu-latest
     timeout-minutes: 15
     # CodeQL launches multiple short JVMs for this small TypeScript project.
     env:
-      JAVA_TOOL_OPTIONS: -XX:TieredStopAtLevel=1 -XX:+UseSerialGC
+      JAVA_TOOL_OPTIONS: -XX:TieredStopAtLevel=1
     permissions:
       contents: read
       security-events: write
