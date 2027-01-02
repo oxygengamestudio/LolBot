@@ -48,17 +48,25 @@ jobs:
       - name: Audit all locked dependencies
         run: npm run audit:high
 
-      - name: Identify the native runtime
-        id: platform
-        run: node -p "'libc=' + process.report.getReport().header.glibcVersionRuntime" >> "$GITHUB_OUTPUT"
+      # Only reuse a native binding built for this exact lockfile, Node and libc.
+      # The one-shot Linux worker can mount a trusted read-only copy.
+      - name: Select native Opus binding
+        id: opus
+        run: |
+          libc=$(node -p "process.report.getReport().header.glibcVersionRuntime")
+          key="opus-v1-$RUNNER_OS-$RUNNER_ARCH-${{ steps.node.outputs.node-version }}-$libc-${{ hashFiles('package-lock.json') }}"
+          echo "key=$key" >> "$GITHUB_OUTPUT"
+          if [[ -n "${LOLBOT_OPUS_CACHE:-}" && -d "$LOLBOT_OPUS_CACHE/$key" ]]; then
+            cp -R "$LOLBOT_OPUS_CACHE/$key" node_modules/@discordjs/opus/prebuild
+            echo "local=true" >> "$GITHUB_OUTPUT"
+          fi
 
-      # Opus otherwise compiles libopus from source on every Node 24 install.
-      # Never restore the dependency tree or use a partial key.
       - name: Cache the native Opus binding
+        if: steps.opus.outputs.local != 'true'
         uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: node_modules/@discordjs/opus/prebuild
-          key: opus-v1-${{ runner.os }}-${{ runner.arch }}-${{ steps.node.outputs.node-version }}-${{ steps.platform.outputs.libc }}-${{ hashFiles('package-lock.json') }}
+          key: ${{ steps.opus.outputs.key }}
 
       - name: Run install scripts and verify native Opus
         env:

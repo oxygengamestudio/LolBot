@@ -79,7 +79,12 @@ test('the quality gate runs audit, tests, typecheck, build, and CodeQL', async (
         'npm run build -- --noEmitOnError --project tsconfig.json',
         'npm run test:coverage',
     ]);
-    assert.doesNotMatch(quality, /^\s+(?:if|continue-on-error):/m);
+    // Only the optional cache may be conditional, never audit, build or tests.
+    const steps = quality.split(/^      - name:/m);
+    for (const step of steps) {
+        assert.doesNotMatch(step, /^\s+continue-on-error:/m);
+        if (!step.includes('uses: actions/cache@')) assert.doesNotMatch(step, /^\s+if:/m);
+    }
     const { scripts } = JSON.parse(await read('package.json'));
     assert.equal(scripts['audit:high'], 'npm audit --audit-level=high');
     assert.equal(scripts.build, 'tsc');
@@ -94,10 +99,10 @@ test('the quality gate runs audit, tests, typecheck, build, and CodeQL', async (
     assert.doesNotMatch(source, /permissions:[\s\S]{0,80}security-events:\s*write[\s\S]*jobs:/);
     assert.match(source, /codeql:[\s\S]*permissions:[\s\S]*security-events:\s*write/);
 
-    const binding = quality.match(/path: node_modules\/@discordjs\/opus\/prebuild\n +key: (.+)/);
-    assert.ok(binding && binding[1].includes("hashFiles('package-lock.json')"));
-    assert.match(binding[1], /steps\.node\.outputs\.node-version/);
-    assert.match(binding[1], /steps\.platform\.outputs\.libc/);
+    const key = quality.match(/^ +key="(opus-.+)"$/m)?.[1];
+    assert.ok(key && key.includes("hashFiles('package-lock.json')"));
+    assert.match(key, /steps\.node\.outputs\.node-version/);
+    assert.match(key, /\$libc/);
     assert.match(quality, /node -e "require\('@discordjs\/opus'\)"/);
 });
 
