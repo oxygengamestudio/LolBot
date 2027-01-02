@@ -98,6 +98,8 @@ test('a valid manifest survives a new manager instance and uses provider:sourceI
     await writeManifest(root, [{ id: 'persisted', size: 32, lastUsedAt: now }]);
 
     const first = await managerFor(root);
+    const index = await readFile(join(root, 'audio', 'manifest.json'), 'utf8');
+    assert.equal(index, JSON.stringify(JSON.parse(index)) + '\n');
     const firstPath = await first.getTrackPath(track('persisted'));
     await (first as any).manifestWrite;
     const second = await managerFor(root);

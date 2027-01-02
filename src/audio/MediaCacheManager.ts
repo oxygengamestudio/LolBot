@@ -985,7 +985,7 @@ export class MediaCacheManager {
             })),
         };
         const tempPath = `${this.manifestPath}.${process.pid}-${Math.random().toString(36).slice(2, 8)}.tmp`;
-        await writeFile(tempPath, `${JSON.stringify(manifest, null, 2)}\n`, { encoding: 'utf8', mode: 0o600 });
+        await writeFile(tempPath, `${JSON.stringify(manifest)}\n`, { encoding: 'utf8', mode: 0o600 });
         await rename(tempPath, this.manifestPath);
     }
 
