@@ -86,6 +86,6 @@ export class QueueRecoveryStore {
         }
         const validated = validateSnapshot(snapshot, guildId);
         if (!validated) throw new Error('Invalid queue snapshot');
-        await writeJsonAtomic(path, validated);
+        await writeJsonAtomic(path, validated, 'compact');
     }
 }

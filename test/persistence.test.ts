@@ -24,7 +24,9 @@ test('concurrent settings loads and updates retain independent changes and flush
         manager.updateSettings(guild, { queueRecoveryEnabled: true }),
         manager.updateSettings(guild, { rolePermissionMode: 'whitelist' })]);
     await manager.flushAll();
-    const saved = JSON.parse(await readFile(join(dir, guild, 'settings.json'), 'utf8'));
+    const settingsText = await readFile(join(dir, guild, 'settings.json'), 'utf8');
+    const saved = JSON.parse(settingsText);
+    assert.equal(settingsText, JSON.stringify(saved, null, 2));
     assert.equal(saved.volume, 75);
     assert.equal(saved.queueRecoveryEnabled, true);
     assert.equal(saved.rolePermissionMode, 'whitelist');
@@ -71,6 +73,21 @@ test('queue snapshots round-trip canonical public identifiers only and can be di
     assert.equal(saved?.tracks[0].thumbnail, 'https://i.ytimg.com/vi/abcdefghijk/hqdefault.jpg');
     await store.save(guild, null);
     assert.equal(await store.load(guild), null);
+});
+
+test('indented recovery files remain readable after compact rewrites', async t => {
+    const dir = await directory(t);
+    const store = new QueueRecoveryStore(dir);
+    const path = join(dir, guild, 'queue-recovery.json');
+    await mkdir(join(dir, guild));
+    const legacy = snapshot();
+    legacy.tracks[0].title = 'Le titre  avec deux espaces, un accent é et une ligne\nsuivante';
+    await writeFile(path, JSON.stringify(legacy, null, 2));
+    const canonical = await store.load(guild);
+    assert.equal(canonical?.tracks[0].title, legacy.tracks[0].title);
+    await store.save(guild, { ...legacy, version: 1 });
+    assert.equal(await readFile(path, 'utf8'), JSON.stringify(canonical));
+    assert.deepEqual(await store.load(guild), canonical);
 });
 
 test('queue snapshots reject expired, cross-guild, malformed and unsafe identifiers', () => {
