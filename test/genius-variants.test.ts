@@ -113,18 +113,116 @@ test('a failed download and an empty extraction both permit another attempt at t
     assert.deepEqual(page.mock.calls.map(({ arguments: [url] }) => url), Array(3).fill(candidate.result.url));
 });
 
-test('the lookup retains eight recent pages and retries an evicted URL', async (t) => {
-    const candidates = Array.from({ length: 10 }, (_, index) => hit(501 + index));
+test('a later variant can recover a page that returned insufficient text on the first read', async (t) => {
+    const first = hit(411);
+    const later = hit(412, { url: first.result.url, artist: 'Atelier cobalt révisé' });
+    const rows = inventory();
+    const page = mockProvider(t, (variant) => {
+        if (variant === queries[0]) return [first];
+        if (variant === queries[1]) return [later];
+        return [];
+    }, async () => asPage(rows));
+    page.mock.mockImplementationOnce(async () => shortPage);
+
+    const result = await geniusService.getLyrics(queries[0]);
+    assert.equal(result?.lyrics, rows.join('\n'));
+    assert.equal(result?.artist, later.result.primary_artist.name);
+    assert.deepEqual(page.mock.calls.map(({ arguments: [url] }) => url), Array(2).fill(first.result.url));
+});
+
+for (const updated of [false, true]) {
+    const outcome = updated ? 'can return an updated page' : 'stops after the page is still too short';
+    test('rereading the first skipped URL in the new candidate order ' + outcome, async (t) => {
+        const first = hit(421);
+        const second = hit(422);
+        const rows = inventory();
+        const page = mockProvider(t, (variant) => {
+            if (variant === queries[0]) return [first, second];
+            if (variant === queries[1] || variant === queries[2]) return [second, first];
+            return [];
+        }, async () => shortPage);
+        if (updated) page.mock.mockImplementationOnce(async () => asPage(rows), 2);
+
+        assert.equal((await geniusService.getLyrics(queries[0]))?.lyrics ?? null, updated ? rows.join('\n') : null);
+        assert.deepEqual(page.mock.calls.map(({ arguments: [url] }) => url), [
+            first.result.url, second.result.url, second.result.url,
+        ]);
+    });
+}
+
+for (const useTranslation of [false, true]) {
+    const name = useTranslation ? 'a skipped translation can be reread on its own' : 'no matches cause no page reads';
+    test(name, async (t) => {
+        const longTitle = 'lot boréal inventaire bacs opérateur contrôle mesure dilution atelier cobalt relevé volume';
+        const query = longTitle + ' (official video)';
+        const candidate = hit(431, { title: longTitle + ' traduction' });
+        const rows = inventory(9);
+        const page = mockProvider(t, (variant) =>
+            useTranslation && (variant === query || variant === longTitle) ? [candidate] : [], async () => asPage(rows));
+        if (useTranslation) page.mock.mockImplementationOnce(async () => shortPage);
+
+        assert.equal((await geniusService.getLyrics(query))?.lyrics ?? null, useTranslation ? rows.join('\n') : null);
+        assert.equal(page.mock.callCount(), useTranslation ? 2 : 0);
+    });
+}
+
+for (const retryFails of [false, true]) {
+    const name = retryFails
+        ? 'the translation fallback survives a connection error on the final reread'
+        : 'a reread original takes priority over an available translation';
+    test(name, async (t) => {
+        const longTitle = 'lot boréal inventaire bacs opérateur contrôle mesure dilution atelier cobalt relevé volume';
+        const query = longTitle + ' (official video)';
+        const original = hit(441, { title: longTitle });
+        const translation = hit(442, { title: longTitle + ' traduction' });
+        const rows = inventory();
+        const page = mockProvider(t, (variant) => {
+            if (variant === query) return [original, translation];
+            if (variant === longTitle) return [original];
+            return [];
+        }, async () => asPage(rows));
+        page.mock.mockImplementationOnce(async () => shortPage);
+        if (retryFails) {
+            page.mock.mockImplementationOnce(async () => { throw new Error('Synthetic connection reset'); }, 2);
+        }
+
+        const result = await geniusService.getLyrics(query);
+        assert.equal(result?.url, (retryFails ? translation : original).result.url);
+        assert.equal(result?.lyrics, rows.join('\n'));
+        assert.deepEqual(page.mock.calls.map(({ arguments: [url] }) => url), [
+            original.result.url, translation.result.url, original.result.url,
+        ]);
+    });
+}
+
+test('a final reread can reuse its new text for a translation at the same URL', async (t) => {
+    const longTitle = 'lot boréal inventaire bacs opérateur contrôle mesure dilution atelier cobalt relevé volume';
+    const query = longTitle + ' (official video)';
+    const original = hit(451, { title: longTitle });
+    const translation = hit(452, { title: longTitle + ' traduction', url: original.result.url });
+    const rows = inventory(9);
+    const page = mockProvider(t, (variant) => variant === query || variant === longTitle ? [original, translation] : [],
+        async () => asPage(rows));
+    page.mock.mockImplementationOnce(async () => shortPage);
+
+    const result = await geniusService.getLyrics(query);
+    assert.equal(result?.title, translation.result.title);
+    assert.equal(result?.lyrics, rows.join('\n'));
+    assert.equal(page.mock.callCount(), 2);
+});
+
+test('a later download after eviction clears the pending reread for that URL', async (t) => {
+    const candidates = Array.from({ length: 9 }, (_, index) => hit(501 + index));
     const page = mockProvider(t, (variant) => {
         if (variant === queries[0]) return candidates.slice(0, 5);
-        if (variant === queries[1]) return candidates.slice(5);
-        if (variant === queries[2]) return [candidates[0], candidates[9]];
+        if (variant === queries[1]) return [candidates[0], ...candidates.slice(5)];
+        if (variant === queries[2]) return [candidates[0], candidates[8]];
         return [];
     }, async () => shortPage);
 
     assert.equal(await geniusService.getLyrics(queries[0]), null);
     const urls = candidates.map(({ result }) => result.url);
-    assert.deepEqual(page.mock.calls.map(({ arguments: [url] }) => url), [...urls, urls[0]]);
+    assert.deepEqual(page.mock.calls.map(({ arguments: [url] }) => url), [...urls, urls[0], urls[8]]);
 });
 
 test('oversized page text and URL keys are still tried without retaining them', async (t) => {
