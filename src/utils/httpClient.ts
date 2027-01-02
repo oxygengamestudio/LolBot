@@ -4,6 +4,7 @@ import zlib from 'zlib';
 import { createWriteStream } from 'fs';
 import { unlink } from 'fs/promises';
 import type { IncomingHttpHeaders, IncomingMessage, RequestOptions } from 'http';
+import { Writable } from 'stream';
 import { pipeline } from 'stream/promises';
 import { assertHttpsUrlAllowed, sanitizeUrlForLogs } from './networkSafety.js';
 
@@ -32,18 +33,17 @@ const DEFAULT_TIMEOUT_MS = 15_000;
 const DEFAULT_MAX_REDIRECTS = 5;
 const DEFAULT_MAX_BYTES = 10 * 1024 * 1024;
 
-function getDecodedStream(res: IncomingMessage): NodeJS.ReadableStream {
+function createDecoder(res: IncomingMessage) {
     const encoding = String(res.headers['content-encoding'] ?? '').toLowerCase();
     if (encoding.includes('br')) {
-        return res.pipe(zlib.createBrotliDecompress());
+        return zlib.createBrotliDecompress();
     }
     if (encoding.includes('gzip')) {
-        return res.pipe(zlib.createGunzip());
+        return zlib.createGunzip();
     }
     if (encoding.includes('deflate')) {
-        return res.pipe(zlib.createInflate());
+        return zlib.createInflate();
     }
-    return res;
 }
 
 export function httpRequest(options: HttpRequestOptions & { responseType: 'none' }): Promise<HttpResponse<null>>;
@@ -127,6 +127,7 @@ async function requestInternal(
         }
 
         let settled = false;
+        let collector: Writable | undefined;
         const finishResolve = (value: HttpResponse<string | Buffer | null>) => {
             if (settled) return;
             settled = true;
@@ -140,6 +141,10 @@ async function requestInternal(
             reject(error);
         };
         const req = transport.request(requestOptions, (res) => {
+            if (settled) {
+                res.destroy();
+                return;
+            }
             const statusCode = res.statusCode ?? 0;
 
             if (statusCode >= 300 && statusCode < 400 && res.headers.location) {
@@ -195,45 +200,52 @@ async function requestInternal(
                 return;
             }
 
-            const source: NodeJS.ReadableStream = decompress ? getDecodedStream(res) : res;
+            const decoder = decompress ? createDecoder(res) : undefined;
             const chunks: Buffer[] = [];
             let totalBytes = 0;
 
-            source.on('data', (chunk: Buffer | string) => {
-                const bufferChunk = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
-                totalBytes += bufferChunk.length;
-                if (totalBytes > maxBytes) {
-                    req.destroy(new Error(`Response too large for ${sanitizeUrlForLogs(url)}`));
-                    return;
-                }
-                chunks.push(bufferChunk);
+            collector = new Writable({
+                write(chunk: Buffer, _encoding, done) {
+                    totalBytes += chunk.length;
+                    if (totalBytes > maxBytes) {
+                        done(new Error(`Response too large for ${sanitizeUrlForLogs(url)}`));
+                        return;
+                    }
+                    chunks.push(chunk);
+                    done();
+                },
             });
 
-            source.on('end', () => {
+            pipeline(decoder ? [res, decoder, collector] : [res, collector]).then(() => {
+                if (settled) return;
                 const buffer = Buffer.concat(chunks);
-                const responseBody = responseType === 'buffer' ? buffer : buffer.toString('utf8');
                 finishResolve({
                     statusCode,
                     headers: res.headers,
-                    body: responseBody as string | Buffer,
+                    body: responseType === 'buffer' ? buffer : buffer.toString('utf8'),
                     finalUrl: parsed.toString(),
                 });
-            });
-
-            source.on('error', finishReject);
+            }).catch(finishReject);
         });
 
+        const cancel = (error: Error) => {
+            if (settled) return;
+            finishReject(error);
+            // The HTTP request can already be complete while zlib is still producing output.
+            if (collector) collector.destroy(error);
+            else req.destroy();
+        };
         const onAbort = () => {
             const error = new Error('HTTP request aborted');
             error.name = 'AbortError';
-            req.destroy(error);
+            cancel(error);
         };
         signal?.addEventListener('abort', onAbort, { once: true });
 
         req.setTimeout(timeoutMs, () => {
-            req.destroy(new Error(`Request timeout after ${timeoutMs}ms for ${sanitizeUrlForLogs(url)}`));
+            cancel(new Error(`Request timeout after ${timeoutMs}ms for ${sanitizeUrlForLogs(url)}`));
         });
-        req.on('error', finishReject);
+        req.on('error', cancel);
 
         if (body) {
             req.write(body);
