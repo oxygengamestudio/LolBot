@@ -238,42 +238,48 @@ test('createTrackFromUrl delegates admission once and propagates the abort signa
     assert.equal(observedSignal, controller.signal);
 });
 
-test('video and playlist metadata caches are LRU-bounded and eagerly remove expired entries', async () => {
+test('video and playlist metadata caches are LRU-bounded and eagerly remove expired entries', async t => {
+    let now = 1_000;
+    t.mock.method(Date, 'now', () => now);
     const service = new YouTubeService();
-    service.metadataCacheMaxEntries = 3;
-    service.fetchVideoInfo = async (id: string) => videoInfo(id);
-    service.fetchPlaylistTracks = async (id: string) => ({
-        id,
-        title: `Playlist ${id}`,
-        itemCount: 0,
-        tracks: [],
-    });
+    const videoFetches: string[] = [];
+    const playlistFetches: string[] = [];
+    service.fetchVideoInfo = async (id: string) => {
+        videoFetches.push(id);
+        return videoInfo(id);
+    };
+    service.fetchPlaylistTracks = async (id: string) => {
+        playlistFetches.push(id);
+        return { id, title: `Playlist ${id}`, itemCount: 0, tracks: [] };
+    };
+
+    for (let i = 1; i <= 256; i++) {
+        await service.getVideoInfo('video-' + i);
+        await service.getPlaylistTracks('playlist-' + i, 'A', '1');
+        now += 10;
+    }
+    await service.getVideoInfo('video-1'); // Refresh LRU, not TTL.
+    await service.getVideoInfo('video-257');
+    await service.getPlaylistTracks('playlist-257', 'A', '1');
+    assert.equal(service.videoInfoCache.size, 256);
+    assert.equal(service.playlistCache.size, 256);
 
     await service.getVideoInfo('video-1');
     await service.getVideoInfo('video-2');
-    await service.getVideoInfo('video-3');
-    await service.getVideoInfo('video-1'); // Refresh video-1 in the LRU.
-    await service.getVideoInfo('video-4');
-
-    assert.equal(service.videoInfoCache.size, 3);
-    assert.equal(service.videoInfoCache.has('video-2'), false);
-    assert.equal(service.videoInfoCache.has('video-1'), true);
-
-    await service.getPlaylistTracks('playlist-1', 'A', '1');
     await service.getPlaylistTracks('playlist-2', 'A', '1');
-    await service.getPlaylistTracks('playlist-3', 'A', '1');
-    await service.getPlaylistTracks('playlist-4', 'A', '1');
+    await service.getPlaylistTracks('playlist-1', 'A', '1');
+    assert.deepEqual(videoFetches.slice(256), ['video-257', 'video-2']);
+    assert.deepEqual(playlistFetches.slice(256), ['playlist-257', 'playlist-1']);
 
-    assert.equal(service.playlistCache.size, 3);
-    assert.equal(service.playlistCache.has('playlist-1'), false);
-
-    service.videoInfoCache.get('video-1').expiresAt = Date.now() - 1;
-    service.playlistCache.get('playlist-2').expiresAt = Date.now() - 1;
-    await service.getVideoInfo('video-5');
-    await service.getPlaylistTracks('playlist-5', 'A', '1');
-
-    assert.equal(service.videoInfoCache.has('video-1'), false);
-    assert.equal(service.playlistCache.has('playlist-2'), false);
+    now = 1_000 + 600_000 + 10;
+    await service.getVideoInfo('video-257');
+    await service.getPlaylistTracks('playlist-257', 'A', '1');
+    assert.equal(service.videoInfoCache.size, 255);
+    assert.equal(service.playlistCache.size, 255);
+    await service.getVideoInfo('video-1');
+    await service.getPlaylistTracks('playlist-2', 'A', '1');
+    assert.deepEqual(videoFetches.slice(258), ['video-1']);
+    assert.deepEqual(playlistFetches.slice(258), ['playlist-2']);
 });
 
 test('YouTube web warnings retain redirect paths and leave non-HTTP errors intact', async (t) => {
@@ -348,27 +354,77 @@ test('YouTube Data API warnings omit URL parameters while cooldowns use the raw 
     }
 });
 
-test('negative metadata results use the short TTL and are fetched again after expiry', async () => {
+test('negative metadata results use the short TTL and are fetched again after expiry', async t => {
+    let now = 1_000;
+    t.mock.method(Date, 'now', () => now);
     const service = new YouTubeService();
     let fetchCount = 0;
-    service.fetchVideoInfo = async () => {
-        fetchCount += 1;
+    let playlistFetches = 0;
+    service.fetchPlaylistTracks = async () => {
+        playlistFetches++;
         return null;
     };
-
-    const before = Date.now();
+    service.fetchVideoInfo = async (id: string) => {
+        fetchCount += 1;
+        return id === 'missing' ? null : videoInfo(id);
+    };
+    await service.getVideoInfo('present');
     assert.equal(await service.getVideoInfo('missing'), null);
+    assert.equal(await service.getPlaylistTracks('missing', 'A', '1'), null);
+    now += 29_999;
+    assert.equal(await service.getPlaylistTracks('missing', 'B', '2'), null);
+    assert.equal(playlistFetches, 1);
     assert.equal(await service.getVideoInfo('missing'), null);
-    assert.equal(fetchCount, 1);
-
-    const cached = service.videoInfoCache.get('missing');
-    assert.ok(cached);
-    assert.ok(cached.expiresAt >= before + 29_000);
-    assert.ok(cached.expiresAt <= Date.now() + 30_000);
-
-    cached.expiresAt = Date.now() - 1;
+    assert.equal(fetchCount, 2);
+    now++;
+    assert.equal(await service.getPlaylistTracks('missing', 'B', '2'), null);
+    assert.equal(playlistFetches, 2);
     assert.equal(await service.getVideoInfo('missing'), null);
-    assert.equal(fetchCount, 2, 'un résultat négatif expiré doit être résolu à nouveau');
+    assert.equal(fetchCount, 3, 'un résultat négatif expiré doit être résolu à nouveau');
+    assert.equal((await service.getVideoInfo('present')).id, 'present');
+    assert.equal(fetchCount, 3, 'a successful result keeps its ten-minute TTL');
+});
+
+test('video and playlist lookups never reuse expired metadata after a clock rollback', async t => {
+    let now = 1_000;
+    t.mock.method(Date, 'now', () => now);
+    const service = new YouTubeService();
+    let videoFetches = 0;
+    let playlistFetches = 0;
+    service.fetchVideoInfo = async (id: string) => {
+        if (id === 'target' && ++videoFetches === 1) return null;
+        return { ...videoInfo(id), title: `Video ${videoFetches}` };
+    };
+    service.fetchPlaylistTracks = async (id: string) => {
+        if (id === 'target' && ++playlistFetches === 1) return null;
+        return { id, title: `Playlist ${playlistFetches}`, itemCount: 0, tracks: [] };
+    };
+    const lookup = (id: string) => Promise.all([
+        service.getVideoInfo(id),
+        service.getPlaylistTracks(id, 'Requester', '1'),
+    ]);
+
+    assert.deepEqual(await lookup('target'), [null, null]);
+    await lookup('other');
+    now = 30_999;
+    assert.deepEqual(await lookup('target'), [null, null]);
+    now = 31_000;
+    await lookup('other');
+    now = 20_000;
+    const recovered = await lookup('target');
+    assert.deepEqual(recovered.map(item => item?.title), ['Video 2', 'Playlist 2']);
+    now = 31_000;
+    assert.deepEqual(await lookup('target'), recovered);
+
+    now = 619_999;
+    await lookup('other');
+    assert.deepEqual(await lookup('target'), recovered);
+    now = 620_000;
+    await lookup('other');
+    now = 600_000;
+    assert.deepEqual((await lookup('target')).map(item => item?.title), ['Video 3', 'Playlist 3']);
+    assert.equal(videoFetches, 3);
+    assert.equal(playlistFetches, 3);
 });
 
 test('Data API field masks preserve playlist metadata and match durations by id', async () => {
