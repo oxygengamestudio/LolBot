@@ -113,7 +113,8 @@ function commandInteraction(memberValue: ReturnType<typeof member>) {
 before(async () => {
     await mkdir(testDataDir, { recursive: true });
     modules = await loadModules();
-    await (modules.mediaCacheManager as any).ready;
+    const { audioWrapper } = await import('../src/audio/AudioWrapper.js');
+    await Promise.all([audioWrapper['dependenciesReady'], modules.mediaCacheManager['ready']]);
     originalGetSettings = modules.guildSettingsManager.getSettings;
     modules.guildSettingsManager.getSettings = async () => ({ ...deniedSettings });
     modules.config.audio.ephemeralInfoDeleteDelay = 1;
@@ -121,8 +122,7 @@ before(async () => {
 
 after(async () => {
     modules.guildSettingsManager.getSettings = originalGetSettings as typeof modules.guildSettingsManager.getSettings;
-    await (modules.mediaCacheManager as any).ready;
-    await (modules.mediaCacheManager as any).manifestWrite;
+    await modules.mediaCacheManager['manifestWrite'];
     await rm(testDataDir, { recursive: true, force: true });
 });
 

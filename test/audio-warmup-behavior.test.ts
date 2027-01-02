@@ -45,6 +45,9 @@ async function waitFor(predicate: () => boolean, timeoutMs = 1_000): Promise<voi
 before(async () => {
     await mkdir(testDataDir, { recursive: true });
     ({ audioWrapper: wrapper } = await import('../src/audio/AudioWrapper.js'));
+    // The constructor reads ytdlpPath after the FFmpeg probe. Finish both before replacing it.
+    const { mediaCacheManager } = await import('../src/audio/MediaCacheManager.js');
+    await Promise.all([wrapper.dependenciesReady, mediaCacheManager['ready']]);
     originalFetch = wrapper.fetchDirectStreamUrl;
 });
 
@@ -81,45 +84,29 @@ test('warmups are globally bounded and stale guild work is cancelled before publ
     while (releases.length > 0) releases.shift()?.();
     await Promise.all(globalWarmups);
 
-    let firstAborted = false;
-    let firstClosed = false;
-    wrapper.fetchDirectStreamUrl = async (_guildId: string, url: string, _cookies: boolean, _timeout: number, signal: AbortSignal) => {
+    const started = Promise.withResolvers<AbortSignal>();
+    const closed = Promise.withResolvers<void>();
+    let replacementStarted = false;
+    wrapper.fetchDirectStreamUrl = async (_guild: string, url: string, _cookies: boolean, _timeout: number, signal: AbortSignal) => {
         if (url.includes('old')) {
-            await new Promise<void>((resolve) => {
-                signal.addEventListener('abort', () => {
-                    firstAborted = true;
-                    setTimeout(() => {
-                        firstClosed = true;
-                        resolve();
-                    }, 40);
-                }, { once: true });
-            });
-            return { url: `${url}&stale=1`, ytdlpErrors: '' };
+            started.resolve(signal);
+            await closed.promise;
+        } else {
+            replacementStarted = true;
         }
-        assert.equal(firstClosed, true, 'le warmup précédent est fermé avant le suivant de la guilde');
-        return { url: `${url}&direct=1`, ytdlpErrors: '' };
+        return { url: url + '&direct=1', ytdlpErrors: '' };
     };
 
     const oldWarmup = wrapper.warmTrack('guild-race', track('old'));
-    await waitFor(() => (wrapper.warmupInFlight as Map<string, unknown>).has('guild-race:old'));
+    const signal = await started.promise;
     const newWarmup = wrapper.warmTrack('guild-race', track('new'));
+    await new Promise(resolve => setImmediate(resolve));
+    assert.equal(signal.aborted, true);
+    assert.equal(replacementStarted, false, 'attendre la fermeture avant de reprendre le créneau');
+    closed.resolve();
     await Promise.all([oldWarmup, newWarmup]);
-
-    assert.equal(firstAborted, true);
-    assert.equal(wrapper.isTrackWarm('guild-race', 'old'), false, 'le résultat obsolète ne doit jamais être publié');
+    assert.equal(wrapper.isTrackWarm('guild-race', 'old'), false);
     assert.equal(wrapper.isTrackWarm('guild-race', 'new'), true);
-
-    wrapper.fetchDirectStreamUrl = async (_guildId: string, _url: string, _cookies: boolean, _timeout: number, signal: AbortSignal) => {
-        await new Promise<void>((resolve) => signal.addEventListener('abort', () => setTimeout(resolve, 40), { once: true }));
-        return { url: 'https://example.invalid/stale', ytdlpErrors: '' };
-    };
-    const cancelled = wrapper.warmTrack('guild-leave', track('leave'));
-    await waitFor(() => (wrapper.warmupInFlight as Map<string, unknown>).has('guild-leave:leave'));
-    const startedAt = Date.now();
-    await wrapper.cancelGuildWarmups('guild-leave');
-    assert.ok(Date.now() - startedAt >= 30, 'l’annulation attend la fermeture de l’opération active');
-    await cancelled;
-    assert.equal(wrapper.isTrackWarm('guild-leave', 'leave'), false);
 });
 
 test('an immediate retry of a cancelled warmup for the same track starts once and publishes fresh data', async (t) => {
@@ -142,10 +129,13 @@ test('an immediate retry of a cancelled warmup for the same track starts once an
 
     const old = wrapper.warmTrack(guildId, song);
     await started.promise;
-    const cancel = wrapper.cancelGuildWarmups(guildId);
+    let cancelled = false;
+    const cancel = wrapper.cancelGuildWarmups(guildId).then(() => { cancelled = true; });
     const retry = wrapper.warmTrack(guildId, song);
     const duplicate = wrapper.warmTrack(guildId, song);
+    await new Promise(resolve => setImmediate(resolve));
     assert.equal(signals[0].aborted, true);
+    assert.equal(cancelled, false, 'l’annulation attend la fermeture de l’opération active');
     closed.resolve();
     await Promise.all([old, cancel, retry, duplicate]);
 
@@ -178,7 +168,7 @@ test('a queued replacement can be cancelled while the previous warmup is closing
     assert.equal(wrapper.activeWarmupSlots, 0);
 });
 
-test('SoundCloud direct streams are trusted only on sndcdn and never use SponsorBlock', () => {
+test('SoundCloud CDN links are recognized without running SponsorBlock', () => {
     const soundCloudTrack: Track = {
         ...track('soundcloud:2011421339'),
         provider: 'soundcloud',
@@ -210,14 +200,13 @@ test('direct media URLs are not published until a complete line or successful pr
 
     try {
         assert.equal(wrapper.findDirectStreamUrl('https://rr1.googlevideo.com/videoplayback?sig=part'), null);
-        assert.equal(wrapper.findDirectStreamUrl(`${expectedUrl}\r\n`), expectedUrl);
         assert.equal(wrapper.findDirectStreamUrl(expectedUrl, true), expectedUrl);
         assert.equal(wrapper.isLikelyDirectStreamUrl('https://googlevideo.com.evil.invalid/videoplayback'), false);
         assert.equal(wrapper.isLikelyDirectStreamUrl('https://evil-googlevideo.com/videoplayback'), false);
 
         const chunked = await resolveWithScript([
             "process.stdout.write('https://rr1.googlevideo.com/videoplayback?expire=123&sig=')",
-            "setTimeout(() => process.stdout.write('complete-signature\\n'), 50)",
+            "setTimeout(() => process.stdout.write('complete-signature\\r\\n'), 50)",
             'setTimeout(() => {}, 5_000)',
         ].join(';'));
         assert.equal(chunked.url, expectedUrl, 'a syntactically valid partial URL must not terminate yt-dlp');

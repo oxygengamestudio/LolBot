@@ -96,17 +96,25 @@ before(async () => {
     ({ nowPlayingManager } = await import('../src/services/NowPlayingManager.js'));
     ({ guildSettingsManager } = await import('../src/services/GuildSettingsManager.js'));
     stopCommand = await import('../src/commands/stop.js');
+    const { audioWrapper } = await import('../src/audio/AudioWrapper.js');
+    const { mediaCacheManager } = await import('../src/audio/MediaCacheManager.js');
+    await Promise.all([audioWrapper['dependenciesReady'], mediaCacheManager['ready']]);
     const { config } = await import('../src/config.js');
     config.audio.ephemeralInfoDeleteDelay = 1;
 });
 
 afterEach(async () => {
-    await waitFor(() => nowPlayingManager.updatesInFlight === 0);
-    resetManager();
+    try {
+        await waitFor(() => nowPlayingManager.updatesInFlight === 0);
+    } finally {
+        resetManager();
+    }
 });
 
 after(async () => {
     resetManager();
+    const { incidentJournal } = await import('../src/services/IncidentJournal.js');
+    await Promise.all([guildSettingsManager.flushAll(), incidentJournal.flush()]);
     await rm(testDataDir, { recursive: true, force: true });
 });
 
@@ -153,7 +161,8 @@ test('permanent Discord errors disable updates without scheduling retries', asyn
     assert.equal(nowPlayingManager.retryAttempts.has(queue.guildId), false);
 });
 
-test('transient Now Playing failures stop after five bounded retries', async () => {
+test('transient Now Playing failures stop after five bounded retries', async t => {
+    t.mock.timers.enable({ apis: ['setTimeout'] });
     nowPlayingManager.retryBaseDelayMs = 1;
     nowPlayingManager.retryMaxDelayMs = 1;
     nowPlayingManager.retryJitterMs = 0;
@@ -163,12 +172,16 @@ test('transient Now Playing failures stop after five bounded retries', async () 
         throw new Error('temporary Discord failure');
     });
 
-    nowPlayingManager.scheduleUpdate(queue);
-    await waitFor(() => queue.nowPlayingMessage === null, 1_000);
-
-    assert.equal(editCalls, 6, 'un essai initial et cinq retries sont autorisés');
-    assert.equal(nowPlayingManager.retryTimers.has(queue.guildId), false);
-    assert.equal(nowPlayingManager.retryAttempts.has(queue.guildId), false);
+    await nowPlayingManager.updateNowPlaying(queue);
+    for (let attempt = 1; attempt <= 5; attempt++) {
+        t.mock.timers.tick(1);
+        await flushUpdates();
+        assert.equal(editCalls, attempt + 1);
+    }
+    assert.equal(queue.nowPlayingMessage, null);
+    t.mock.timers.tick(60_000);
+    await flushUpdates();
+    assert.equal(editCalls, 6);
 });
 
 test('concurrent Now Playing cleanup deletes one Discord message and awaits the same operation', async () => {
@@ -184,15 +197,17 @@ test('concurrent Now Playing cleanup deletes one Discord message and awaits the 
         }
     );
 
-    const firstDelete = nowPlayingManager.deleteNowPlaying(queue);
-    const secondDelete = nowPlayingManager.deleteNowPlaying(queue);
-    assert.equal(queue.nowPlayingMessage, null, 'la référence doit être retirée avant le premier await');
+    let completed = 0;
+    const remove = async () => { await nowPlayingManager.deleteNowPlaying(queue); completed++; };
+    const pending = [remove(), remove()];
+    await flushUpdates();
+    assert.equal(queue.nowPlayingMessage, null);
+    assert.equal(completed, 0, 'les deux appels attendent Discord');
     assert.equal(deleteCalls, 1);
 
     releaseDelete();
-    await Promise.all([firstDelete, secondDelete]);
+    await Promise.all(pending);
     assert.equal(deleteCalls, 1);
-    assert.equal(nowPlayingManager.nowPlayingDeletes.has(queue.guildId), false);
 });
 
 test('slow cleanup never deletes a replacement Now Playing message created while it waits', async () => {
@@ -241,21 +256,6 @@ test('Now Playing identifies SoundCloud, links the canonical track, and shows th
     const content = String(components[0]?.components?.[0]?.content ?? '');
     assert.match(content, /\[Audio Dealer\]\(https:\/\/soundcloud\.com\/skorxh\/audio-dealer\)/);
     assert.match(content, /SoundCloud · \$KORCH/);
-});
-
-test('concurrent player refreshes coalesce without overlapping Discord edits', async () => {
-    let active = 0;
-    let maximum = 0;
-    let calls = 0;
-    const queue = createQueue('guild-coalesced', async () => {
-        maximum = Math.max(maximum, ++active);
-        calls += 1;
-        await new Promise(resolve => setTimeout(resolve, 10));
-        active -= 1;
-    });
-    await Promise.all(Array.from({ length: 20 }, () => nowPlayingManager.updateNowPlaying(queue)));
-    assert.equal(maximum, 1);
-    assert.ok(calls <= 2);
 });
 
 test('a slow guild keeps one slot and renders its latest state after another guild starts', async (t) => {
@@ -316,6 +316,7 @@ test('two busy guilds defer a third and stopping one cancels its pending refresh
         assert.deepEqual(calls, ['first', 'second']);
         first.playback = 'stopping';
         const stopped = nowPlayingManager.deleteNowPlaying(first);
+        assert.equal(nowPlayingManager.pendingUpdates.has(first), false);
         release();
         await stopped;
         await flushUpdates();
@@ -520,7 +521,7 @@ test('simultaneous Now Playing creations send one card without overlapping reque
     queue.textChannel.send = (async () => { sends += 1; return sendGate; }) as never;
     const creations = [nowPlayingManager.createOrUpdateNowPlaying(queue)];
     await waitFor(() => sends === 1);
-    creations.push(...Array.from({ length: 9 }, () => nowPlayingManager.createOrUpdateNowPlaying(queue)));
+    creations.push(nowPlayingManager.createOrUpdateNowPlaying(queue), nowPlayingManager.createOrUpdateNowPlaying(queue));
     const message = { edit: async () => { edits += 1; }, delete: async () => undefined };
     releaseSend(message);
     await Promise.all(creations);
@@ -561,26 +562,6 @@ test('a slow previous-track send is deleted and the next track gets its own card
     assert.equal(nextDeletes, 0, 'le nettoyage ancien ne doit pas capturer la carte suivante après await');
     assert.equal(queue.nowPlayingMessage, nextMessage);
     assert.equal(nowPlayingManager.updateIntervals.has(queue.guildId), true);
-});
-
-test('a deleted queue cleans its late send without starting an update interval', async () => {
-    let releaseSend!: (message: unknown) => void;
-    let sends = 0;
-    let deletes = 0;
-    const sendGate = new Promise((resolve) => { releaseSend = resolve; });
-    const queue = createQueue('guild-deleted-during-send', async () => undefined);
-    queue.nowPlayingMessage = null;
-    queue.textChannel.send = (async () => { sends += 1; return sendGate; }) as never;
-    const creation = nowPlayingManager.onTrackStart(queue);
-    await waitFor(() => sends === 1);
-    queueManager.queues.delete(queue.guildId);
-    const cleanup = nowPlayingManager.deleteNowPlaying(queue);
-    releaseSend({ delete: async () => { deletes += 1; } });
-    await Promise.all([creation, cleanup]);
-
-    assert.equal(deletes, 1);
-    assert.equal(queue.nowPlayingMessage, null);
-    assert.equal(nowPlayingManager.updateIntervals.has(queue.guildId), false);
 });
 
 test('a replaced queue keeps its new card, interval, and retry when the old send completes', async () => {

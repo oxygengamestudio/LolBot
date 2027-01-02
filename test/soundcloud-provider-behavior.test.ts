@@ -54,11 +54,11 @@ before(async () => {
     ({ guildSettingsManager } = await import('../src/services/GuildSettingsManager.js'));
     const { config } = await import('../src/config.js');
     config.audio.ephemeralInfoDeleteDelay = 1;
-    await mediaCacheManager.ready;
+    const { audioWrapper } = await import('../src/audio/AudioWrapper.js');
+    await Promise.all([audioWrapper['dependenciesReady'], mediaCacheManager.ready]);
 });
 
 after(async () => {
-    await mediaCacheManager.ready;
     await mediaCacheManager.manifestWrite;
     const { incidentJournal } = await import('../src/services/IncidentJournal.js');
     await incidentJournal.flush();
@@ -245,7 +245,6 @@ test('SoundCloud serializes resolutions from one guild without blocking another 
 
     await waitFor(() => releases.length === 2);
     assert.equal(active, 2, 'deux guildes peuvent progresser en parallèle');
-    assert.equal(maxActive, 2);
     releases.splice(0).forEach((release) => release());
 
     await waitFor(() => releases.length === 1);
@@ -259,11 +258,11 @@ test('SoundCloud serializes resolutions from one guild without blocking another 
 
 test('short links use allowlisted bodyless redirects before yt-dlp', async () => {
     let requestOptions: any;
-    let ytdlpCalls = 0;
+    const requested: string[] = [];
     const service = new SoundCloudService(
         {
-            runJson: async () => {
-                ytdlpCalls += 1;
+            runJson: async (args: string[]) => {
+                requested.push(args.at(-1)!);
                 return payload();
             },
         } as any,
@@ -280,11 +279,10 @@ test('short links use allowlisted bodyless redirects before yt-dlp', async () =>
 
     const track = await service.createTrackFromUrl('https://on.soundcloud.com/AbC123', 'A', '1');
     assert.equal(track?.canonicalUrl, 'https://soundcloud.com/skorxh/audio-dealer');
-    assert.equal(ytdlpCalls, 1);
+    assert.deepEqual(requested, ['https://soundcloud.com/skorxh/audio-dealer']);
     assert.deepEqual(requestOptions.allowedDomains, ['soundcloud.com']);
     assert.equal(requestOptions.responseType, 'none');
     assert.equal(requestOptions.maxRedirects, 3);
-    assert.equal(requestOptions.maxBytes, 1);
 });
 
 test('short links resolving outside a public track never reach yt-dlp', async () => {

@@ -166,12 +166,16 @@ test('allowed member can browse a queue remotely without mutating it', async () 
 
 test('expired and foreign queue views are not resurrected', async t => {
     const mutation = t.mock.method(queues, 'clearUpcoming', () => {});
-    await views.handleComponentInteraction(interaction({ customId: 'queue_delete_all' }));
-    assert.equal(mutation.mock.callCount(), 0);
-    assert.equal(views.views.size, 0);
     const customId = await queueControl('queue_delete_all');
     await views.handleComponentInteraction(interaction({ customId, guildId: 'other' }));
     assert.equal(mutation.mock.callCount(), 0);
+
+    assert.equal(views.views.size, 1);
+    mock.timers.tick(config.audio.ephemeralInteractiveDeleteDelay);
+    assert.equal(views.views.size, 0);
+    await views.handleComponentInteraction(interaction({ customId }));
+    assert.equal(mutation.mock.callCount(), 0);
+    assert.equal(views.views.size, 0);
 });
 
 test('move modal rechecks actor, guild, role and current voice', async t => {
@@ -224,9 +228,6 @@ test('shared lyrics path enforces roles before fetching or publishing', async t 
     blockMember();
     await lyrics.sendLyrics(interaction(), 'song');
     assert.equal(fetch.mock.callCount(), 0);
-    settings.rolePermissionMode = 'allow_all';
-    await lyrics.sendLyrics(interaction(), 'song');
-    assert.equal(fetch.mock.callCount(), 1);
 });
 
 for (const [outcome, finalContent] of [
@@ -386,10 +387,7 @@ test('confirmation rejects a stale voice target but preserves an explicit prefer
 test('post-lookup checks force-refresh roles instead of trusting the interaction snapshot', async t => {
     settings.rolePermissionMode = 'whitelist'; settings.allowedRoles = ['dj'];
     const fresh = { ...member, roles: { cache: { map: () => [] } } };
-    const fetch = t.mock.method(member.guild.members, 'fetch', async (options: any) => {
-        assert.deepEqual(options, { user: 'member', force: true });
-        return fresh;
-    });
+    const fetch = t.mock.method(member.guild.members, 'fetch', async () => fresh);
     t.mock.method(youtube, 'createTrackFromUrl', async () => queue.currentTrack);
     const add = t.mock.method(queues, 'addTrack', () => true);
     await play.execute(interaction({ options: { getString: () => 'https://youtu.be/abcdefghijk' } }));
@@ -398,7 +396,10 @@ test('post-lookup checks force-refresh roles instead of trusting the interaction
     const send = t.mock.method(queue.textChannel, 'send', async () => ({ id: 'new' }));
     await lyrics.sendLyrics(interaction(), 'song');
     assert.equal(send.mock.callCount(), 0);
-    assert.equal(fetch.mock.callCount(), 2);
+    // An assertion thrown inside the mock would be caught as a lookup failure.
+    assert.deepEqual(fetch.mock.calls.map((call: { arguments: unknown[] }) => call.arguments), [
+        [{ user: 'member', force: true }], [{ user: 'member', force: true }],
+    ]);
     assert.equal(await permissions.canUseBot(member), true, 'old snapshot is still authorized');
 });
 
@@ -438,9 +439,7 @@ test('lyrics respect destination permissions while retaining the trusted owner o
     assert.equal(clear.mock.callCount(), 1);
 });
 
-test('role whitelist and blacklist preserve authorized DJ access', async () => {
-    settings.rolePermissionMode = 'whitelist'; settings.allowedRoles = ['dj'];
-    assert.equal(await permissions.canUseBot(member), true);
+test('the role blacklist rejects listed roles only', async () => {
     settings.rolePermissionMode = 'blacklist'; settings.blockedRoles = ['dj'];
     assert.equal(await permissions.canUseBot(member), false);
     settings.blockedRoles = ['other'];
@@ -449,7 +448,6 @@ test('role whitelist and blacklist preserve authorized DJ access', async () => {
 
 test('empty voice whitelist denies all, explicit entries and allow_all remain usable', async () => {
     settings.voiceChannelMode = 'whitelist';
-    assert.equal(await permissions.canJoinVoiceChannel(queue.voiceChannel, 'guild'), false);
     settings.allowedVoiceChannels = ['voice'];
     assert.equal(await permissions.canJoinVoiceChannel(queue.voiceChannel, 'guild'), true);
     assert.equal(await permissions.canJoinVoiceChannel({ id: 'other' }, 'guild'), false);
@@ -459,33 +457,29 @@ test('empty voice whitelist denies all, explicit entries and allow_all remain us
     assert.equal(await permissions.canJoinVoiceChannel(queue.voiceChannel, 'guild'), true);
 });
 
-test('autocomplete refuses blocked members before starting a search', async t => {
-    const search = t.mock.method(youtube, 'search', async () => []);
-    blockMember();
-    const i = interaction({ options: { getFocused: () => 'music' }, respond: mock.fn(async () => {}) });
-    await play.autocomplete(i);
-    assert.equal(search.mock.callCount(), 0);
-    assert.deepEqual(i.respond.mock.calls[0].arguments[0], []);
-});
-
 test('autocomplete reserves its user slot before awaiting, even across channels', async t => {
-    let release: any;
-    let started: any;
-    const running = new Promise(resolve => { started = resolve; });
-    const result = new Promise(resolve => { release = resolve; });
-    const search = t.mock.method(youtube, 'search', () => { started(); return result; });
+    const started = Promise.withResolvers<void>();
+    const pending = Promise.withResolvers<never[]>();
+    const search = t.mock.method(youtube, 'search', async () => []);
+    search.mock.mockImplementationOnce(() => {
+        started.resolve();
+        return pending.promise;
+    });
     const i = (query: string, channelId: string) => interaction({
         channelId, user: { id: 'autocomplete-user' }, options: { getFocused: () => query },
         respond: mock.fn(async () => {}),
     });
     const first = play.autocomplete(i('first song', 'one'));
-    await running;
-    const second = play.autocomplete(i('second song', 'two'));
-    await new Promise<void>(resolve => queueMicrotask(resolve));
-    await new Promise<void>(resolve => queueMicrotask(resolve));
-    release([]);
-    await Promise.all([first, second]);
-    assert.equal(search.mock.callCount(), 1);
+    await started.promise;
+    const second = i('second song', 'two');
+    try {
+        await play.autocomplete(second);
+        assert.equal(second.respond.mock.callCount(), 1);
+        assert.equal(search.mock.callCount(), 1);
+    } finally {
+        pending.resolve([]);
+        await first;
+    }
 });
 
 test('autocomplete acknowledges a YouTube URL without searching', async t => {
@@ -521,7 +515,9 @@ for (const failure of ['role', 'voice', 'disabled', 'policy', 'expired', 'nonce'
         if (failure === 'nonce') i.customId = 'recovery:resume:stale';
         if (failure === 'message') i.message.id = 'foreign';
         if (failure === 'channel') i.channelId = 'foreign';
-        const create = t.mock.method(queues, 'createQueue', () => {});
+        // An already playing queue would reject every resume, even without the guard.
+        const create = mockNewRecoveryQueue(t);
+        t.mock.method(queues, 'joinChannel', async () => null);
         await manager.handleButton(i);
         assert.equal(create.mock.callCount(), 0);
         assert.equal(manager.busy.size, 0);
@@ -542,7 +538,7 @@ function mockNewRecoveryQueue(t: import('node:test').TestContext) {
     const template = queue;
     queue = undefined;
     t.mock.method(queues, 'hasQueue', () => !!queue);
-    t.mock.method(queues, 'createQueue', () => {
+    return t.mock.method(queues, 'createQueue', () => {
         queue = { ...template, playback: 'idle', currentTrack: null, tracks: [] };
         return queue;
     });

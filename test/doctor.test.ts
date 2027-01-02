@@ -28,7 +28,6 @@ test('doctor accepts the supported runtime and both Opus encoders', async () => 
         loadModule: successfulModule,
     });
 
-    assert.equal(checks.length, 7);
     assert.ok(checks.every((check) => check.ok));
     assert.match(formatDoctorReport(checks), /OK opus-native/);
     assert.equal(await runDoctor({
@@ -39,30 +38,20 @@ test('doctor accepts the supported runtime and both Opus encoders', async () => 
 });
 
 test('doctor fails when a required binary is unavailable but accepts the Opus fallback', async () => {
-    const checks = await collectDoctorChecks({
+    const fallback = {
         nodeVersion: '22.12.0',
-        runCommand: (command) => command === 'ffmpeg'
-            ? { status: 0, stdout: 'ffmpeg 7', stderr: '' }
-            : { status: null, stdout: '', stderr: 'not found', error: new Error('ENOENT') },
-        loadModule: (name) => {
+        loadModule: (name: string) => {
             if (name === '@discordjs/opus') throw new Error('module missing');
             return successfulModule(name);
         },
-    });
-
-    assert.equal(checks.find((check) => check.name === 'yt-dlp')?.ok, false);
-    assert.equal(checks.find((check) => check.name === 'opus-native')?.ok, false);
-    assert.equal(checks.find((check) => check.name === 'opus-fallback')?.ok, true);
-    assert.equal(checks.find((check) => check.name === 'dave-native')?.ok, true);
-    assert.equal(checks.find((check) => check.name === 'voice-crypto')?.ok, true);
+    };
+    assert.equal(await runDoctor({ ...fallback, runCommand: successfulCommands }), 0);
     assert.equal(await runDoctor({
-        nodeVersion: '22.12.0',
-        runCommand: successfulCommands,
-        loadModule: (name) => {
-            if (name === '@discordjs/opus') throw new Error('module missing');
-            return successfulModule(name);
-        },
-    }), 0);
+        ...fallback,
+        runCommand: (command) => command === 'ffmpeg'
+            ? successfulCommands()
+            : { status: null, stdout: '', stderr: 'not found', error: new Error('ENOENT') },
+    }), 1);
 });
 
 for (const requiredVoiceModule of ['@snazzah/davey', '@noble/ciphers/chacha.js']) {

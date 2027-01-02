@@ -505,7 +505,10 @@ test('a late /stop cancels only the earlier pending request in its voice channel
 });
 
 for (const existing of [true, false]) {
-    for (const complete of ['neither', 'earlier', 'later', 'both', 'reversed']) {
+    // With no queue and both requests pending the preceding test also checks the player calls.
+    const orders = ['earlier', 'later', 'both', 'reversed'];
+    if (existing) orders.push('neither');
+    for (const complete of orders) {
         test(`a delayed stop respects the order of searches (existing=${existing}, resolved=${complete})`, async t => {
             playback(t);
             if (existing) await playing('A');
@@ -544,39 +547,38 @@ test('a command that starts an older pending track does not count towards immedi
     assert.equal(timer.mock.callCount(), 0);
 });
 
-for (const count of [5, 20]) {
-    test(`one stop and restart among ${count} concurrent /play requests for the same title remain local`, async t => {
-        const { starts } = playback(t);
-        const baseline = telemetry.getSnapshot().activePlaybacks!;
-        const guilds = Array.from({ length: count }, (_, index) => {
-            const id = `burst-${count}-${index}`;
-            const item = { ...first, requestedBy: id };
-            return { id, item, gate: delayed(item) };
-        });
-        t.after(() => {
-            for (const { id } of guilds) if (queues.hasQueue(id)) queues.deleteQueue(id, true);
-        });
-        const byId = new Map(guilds.map(server => [server.id, server]));
-        t.mock.method(youtube, 'createTrackFromUrl', async (
-            url: string, _name: string, _userId: string, context: { scopeKey: string }
-        ) => url === second.url ? second : byId.get(context.scopeKey)!.gate.lookup());
-        const finish = await Promise.all(guilds.map(({ id, gate }) => gate.start(request(id, first.url).command)));
-        const interrupted = guilds[0].id;
-        await stop(request(interrupted).command);
-        await play(request(interrupted, second.url).command);
-        await Promise.all(finish.reverse().map(done => done()));
-        assert.equal(starts.length, count);
-        assert.equal(telemetry.getSnapshot().activePlaybacks, baseline + count);
-        for (const { id, item } of guilds) {
-            const queue = queues.getQueue(id)!;
-            assert.equal(queue.currentTrack, id === interrupted ? second : item);
-            assert.deepEqual(queue.tracks, []);
-        }
-        await Promise.all(guilds.map(({ id }) => leave(request(id).command)));
-        assert.equal(telemetry.getSnapshot().activePlaybacks, baseline);
-        assert.ok(guilds.every(({ id }) => !queues.hasQueue(id)));
+test('one stop and restart among 20 concurrent /play requests for the same title remain local', async t => {
+    const count = 20;
+    const { starts } = playback(t);
+    const baseline = telemetry.getSnapshot().activePlaybacks!;
+    const guilds = Array.from({ length: count }, (_, index) => {
+        const id = `burst-${count}-${index}`;
+        const item = { ...first, requestedBy: id };
+        return { id, item, gate: delayed(item) };
     });
-}
+    t.after(() => {
+        for (const { id } of guilds) if (queues.hasQueue(id)) queues.deleteQueue(id, true);
+    });
+    const byId = new Map(guilds.map(server => [server.id, server]));
+    t.mock.method(youtube, 'createTrackFromUrl', async (
+        url: string, _name: string, _userId: string, context: { scopeKey: string }
+    ) => url === second.url ? second : byId.get(context.scopeKey)!.gate.lookup());
+    const finish = await Promise.all(guilds.map(({ id, gate }) => gate.start(request(id, first.url).command)));
+    const interrupted = guilds[0].id;
+    await stop(request(interrupted).command);
+    await play(request(interrupted, second.url).command);
+    await Promise.all(finish.reverse().map(done => done()));
+    assert.equal(starts.length, count);
+    assert.equal(telemetry.getSnapshot().activePlaybacks, baseline + count);
+    for (const { id, item } of guilds) {
+        const queue = queues.getQueue(id)!;
+        assert.equal(queue.currentTrack, id === interrupted ? second : item);
+        assert.deepEqual(queue.tracks, []);
+    }
+    await Promise.all(guilds.map(({ id }) => leave(request(id).command)));
+    assert.equal(telemetry.getSnapshot().activePlaybacks, baseline);
+    assert.ok(guilds.every(({ id }) => !queues.hasQueue(id)));
+});
 
 test('same member in different guilds and concurrent requests in other voice channels remain independent', async t => {
     const { starts } = playback(t);

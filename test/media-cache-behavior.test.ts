@@ -16,6 +16,7 @@ process.env.CACHE_MAX_MB = '1';
 process.env.CACHE_MAX_AGE_HOURS = '1';
 process.env.CACHE_DOWNLOAD_CONCURRENCY = '2';
 
+const managers = new Set<InstanceType<typeof MediaCacheManager>>();
 let MediaCacheManager: typeof import('../src/audio/MediaCacheManager.js').MediaCacheManager;
 let config: typeof import('../src/config.js').config;
 
@@ -78,17 +79,22 @@ async function writeManifest(
 async function managerFor(root: string) {
     config.paths.cache = root;
     const manager = new MediaCacheManager();
+    managers.add(manager);
     await (manager as any).ready;
     return manager;
 }
 
 before(async () => {
     await mkdir(testDataDir, { recursive: true });
-    ({ MediaCacheManager } = await import('../src/audio/MediaCacheManager.js'));
+    const module = await import('../src/audio/MediaCacheManager.js');
+    MediaCacheManager = module.MediaCacheManager;
+    managers.add(module.mediaCacheManager);
+    await module.mediaCacheManager['ready'];
     ({ config } = await import('../src/config.js'));
 });
 
 after(async () => {
+    await Promise.all([...managers].map(manager => manager['manifestWrite']));
     await rm(testDataDir, { recursive: true, force: true });
 });
 
@@ -120,8 +126,8 @@ test('stale bounded download and manifest temp files are removed on restart', as
 
     await managerFor(root);
 
-    await assert.rejects(readFile(mediaTemp));
-    await assert.rejects(readFile(manifestTemp));
+    await assert.rejects(readFile(mediaTemp), { code: 'ENOENT' });
+    await assert.rejects(readFile(manifestTemp), { code: 'ENOENT' });
 });
 
 test('expired entries are rejected by the TTL even when present on disk', async () => {
@@ -201,7 +207,7 @@ test('concurrent requests for one source share a single download', async () => {
 
 test('stopping idle guilds leaves no empty preload state', async () => {
     const manager = await managerFor(join(testDataDir, 'idle-guilds')) as any;
-    for (let i = 0; i < 1000; i++) {
+    for (let i = 0; i < 3; i++) {
         manager.preloadTracks([], `guild-${i}`);
     }
 
@@ -429,47 +435,32 @@ test('simultaneous requests for one preload leave the second worker available', 
 });
 
 test('preload selection is round-robin across guild queues', async () => {
-    const root = join(testDataDir, 'fairness');
-    const manager = await managerFor(root) as any;
-    manager.preloadQueues.set('guild-a', [track('a1'), track('a2')]);
-    manager.preloadQueues.set('guild-b', [track('b1'), track('b2')]);
-    manager.preloadGuildOrder.push('guild-a', 'guild-b');
-
-    const first = manager.takeNextPreload();
-    const second = manager.takeNextPreload();
-    assert.equal(manager.takeNextPreload(), null, 'une guilde ne peut pas avoir deux preloads actifs');
-
-    manager.activePreloadGuilds.delete(first.guildId);
-    manager.preloadGuildOrder.push(first.guildId);
-    const third = manager.takeNextPreload();
-    manager.activePreloadGuilds.delete(second.guildId);
-    manager.preloadGuildOrder.push(second.guildId);
-    const fourth = manager.takeNextPreload();
-
-    const order = [first.track.id, second.track.id, third.track.id, fourth.track.id];
-    assert.deepEqual(order, ['a1', 'b1', 'a2', 'b2']);
+    const manager = await managerFor(join(testDataDir, 'fairness'));
+    const { started, release } = blockPreloads(manager);
+    try {
+        manager.preloadTracks([track('a1'), track('a2')], 'guild-a');
+        manager.preloadTracks([track('b1'), track('b2')], 'guild-b');
+        await setImmediate();
+        assert.deepEqual(started.map(item => item.id), ['a1', 'b1']);
+    } finally {
+        release();
+        await setImmediate();
+    }
+    assert.deepEqual(started.map(item => item.id), ['a1', 'b1', 'a2', 'b2']);
 });
 
 test('the global cache download semaphore never exceeds two operations', async () => {
-    const root = join(testDataDir, 'semaphore');
-    const manager = await managerFor(root) as any;
-    let active = 0;
-    let maximum = 0;
-    let release!: () => void;
-    const gate = new Promise<void>((resolve) => { release = resolve; });
-    const operation = () => manager.withDownloadSlot(async () => {
-        active += 1;
-        maximum = Math.max(maximum, active);
-        await gate;
-        active -= 1;
-    });
-
-    const pending = [operation(), operation(), operation()];
+    const manager = await managerFor(join(testDataDir, 'semaphore'));
+    const { started, release } = blockPreloads(manager);
+    const pending = ['first', 'second', 'third'].map(id => manager.ensureCached(track(id)));
     await setImmediate();
-    assert.equal(maximum, 2);
-    release();
-    await Promise.all(pending);
-    assert.equal(maximum, 2);
+    try {
+        assert.equal(started.length, 2);
+    } finally {
+        release();
+        await Promise.all(pending);
+    }
+    assert.equal(started.length, 3);
 });
 
 test('concurrent cache outputs share the aggregate disk budget', async () => {

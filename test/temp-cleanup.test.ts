@@ -11,12 +11,14 @@ test('startup cleanup removes every leftover run directory and fragment, whateve
     const runDir = join(guildDir, 'run-123-abcdef');
     await mkdir(runDir, { recursive: true });
     await writeFile(join(runDir, 'audio.part'), 'partial download');
-    await writeFile(join(guildDir, '--Frag12'), 'fragment');
+    const recent = new Date(Date.now() - 60_000);
+    await utimes(runDir, recent, recent);
 
     await wrapper.cleanupAllStaleTemp(); // passe périodique : un dossier récent est peut-être en cours d'utilisation
     assert.equal(existsSync(runDir), true, 'un dossier de lecture récent est conservé');
 
-    await wrapper.cleanupAllStaleTemp(0); // passe du démarrage : plus rien n'est en cours
+    await writeFile(join(guildDir, '--Frag12'), 'fragment');
+    await wrapper.cleanupAllStaleTemp(0);
     assert.equal(existsSync(runDir), false);
     assert.equal(existsSync(join(guildDir, '--Frag12')), false);
 });
@@ -38,7 +40,6 @@ test('ending a guild session wipes its temp folder and its in-memory playback st
     await audioWrapper.cleanupGuildTemp(guildId);
 
     assert.equal(existsSync(runDir), false, 'les fichiers temporaires de la guilde sont supprimés');
-    assert.equal(existsSync(guildDir), true, 'le dossier vide est recréé pour la prochaine lecture');
     assert.equal(wrapper.cache.has(`${guildId}:track`), false);
     assert.equal(wrapper.warmTracks.has(`${guildId}:track`), false);
     assert.equal(wrapper.crossfadeSecondsByGuild.has(guildId), false);

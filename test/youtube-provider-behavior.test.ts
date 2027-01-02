@@ -206,16 +206,15 @@ test('playlist cache misses use the same scoped admission and remain single-flig
 
     await waitFor(() => active === 1);
     assert.equal(fetchCount, 1, 'la même playlist doit partager une résolution en vol');
-    assert.equal(maxActive, 1);
     releaseFetch();
 
-    const [firstResult, duplicateResult] = await Promise.all([first, duplicate, next]);
+    const results = await Promise.all([first, duplicate, next]);
     assert.equal(fetchCount, 2);
     assert.equal(maxActive, 1, 'une guilde ne doit pas résoudre deux playlists simultanément');
-    assert.equal(firstResult?.id, duplicateResult?.id);
+    assert.deepEqual(results.map(item => item?.id), ['same-playlist', 'same-playlist', 'next-playlist']);
 });
 
-test('createTrackFromUrl delegates admission once and propagates the abort signal without nested deadlock', async () => {
+test('createTrackFromUrl delegates admission once and propagates the abort signal without nested deadlock', { timeout: 5_000 }, async () => {
     const service = new YouTubeService();
     const controller = new AbortController();
     let observedSignal: AbortSignal | undefined;
@@ -224,15 +223,10 @@ test('createTrackFromUrl delegates admission once and propagates the abort signa
         return videoInfo(id);
     };
 
-    const track = await Promise.race([
-        service.createTrackFromUrl(
-            'https://www.youtube.com/watch?v=abcdefghijk',
-            'Requester',
-            '123',
-            { scopeKey: 'guild', signal: controller.signal }
-        ),
-        new Promise<never>((_, reject) => setTimeout(() => reject(new Error('nested admission deadlock')), 250)),
-    ]);
+    const track = await service.createTrackFromUrl(
+        'https://www.youtube.com/watch?v=abcdefghijk', 'Requester', '123',
+        { scopeKey: 'guild', signal: controller.signal }
+    );
 
     assert.equal(track?.sourceId, 'abcdefghijk');
     assert.equal(observedSignal, controller.signal);

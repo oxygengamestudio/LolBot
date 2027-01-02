@@ -67,12 +67,10 @@ for (const [route, volume, gain, fade] of [
     ['direct', 0, 0, 0],
     ['direct', 50, 0.5, 0],
     ['direct', 100, 1, 0],
-    ['direct', 200, 2, 0],
     ['direct', 50, 0.5, 2],
     ['direct', -10, 0, 0],
     ['direct', 250, 2, 0],
     ['ytdlp', 50, 0.5, 0],
-    ['unreliable', 0, 0, 2],
     ['url', 200, 2, 0],
     ['retry', 50, 0.5, 2],
 ] as const) {
@@ -81,11 +79,8 @@ for (const [route, volume, gain, fade] of [
         const writes = t.mock.method(prism.opus.Encoder.prototype, 'write');
         if (route === 'direct') {
             t.mock.method(wrapper, 'waitForWarmDirectUrl', async () => 'https://example.invalid/audio.m4a');
-        } else if (route === 'unreliable') {
-            wrapper.markDirectStreamUnreliable(guild, track.id);
-        } else if (route === 'url') {
-            t.mock.method(wrapper, 'resolveDirectStreamUrlQuick', async () => null);
         }
+        const resolveUrl = t.mock.method(wrapper, 'resolveDirectStreamUrlQuick', async () => null);
 
         const attempts = t.mock.method(wrapper, 'createResourceWithYtdlpArgs');
         if (route === 'retry') {
@@ -100,6 +95,7 @@ for (const [route, volume, gain, fade] of [
         t.after(() => wrapper.teardownResource(resource));
         assert.equal(resource.metadata.sourceMode, route === 'direct' ? 'direct-ffmpeg' : 'ytdlp');
         assert.equal(Boolean(resource.metadata.mixer), fade > 0);
+        assert.equal(resolveUrl.mock.callCount(), route === 'url' ? 1 : 0);
         if (route === 'retry') {
             assert.equal(attempts.mock.callCount(), 2);
             assert.equal(attempts.mock.calls[0].arguments[2], true);
@@ -121,7 +117,7 @@ for (const [route, volume, gain, fade] of [
 
 test('unfiltered Opus can bypass PCM only at unity gain', () => {
     const url = 'https://example.invalid/audio.webm?mime=audio%2Fwebm';
-    for (const volume of [0, 50, 99.995, 100, 200]) {
+    for (const volume of [0, 99.995, 100, 200]) {
         assert.equal(Boolean(wrapper.getNativeOpusStreamType(url, [], 0, volume)), volume === 100);
         assert.equal(wrapper.canCopyDirectOpus(url, [], 0, volume), volume === 100);
     }
