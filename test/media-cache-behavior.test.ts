@@ -160,14 +160,32 @@ test('removing a file absorbs pending touches and a hit during the write gets it
     await manager.getTrackPath('keep');
     release.resolve();
     await final;
-    t.mock.timers.tick(6_000);
-    await manager['manifestWrite'];
     assert.equal(persist.mock.callCount(), 2);
+    assert.equal(manager['manifestTouchTimer'], undefined);
     const data = await readFile(join(root, 'audio', 'manifest.json'), 'utf8');
     const { entries } = JSON.parse(data);
     assert.equal(entries.length, 1);
     assert.equal(entries[0].cacheKey, 'youtube:keep');
     assert.equal(entries[0].lastUsedAt, now + 1_000);
+});
+
+test('failed manifest flushes report the error and retry only on a later request', async t => {
+    const root = join(testDataDir, 'retry-flush');
+    const now = Date.now();
+    await writeManifest(root, [{ id: 'hit', size: 32, lastUsedAt: now - 60_000 }]);
+    const manager = await managerFor(root);
+    t.mock.timers.enable({ apis: ['Date', 'setTimeout'], now });
+    const persist = t.mock.method(manager as any, 'persistManifestNow');
+    persist.mock.mockImplementationOnce(async () => { throw new Error('disk full'); });
+    await manager.getTrackPath('hit');
+    await assert.rejects(manager.flushManifest(), /disk full/);
+    t.mock.timers.tick(60_000);
+    assert.equal(persist.mock.callCount(), 1);
+    await manager.flushManifest();
+    await manager.flushManifest();
+    assert.equal(persist.mock.callCount(), 2);
+    const data = await readFile(join(root, 'audio', 'manifest.json'), 'utf8');
+    assert.equal(JSON.parse(data).entries[0].lastUsedAt, now);
 });
 
 test('stale bounded download and manifest temp files are removed on restart', async () => {

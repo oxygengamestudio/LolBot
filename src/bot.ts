@@ -1119,7 +1119,10 @@ async function gracefulShutdown(reason: NodeJS.Signals | 'unhandledRejection' | 
         exitCode = exitCode || 1;
     });
     await incidentJournal.flush();
-    await mediaCacheManager.flushManifest();
+    await mediaCacheManager.flushManifest().catch((error) => {
+        log.error('Impossible de vider le manifeste du cache avant arrêt', error);
+        exitCode = exitCode || 1;
+    });
 
     try {
         processLock?.release();

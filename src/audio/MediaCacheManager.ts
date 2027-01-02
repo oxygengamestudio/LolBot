@@ -88,6 +88,7 @@ export class MediaCacheManager {
     private preloadWorkers = 0;
     private manifestWrite: Promise<void> = Promise.resolve();
     private manifestDirty = false;
+    private manifestError?: Error;
     private manifestTouchTimer?: NodeJS.Timeout;
     private warnedUnsafeYtdlpExtraArgsIgnored = false;
     private reservedOutputBytes = 0;
@@ -968,13 +969,16 @@ export class MediaCacheManager {
 
     async flushManifest(): Promise<void> {
         await this.ready;
-        // A hit or an eviction may arrive while the current snapshot is on disk.
+        // Retry a previous failure on explicit flush, never in an automatic loop.
+        if (this.manifestError) this.scheduleManifestPersist();
+        // A hit or an eviction may arrive while a snapshot is being written.
         let pending: Promise<void>;
         do {
             if (this.manifestTouchTimer) this.scheduleManifestPersist();
             pending = this.manifestWrite;
             await pending;
         } while (this.manifestTouchTimer || pending !== this.manifestWrite);
+        if (this.manifestError) throw this.manifestError;
     }
 
     private scheduleManifestPersist(): void {
@@ -985,8 +989,12 @@ export class MediaCacheManager {
         this.manifestDirty = true;
         this.manifestWrite = this.manifestWrite.then(async () => {
             this.manifestDirty = false;
+            this.manifestError = undefined;
             await this.persistManifestNow();
-        }).catch((error) => log.warn('Écriture du manifest cache impossible', error));
+        }).catch((error) => {
+            this.manifestError = error instanceof Error ? error : new Error(String(error));
+            log.warn('Écriture du manifest cache impossible', error);
+        });
     }
 
     private async persistManifestNow(): Promise<void> {
