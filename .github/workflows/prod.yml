@@ -63,6 +63,7 @@ jobs:
           push: false
           provenance: false
           build-args: |
+            NPM_CONFIG_AUDIT=false
             BOT_BUILD_SHA=${{ github.sha }}
           tags: |
             ${{ steps.image.outputs.image }}:prod

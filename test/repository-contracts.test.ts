@@ -38,6 +38,12 @@ function assertRuntimeImageContract(source: string): void {
 }
 
 test('deployment workflows cannot skip the shared quality gate', async () => {
+    const dockerfile = await read('Dockerfile');
+    const [build, runtime] = dockerfile.split('FROM ${NODE_BASE} AS runtime');
+    // Keep audits enabled by default for local builds and out of the shipped environment.
+    assert.match(build, /FROM .* AS build[\s\S]*\nARG NPM_CONFIG_AUDIT=true\n[\s\S]*RUN npm ci\b/);
+    assert.doesNotMatch(build, /--no-audit|--audit=false/);
+    assert.doesNotMatch(runtime, /NPM_CONFIG_AUDIT/);
     const expectedRefs = new Map([
         ['preprod-pterodactyl.yml', 'refs/heads/pre-prod'],
         ['prod.yml', 'refs/heads/main'],
@@ -47,6 +53,10 @@ test('deployment workflows cannot skip the shared quality gate', async () => {
         assert.match(source, /uses:\s+\.\/\.github\/workflows\/quality\.yml/);
         assert.doesNotMatch(source, /No test\/\*\.test\.ts files found|compgen/);
         assert.match(source, /needs:\s+quality/);
+        const docker = source.split('\n  docker:')[1].split('\n  restart:')[0];
+        assert.match(docker, /\n    needs: quality\n/);
+        assert.match(docker, /build-args: \|\n +NPM_CONFIG_AUDIT=false\n +BOT_BUILD_SHA=/);
+        assert.doesNotMatch(docker, /always\(\)|continue-on-error: true/);
         assert.match(source, /dist\/doctor\.js/);
         assert.ok(source.includes(`if: github.ref == '${expectedRef}'`));
         const trivyGate = source.match(
