@@ -242,7 +242,16 @@ export class YouTubeService implements MediaProvider {
             return current;
         }
 
-        const pending = this.withProviderPermit(context, () => this.fetchIndependentSearch(query, maxResults, context))
+        const pending = this.withProviderPermit(context, async () => {
+            // Another search can populate the cache while this request waits for admission.
+            const latest = this.searchCache.get(cacheKey);
+            // An empty or entirely filtered suggestion list must not suppress a queued retry.
+            if (latest && latest !== cached && latest.expiresAt > Date.now()
+                && this.rankSearchResults(query, latest.results).some(result => result.score >= 0)) {
+                return latest.results;
+            }
+            return this.fetchIndependentSearch(query, maxResults, context);
+        })
             .finally(() => {
                 if (this.searchInFlight.get(inFlightKey) === pending) {
                     this.searchInFlight.delete(inFlightKey);
