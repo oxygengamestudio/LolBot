@@ -1,4 +1,4 @@
-import { existsSync, mkdirSync } from 'fs';
+import { existsSync, lstatSync, mkdirSync } from 'fs';
 import { readFile } from 'fs/promises';
 import { writeJsonAtomic } from '../utils/atomicJson.js';
 import { join } from 'path';
@@ -139,6 +139,14 @@ export class GuildSettingsManager {
         return this.cache.get(guildId)?.queueRecoveryEnabled;
     }
 
+    /** Startup must not create defaults or cache a miss ahead of a real request. */
+    hasSettings(guildId: string): boolean {
+        if (!/^\d{17,20}$/.test(guildId)) throw new Error('Invalid guild ID');
+        return this.cache.has(guildId) || this.loads.has(guildId) || this.mutations.has(guildId) ||
+            !!lstatSync(this.getFilePath(guildId), { throwIfNoEntry: false }) ||
+            !!lstatSync(this.getLegacyPath(guildId), { throwIfNoEntry: false });
+    }
+
     async getSettings(guildId: string): Promise<GuildSettings> {
         if (!/^\d{17,20}$/.test(guildId)) throw new Error('Invalid guild ID');
         if (this.cache.has(guildId)) {
@@ -167,7 +175,7 @@ export class GuildSettingsManager {
 
     private async loadSettings(guildId: string): Promise<GuildSettings> {
         const filePath = this.getFilePath(guildId);
-        const legacyPath = join(this.dataDir, 'guilds', `${guildId}.json`);
+        const legacyPath = this.getLegacyPath(guildId);
 
         if (!existsSync(filePath)) {
             if (existsSync(legacyPath)) {
@@ -259,6 +267,10 @@ export class GuildSettingsManager {
 
     private getFilePath(guildId: string): string {
         return join(this.guildsDir, guildId, 'settings.json');
+    }
+
+    private getLegacyPath(guildId: string): string {
+        return join(this.dataDir, 'guilds', `${guildId}.json`);
     }
 
     private serializeSettings(guildId: string, settings: GuildSettings): StoredGuildSettings {

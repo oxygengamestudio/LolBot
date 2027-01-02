@@ -1,4 +1,4 @@
-import { readFile, stat, unlink } from 'node:fs/promises';
+import { lstat, readFile, stat, unlink } from 'node:fs/promises';
 import { join } from 'node:path';
 import { config } from '../config.js';
 import type { GuildQueue, Track } from '../types/index.js';
@@ -65,6 +65,16 @@ export class QueueRecoveryStore {
     private path(guildId: string): string {
         if (!/^\d{17,20}$/.test(guildId)) throw new Error('Invalid guild ID');
         return join(this.directory, guildId, 'queue-recovery.json');
+    }
+
+    async exists(guildId: string): Promise<boolean> {
+        try {
+            await lstat(this.path(guildId));
+            return true;
+        } catch (error) {
+            if ((error as NodeJS.ErrnoException).code === 'ENOENT') return false;
+            throw error;
+        }
     }
 
     async load(guildId: string): Promise<QueueSnapshot | null> {
