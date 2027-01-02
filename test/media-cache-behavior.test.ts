@@ -277,6 +277,44 @@ for (const step of ['stat', 'rename'] as const) {
     });
 }
 
+test('a retried legacy rename keeps the downloaded media usable on the same restart', async (t) => {
+    const root = join(testDataDir, 'legacy-retry');
+    const audio = join(root, 'audio');
+    const legacy = join(audio, 'old.webm');
+    const canonical = fileName('youtube:old', 'webm');
+    const manifestEntry = async () => JSON.parse(await readFile(join(audio, 'manifest.json'), 'utf8')).entries[0];
+    await mkdir(audio, { recursive: true });
+    await writeFile(legacy, 'cached bytes');
+
+    const { rename } = fs;
+    let attempts = 0;
+    const spy = t.mock.method(fs, 'rename', async (from: string, to: string) => {
+        if (from === legacy && ++attempts === 1) throw new Error('temporarily busy');
+        await rename(from, to);
+    });
+    syncBuiltinESMExports();
+    t.after(() => {
+        spy.mock.restore();
+        syncBuiltinESMExports();
+    });
+
+    await managerFor(root);
+    const original = await manifestEntry();
+    assert.equal(original.file, 'old.webm');
+    const second = await managerFor(root);
+    assert.equal(attempts, 2);
+    const download = t.mock.method(second as any, 'downloadTrack', async () => null);
+    const path = await second.ensureCached(track('old'));
+    assert.equal(download.mock.callCount(), 0);
+    assert.equal(path, join(audio, canonical));
+    assert.equal(await readFile(path, 'utf8'), 'cached bytes');
+    await (second as any).manifestWrite;
+    const saved = await manifestEntry();
+    assert.equal(saved.file, canonical);
+    assert.equal(saved.downloadedAt, original.downloadedAt);
+    assert.equal((await managerFor(root)).getCacheSize(), 1);
+});
+
 test('a failed media rename cleans the temporary output before returning the budget', async () => {
     const root = join(testDataDir, 'failed-rename');
     const manager = await managerFor(root);

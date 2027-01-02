@@ -216,9 +216,14 @@ export class MediaCacheManager {
                 identity = this.normalizeIdentity(legacyId);
                 const migratedPath = this.getPathFor(identity.cacheKey, extension);
                 if (!existsSync(migratedPath)) {
-                    await rename(originalPath, migratedPath).catch(() => undefined);
-                    if (existsSync(migratedPath)) {
+                    try {
+                        await rename(originalPath, migratedPath);
                         finalPath = migratedPath;
+                        // Un essai précédent a pu enregistrer l'ancien nom dans le manifeste.
+                        const indexed = this.entries.get(identity.cacheKey);
+                        if (indexed?.path === originalPath) indexed.path = migratedPath;
+                    } catch {
+                        // Le fichier reste utilisable sous son ancien nom jusqu'au prochain démarrage.
                     }
                 }
             }
