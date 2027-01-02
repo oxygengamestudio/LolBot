@@ -298,3 +298,67 @@ test('negative metadata results use the short TTL and are fetched again after ex
     assert.equal(await service.getVideoInfo('missing'), null);
     assert.equal(fetchCount, 2, 'un résultat négatif expiré doit être résolu à nouveau');
 });
+
+test('Data API field masks preserve playlist metadata and match durations by id', async () => {
+    const high = { url: 'large' };
+    const small = { url: 'small' };
+    const thumbnails = { high, default: small };
+    const results = [];
+    for (const full of [true, false]) {
+        const service = new YouTubeService();
+        service.apiKey = 'test';
+        service.getPlaylistTracksWithYtdlp = () => assert.fail('unexpected fallback');
+        const extra = full ? { description: 'Unused', publishedAt: '2026-01-01T00:00:00Z' } : {};
+        const responses = [
+            [{ snippet: { ...extra, title: 'Rock &amp; pop' } }],
+            [
+                { snippet: { ...extra, resourceId: { videoId: 'a' }, title: 'A &amp; B', thumbnails } },
+                { snippet: { title: 'Unavailable' } },
+                { snippet: { resourceId: { videoId: 'b' }, title: 'B', thumbnails: { default: small } } },
+                { snippet: { resourceId: { videoId: 'c' } } },
+            ],
+            [{ id: 'b', contentDetails: { duration: 'PT3M' } }, { id: 'a', contentDetails: { duration: 'PT1M2S' } }],
+        ];
+        const requests: URL[] = [];
+        service.fetchJson = async (url: string) => {
+            requests.push(new URL(url));
+            const items = responses.shift();
+            return full ? { items, etag: 'unused', pageInfo: { totalResults: items?.length } } : { items };
+        };
+
+        const playlist = await service.getPlaylistTracks('list', 'Listener', '1');
+        assert.deepEqual(requests.map(({ pathname, searchParams }) =>
+            [pathname.split('/').pop(), searchParams.get('part'), searchParams.get('fields')]), [
+            ['playlists', 'snippet', 'items/snippet/title'],
+            ['playlistItems', 'snippet', 'items(snippet(title,resourceId/videoId,thumbnails(high/url,default/url)))'],
+            ['videos', 'contentDetails', 'items(id,contentDetails/duration)'],
+        ]);
+        assert.equal(requests[2].searchParams.get('id'), 'a,b,c');
+        results.push(playlist);
+    }
+
+    assert.deepEqual(results[1], results[0]);
+    const playlist = results[1];
+    assert.equal(playlist.title, 'Rock & pop');
+    assert.deepEqual(playlist.tracks.map((track: any) => [track.id, track.title, track.duration, track.thumbnail]), [
+        ['a', 'A & B', 62, 'large'], ['b', 'B', 180, 'small'], ['c', 'Unknown title', 0, ''],
+    ]);
+});
+
+test('an empty playlist returns null but failed duration lookup still falls back', async (t) => {
+    const service = new YouTubeService();
+    service.apiKey = 'test';
+    t.mock.method(console, 'warn', () => {});
+    const fallback = t.mock.fn(async () => ({ title: 'Backup', entries: [{ id: 'abcdefghijk' }] }));
+    service.runYtdlpJson = fallback;
+    service.fetchJson = async () => ({});
+    assert.equal(await service.getPlaylistTracks('missing', 'A', '1'), null);
+    assert.equal(fallback.mock.callCount(), 0);
+
+    service.fetchJson = async (url: string) => {
+        if (new URL(url).pathname.endsWith('/videos')) throw new Error('test failure');
+        return { items: [{ snippet: { title: 'List', resourceId: { videoId: 'abcdefghijk' } } }] };
+    };
+    assert.equal((await service.getPlaylistTracks('list', 'A', '1'))?.title, 'Backup');
+    assert.equal(fallback.mock.callCount(), 1);
+});

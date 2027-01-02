@@ -826,6 +826,7 @@ export class YouTubeService implements MediaProvider {
     ): Promise<PlaylistInfo | null> {
         const playlistParams = new URLSearchParams({
             part: 'snippet',
+            fields: 'items/snippet/title',
             id: playlistId,
             key: this.apiKey!,
         });
@@ -838,6 +839,7 @@ export class YouTubeService implements MediaProvider {
 
         const itemsParams = new URLSearchParams({
             part: 'snippet',
+            fields: 'items(snippet(title,resourceId/videoId,thumbnails(high/url,default/url)))',
             playlistId,
             maxResults: config.audio.maxPlaylistTracks.toString(),
             key: this.apiKey!,
@@ -858,6 +860,7 @@ export class YouTubeService implements MediaProvider {
 
         const detailsParams = new URLSearchParams({
             part: 'contentDetails',
+            fields: 'items(id,contentDetails/duration)',
             id: videoIds.join(','),
             key: this.apiKey!,
         });
