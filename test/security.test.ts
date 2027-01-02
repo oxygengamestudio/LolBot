@@ -387,6 +387,16 @@ test('lyrics keep a source at the exact limit whole', async t => {
 
 const lyricsFixture = { title: 'T', artist: 'A', url: fixtureUrl, lyrics: 'x' };
 
+function lyricsMessage(t: TestContext, id: string) {
+    return { id, delete: t.mock.fn(async () => {}) };
+}
+
+async function settleLyricsPublication(publication: Promise<unknown>) {
+    await publication;
+    // Let cleanup run if it was queued separately from the interaction response.
+    await new Promise(resolve => setImmediate(resolve));
+}
+
 function existingLyrics(t: TestContext) {
     const remove = t.mock.fn(async () => {});
     const previous = queue.lyricsMessages = [{ id: 'previous', delete: remove }];
@@ -436,45 +446,116 @@ test('a final button serialization failure keeps the old batch and sends no frag
 test('a rejected Discord send keeps the old batch, releases the reservation and permits a retry', async t => {
     const unchanged = existingLyrics(t);
     const oldDelete = queue.lyricsMessages[0].delete;
+    const abandoned = lyricsMessage(t, 'abandoned');
+    const published = [lyricsMessage(t, '1'), lyricsMessage(t, '2')];
     t.mock.method(genius, 'getLyrics', async () => ({ ...lyricsFixture, lyrics: 'x'.repeat(2300) }));
     let rejectAt = 1;
     let sends = 0;
     queue.textChannel.send = async () => {
         if (++sends === rejectAt) throw new Error('Discord rejected message');
         unchanged();
-        return { id: String(sends) };
+        return rejectAt ? abandoned : published[sends - 1];
     };
     for (rejectAt of [1, 2]) {
         sends = 0;
         const request = interaction({ replied: true });
-        await lyrics.sendLyrics(request, 'fixture');
+        await settleLyricsPublication(lyrics.sendLyrics(request, 'fixture'));
         unchanged();
         assert.equal(sends, rejectAt);
         assert.equal(request.editReply.mock.calls[0].arguments[0].content, 'Something went wrong.');
+        assert.equal(abandoned.delete.mock.callCount(), rejectAt - 1);
     }
     sends = rejectAt = 0;
-    await lyrics.sendLyrics(interaction(), 'fixture');
-    assert.deepEqual(queue.lyricsMessages.map((message: any) => message.id), ['1', '2']);
+    await settleLyricsPublication(lyrics.sendLyrics(interaction(), 'fixture'));
+    assert.deepEqual(queue.lyricsMessages, published);
     assert.equal(queue.lyricsTrackId, 'current');
     assert.equal(oldDelete.mock.callCount(), 1);
+    for (const message of published) assert.equal(message.delete.mock.callCount(), 0);
+    assert.equal(abandoned.delete.mock.callCount(), 1);
 });
 
-for (const reason of ['channel', 'role', 'last message'] as const) {
-    test(`losing publication access during a send protects the previous lyrics (${reason})`, async t => {
+test('a deletion failure does not stop cleanup of the other confirmed lyrics fragments', async t => {
+    const unchanged = existingLyrics(t);
+    const fragments = [
+        { id: 'sync-error', delete: t.mock.fn(() => { throw new Error('Deletion failed'); }) },
+        { id: 'async-error', delete: t.mock.fn(async () => { throw new Error('Deletion rejected'); }) },
+        lyricsMessage(t, 'remaining'),
+    ];
+    t.mock.method(genius, 'getLyrics', async () => ({ ...lyricsFixture, lyrics: 'x'.repeat(6100) }));
+    let sends = 0;
+    t.mock.method(queue.textChannel, 'send', async () => {
+        const fragment = fragments[sends++];
+        if (!fragment) throw new Error('Discord rejected message');
+        return fragment;
+    });
+    const request = interaction({ replied: true });
+    await settleLyricsPublication(lyrics.sendLyrics(request, 'fixture'));
+    unchanged();
+    assert.equal(sends, 4);
+    assert.equal(request.editReply.mock.calls[0].arguments[0].content, 'Something went wrong.');
+    assert.deepEqual(fragments.map(message => message.delete.mock.callCount()), [1, 1, 1]);
+});
+
+test('a slow fragment deletion does not hold the interaction or the next lyrics batch', async t => {
+    const unchanged = existingLyrics(t);
+    const gate = Promise.withResolvers<void>();
+    const late = lyricsMessage(t, 'late');
+    late.delete.mock.mockImplementation(() => gate.promise);
+    const other = lyricsMessage(t, 'other');
+    const retry = lyricsMessage(t, 'retry');
+    t.mock.method(genius, 'getLyrics', async () => lyricsFixture)
+        .mock.mockImplementationOnce(async () => ({ ...lyricsFixture, lyrics: 'x'.repeat(4100) }));
+    const responses = [late, other, null, retry];
+    t.mock.method(queue.textChannel, 'send', async () => {
+        const next = responses.shift();
+        if (!next) throw new Error('Rejected');
+        return next;
+    });
+    const request = interaction({ replied: true });
+    const failed = lyrics.sendLyrics(request, 'fixture');
+    try {
+        await new Promise(resolve => setImmediate(resolve));
+        unchanged();
+        assert.equal(late.delete.mock.callCount(), 1);
+        assert.equal(other.delete.mock.callCount(), 1);
+        assert.equal(request.editReply.mock.calls[0].arguments[0].content, 'Something went wrong.');
+        await lyrics.sendLyrics(interaction(), 'retry');
+        assert.deepEqual(queue.lyricsMessages, [retry]);
+    } finally {
+        gate.resolve();
+        await failed;
+    }
+    assert.equal(retry.delete.mock.callCount(), 0);
+});
+
+const lyricsAccessDenied = /^You are not allowed to use this bot\.$/;
+function revokeLyricsChannelAccess() {
+    queue.textChannel.permissionsFor = () => ({ has: () => false });
+}
+
+for (const [reason, invalidate, expected] of [
+    ['channel permissions', revokeLyricsChannelAccess, lyricsAccessDenied],
+    ['role', blockMember, lyricsAccessDenied],
+    ['last message', revokeLyricsChannelAccess, lyricsAccessDenied],
+    ['destination replaced', () => { queue.textChannel = { ...queue.textChannel }; }, /try again/i],
+    ['queue replaced', () => { queue = { ...queue }; }, /try again/i],
+] as const) {
+    test(`an invalidation during a send removes only the confirmed fragment (${reason})`, async t => {
         const unchanged = existingLyrics(t);
+        const fragment = lyricsMessage(t, 'fragment');
         const text = reason === 'last message' ? 'x' : 'x'.repeat(2300);
         t.mock.method(genius, 'getLyrics', async () => ({ ...lyricsFixture, lyrics: text }));
         const send = t.mock.method(queue.textChannel, 'send', async () => {
-            if (reason === 'role') blockMember();
-            else queue.textChannel.permissionsFor = () => ({ has: () => false });
-            return { id: 'fragment', delete: async () => {} };
+            invalidate();
+            return fragment;
         });
         const request = interaction({ replied: true });
-        await lyrics.sendLyrics(request, 'fixture');
+        await settleLyricsPublication(lyrics.sendLyrics(request, 'fixture'));
         unchanged();
         assert.equal(send.mock.callCount(), 1);
         assert.equal(member.guild.members.fetch.mock.callCount(), 1);
-        assert.equal(request.editReply.mock.calls[0].arguments[0].content, 'You are not allowed to use this bot.');
+        assert.match(request.editReply.mock.calls[0].arguments[0].content, expected);
+        assert.equal(fragment.delete.mock.callCount(), 1);
     });
 }
 
@@ -530,11 +611,12 @@ test('only one simultaneous lyrics request can publish against the same batch', 
     queue.lyricsMessages = [];
     const started = Promise.withResolvers<void>();
     const finish = Promise.withResolvers<void>();
+    const winner = lyricsMessage(t, 'winner');
     t.mock.method(genius, 'getLyrics', async () => lyricsFixture);
     const send = t.mock.method(queue.textChannel, 'send', async () => {
         started.resolve();
         await finish.promise;
-        return { id: 'winner', delete: async () => {} };
+        return winner;
     });
     const first = lyrics.sendLyrics(interaction(), 'fixture');
     await started.promise;
@@ -542,30 +624,44 @@ test('only one simultaneous lyrics request can publish against the same batch', 
     const others = competing.map(request => lyrics.sendLyrics(request, 'fixture'));
     await new Promise(resolve => setImmediate(resolve));
     finish.resolve();
-    await Promise.all([first, ...others]);
+    await settleLyricsPublication(Promise.all([first, ...others]));
     assert.equal(send.mock.callCount(), 1);
-    assert.equal(queue.lyricsMessages[0].id, 'winner');
+    assert.equal(queue.lyricsMessages[0], winner);
+    assert.equal(winner.delete.mock.callCount(), 0);
     for (const request of competing) assert.match(request.editReply.mock.calls[0].arguments[0].content, /try again/i);
 });
 
 test('a late Discord acknowledgement cannot overwrite the next track or its card', async t => {
     const unchanged = existingLyrics(t);
-    const next = [{ id: 'later', delete: t.mock.fn(async () => {}) }];
+    const previous = queue.lyricsMessages[0];
+    const stale = lyricsMessage(t, 'stale');
+    const winner = lyricsMessage(t, 'winner');
+    const started = Promise.withResolvers<void>();
+    const finish = Promise.withResolvers<typeof stale>();
     t.mock.method(genius, 'getLyrics', async () => lyricsFixture);
-    queue.textChannel.send = async () => {
-        unchanged();
-        queue.currentTrack = { ...queue.currentTrack, id: 'later' };
-        queue.lyricsMessages = next;
-        queue.lyricsTrackId = 'later';
-        return { id: 'stale' };
-    };
+    t.mock.method(queue.textChannel, 'send', async () => winner).mock.mockImplementationOnce(() => {
+        started.resolve();
+        return finish.promise;
+    });
     const request = interaction();
-    await lyrics.sendLyrics(request, 'fixture');
+    const earlier = lyrics.sendLyrics(request, 'fixture');
+    await started.promise;
+    unchanged();
+    queues.clearLyrics(queue);
+    queue.currentTrack = { ...queue.currentTrack, id: 'later' };
+    await lyrics.sendLyrics(interaction(), 'fixture');
+    const next = queue.lyricsMessages;
+    finish.resolve(stale);
+    await settleLyricsPublication(earlier);
+    assert.deepEqual(next, [winner]);
     assert.equal(queue.lyricsMessages, next);
     assert.equal(queue.lyricsTrackId, 'later');
-    assert.equal(next[0].delete.mock.callCount(), 0);
-    assert.equal(nowPlaying.deleteNowPlaying.mock.callCount(), 0);
+    assert.equal(previous.delete.mock.callCount(), 1);
+    assert.equal(winner.delete.mock.callCount(), 0);
+    assert.equal(nowPlaying.deleteNowPlaying.mock.callCount(), 1);
+    assert.equal(nowPlaying.createOrUpdateNowPlaying.mock.callCount(), 1);
     assert.match(request.editReply.mock.calls[0].arguments[0].content, /try again/i);
+    assert.equal(stale.delete.mock.callCount(), 1);
 });
 
 test('deleting the new lyrics during card refresh still restores the active card', async t => {
@@ -583,17 +679,45 @@ test('a track boundary during a multi-message send invalidates even an empty bat
     queue.lyricsMessages = [];
     const refresh = t.mock.method(nowPlaying, 'createOrUpdateNowPlaying', async () => {});
     t.mock.method(genius, 'getLyrics', async () => ({ ...lyricsFixture, lyrics: 'x'.repeat(4100) }));
+    const stale = lyricsMessage(t, 'stale');
     const send = t.mock.method(queue.textChannel, 'send', async () => {
         // Simulate A -> B -> A reusing the very same track object.
         queues.clearLyrics(queue, queue.currentTrack.id);
-        return { id: 'stale' };
+        return stale;
     });
-    await lyrics.sendLyrics(interaction(), 'fixture');
+    await settleLyricsPublication(lyrics.sendLyrics(interaction(), 'fixture'));
     assert.equal(send.mock.callCount(), 1);
     assert.deepEqual(queue.lyricsMessages, []);
     assert.equal(queue.lyricsTrackId, null);
     assert.equal(refresh.mock.callCount(), 0);
+    assert.equal(stale.delete.mock.callCount(), 1);
 });
+
+for (const rejectSecond of [true, false]) {
+    test(`manual lyrics without a queue ${rejectSecond ? 'clean up after the second send fails' : 'keep the published fragments'}`, async t => {
+        const command = await import('../src/commands/lyrics.js');
+        const unchanged = existingLyrics(t);
+        const initial = queue;
+        const first = lyricsMessage(t, 'first');
+        const second = lyricsMessage(t, 'second');
+        const request = interaction({ replied: true, options: { getString: () => 'fixture' } });
+        const send = t.mock.method(request.channel, 'send', async () => {
+            if (rejectSecond) throw new Error('Discord rejected message');
+            return second;
+        });
+        send.mock.mockImplementationOnce(async () => first);
+        t.mock.method(genius, 'getLyrics', async () => ({ ...lyricsFixture, lyrics: 'x'.repeat(2300) }));
+        queue = undefined;
+        await settleLyricsPublication(command.execute(request));
+        queue = initial;
+        unchanged();
+        assert.equal(send.mock.callCount(), 2);
+        assert.equal(request.editReply.mock.calls[0].arguments[0].content,
+            rejectSecond ? 'Something went wrong.' : '✅ Lyrics posted.');
+        assert.equal(first.delete.mock.callCount(), rejectSecond ? 1 : 0);
+        assert.equal(second.delete.mock.callCount(), 0);
+    });
+}
 
 test('a manual lyrics request without a queue cannot replace a queue created during permission checks', async t => {
     const command = await import('../src/commands/lyrics.js');
