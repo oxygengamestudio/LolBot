@@ -19,6 +19,7 @@ import {
 
 const log = logger.createModuleLogger('MediaCache');
 const MANIFEST_VERSION = 1;
+const MANIFEST_TOUCH_DELAY_MS = 5_000;
 const MAX_PROCESS_OUTPUT_BYTES = 64 * 1024;
 const MAX_CACHE_TRACK_OUTPUT_BYTES = 256 * 1024 * 1024;
 
@@ -87,6 +88,8 @@ export class MediaCacheManager {
     private preloadWorkers = 0;
     private manifestWrite: Promise<void> = Promise.resolve();
     private manifestDirty = false;
+    private manifestError?: Error;
+    private manifestTouchTimer?: NodeJS.Timeout;
     private warnedUnsafeYtdlpExtraArgsIgnored = false;
     private reservedOutputBytes = 0;
     private pendingUnlinkedBytes = 0;
@@ -261,7 +264,11 @@ export class MediaCacheManager {
         }
         runtimeTelemetry.recordCacheResult(true);
         existing.lastUsedAt = Date.now();
-        this.scheduleManifestPersist();
+        // LRU and TTL see the new time immediately. Only the disk copy may lag.
+        if (!this.manifestDirty && !this.manifestTouchTimer) {
+            this.manifestTouchTimer = setTimeout(() => this.scheduleManifestPersist(), MANIFEST_TOUCH_DELAY_MS);
+            this.manifestTouchTimer.unref();
+        }
         return existing.path;
     }
 
@@ -960,13 +967,34 @@ export class MediaCacheManager {
         this.activeLeases.set(cacheKey, current - 1);
     }
 
+    async flushManifest(): Promise<void> {
+        await this.ready;
+        // Retry a previous failure on explicit flush, never in an automatic loop.
+        if (this.manifestError) this.scheduleManifestPersist();
+        // A hit or an eviction may arrive while a snapshot is being written.
+        let pending: Promise<void>;
+        do {
+            if (this.manifestTouchTimer) this.scheduleManifestPersist();
+            pending = this.manifestWrite;
+            await pending;
+        } while (this.manifestTouchTimer || pending !== this.manifestWrite);
+        if (this.manifestError) throw this.manifestError;
+    }
+
     private scheduleManifestPersist(): void {
+        // Structural changes include pending touches and never wait for the timer.
+        clearTimeout(this.manifestTouchTimer);
+        this.manifestTouchTimer = undefined;
+        if (this.manifestDirty) return;
         this.manifestDirty = true;
         this.manifestWrite = this.manifestWrite.then(async () => {
-            if (!this.manifestDirty) return;
             this.manifestDirty = false;
+            this.manifestError = undefined;
             await this.persistManifestNow();
-        }).catch((error) => log.warn('Écriture du manifest cache impossible', error));
+        }).catch((error) => {
+            this.manifestError = error instanceof Error ? error : new Error(String(error));
+            log.warn('Écriture du manifest cache impossible', error);
+        });
     }
 
     private async persistManifestNow(): Promise<void> {
