@@ -544,7 +544,8 @@ export class AudioWrapper extends EventEmitter {
         try {
             const sponsorSegments = await this.getSponsorSegmentsFast(
                 track.id,
-                this.shouldUseSponsorBlock(track, sponsorBlockEnabled)
+                this.shouldUseSponsorBlock(track, sponsorBlockEnabled),
+                signal
             );
             if (signal?.aborted) return null;
             this.applySponsorAdjustedDuration(track, sponsorSegments);
@@ -659,18 +660,12 @@ export class AudioWrapper extends EventEmitter {
         stream.once('close', release);
     }
 
-    private async getSponsorSegmentsFast(videoId: string, enabled: boolean): Promise<SponsorSegment[]> {
-        if (!enabled) {
-            return [];
-        }
+    private async getSponsorSegmentsFast(
+        videoId: string, enabled: boolean, signal?: AbortSignal
+    ): Promise<SponsorSegment[]> {
+        if (!enabled || signal?.aborted) return [];
 
-        return Promise.race([
-            sponsorBlockService.getSegments(videoId, enabled),
-            new Promise<SponsorSegment[]>((resolve) => {
-                const timer = setTimeout(() => resolve([]), 2_500);
-                timer.unref?.();
-            }),
-        ]);
+        return sponsorBlockService.getSegments(videoId, enabled, { signal, waitMs: 2_500 });
     }
 
     private async waitForWarmDirectUrl(

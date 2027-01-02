@@ -4,6 +4,7 @@ import { after, before, test } from 'node:test';
 import { mkdir, rm } from 'node:fs/promises';
 import { join } from 'node:path';
 import { tmpdir } from 'node:os';
+import { setImmediate as tick } from 'node:timers/promises';
 import type { Track } from '../src/types/index.js';
 
 const testDataDir = join(tmpdir(), `lolbot-queue-${process.pid}`);
@@ -1259,6 +1260,70 @@ test('skip during source resolution drops the loading track and starts the next 
         wrapper.createResource = originalCreateResource;
     }
 });
+
+for (const shared of [false, true]) {
+    test(`skip releases the transition while SponsorBlock is pending, same video=${shared}`, async t => {
+        const { AudioWrapper } = await import('../src/audio/AudioWrapper.js');
+        const { SponsorBlockService, sponsorBlockService } = await import('../src/audio/SponsorBlockService.js');
+        const { audioWrapper: wrapper, guildSettingsManager: settings, mediaCacheManager: cache } = modules;
+        const manager = modules.queueModule.queueManager as any;
+        const player = new FakeAudioPlayer(false);
+        const queue = createQueue('guild-skip-sponsor-' + shared, player);
+        const first = track(shared ? 'abcdefghijk' : 'ABCDEFGHIJK');
+        const next = track(shared ? first.id : '12345678901');
+        queue.tracks.push(first, next);
+        const response = Promise.withResolvers<string>();
+        const reply = async () => {
+            response.resolve('[{"segment":[30,35]}]');
+            await tick();
+        };
+        const ready = wrapper['dependenciesReady'];
+        t.after(() => {
+            response.resolve('[]');
+            manager.deleteQueue(queue.guildId, true);
+            wrapper['dependenciesReady'] = ready;
+        });
+        wrapper['dependenciesReady'] = Promise.resolve(true);
+        t.mock.method(wrapper, 'createResource', AudioWrapper.prototype.createResource);
+        t.mock.method(settings, 'getSettings', async (id: string) => ({
+            ...settings.getDefaults(id), sponsorBlockEnabled: true,
+        }));
+        t.mock.method(cache, 'acquireTrackPath', async () => null);
+        const sponsor = new SponsorBlockService();
+        if (!shared) sponsor['cache'].set(next.id, []);
+        const request = t.mock.method(sponsor as any, 'requestText', (_url: string, _signal: AbortSignal) => response.promise);
+        const lookups = t.mock.method(sponsorBlockService, 'getSegments', sponsor.getSegments.bind(sponsor));
+        const source = t.mock.method(wrapper as any, 'createResourceWithYtdlp',
+            async (_id: string, selected: Track) => resource(selected.id));
+        const play = t.mock.method(player, 'play');
+        t.mock.timers.enable({ apis: ['setTimeout'] });
+
+        const start = manager.playNext(queue.guildId);
+        await tick();
+        assert.equal(request.mock.callCount(), 1);
+        assert.equal(manager.skip(queue.guildId), true);
+        await tick();
+        assert.equal(lookups.mock.callCount(), 2, 'the next track must already have the lock');
+        assert.equal((await start).code, 'cancelled');
+        assert.equal(play.mock.callCount(), shared ? 0 : 1);
+        if (shared) await reply();
+        assert.equal(play.mock.callCount(), 1);
+        assert.equal(queue.currentTrack, null);
+        player.transition('playing');
+        await manager.runtime(queue.guildId).transitionLock;
+        assert.equal(queue.currentTrack, next);
+        if (!shared) await reply();
+        assert.equal(request.mock.callCount(), 1);
+        assert.equal(source.mock.callCount(), 1);
+        assert.equal(source.mock.calls[0].arguments[1], next);
+        assert.equal(play.mock.callCount(), 1);
+        assert.equal(queue.currentTrack, next);
+        assert.equal(first.duration, 180);
+        assert.equal(next.duration, shared ? 175 : 180);
+        assert.equal(request.mock.calls[0].arguments[1].aborted, !shared);
+        assert.deepEqual(sponsor['cache'].get(first.id), shared ? [{ start: 30, end: 35 }] : undefined);
+    });
+}
 
 test('a start that throws leaves the guild idle instead of stuck in starting', async () => {
     const manager = modules.queueModule.queueManager as any;

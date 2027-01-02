@@ -15,33 +15,93 @@ interface SponsorEntry {
     videoDuration?: number;
 }
 
+interface PendingRequest {
+    controller: AbortController;
+    promise: Promise<Segment[]>;
+    readers: number;
+}
+
 export class SponsorBlockService {
     private readonly endpoints = [
         'https://api.sponsor.ajay.app/api/skipSegments',
         'https://sponsor.ajay.app/api/skipSegments',
     ];
     private cache = new BoundedTtlCache<string, Segment[]>(500, 30 * 60 * 1000);
-    private pending = new Map<string, Promise<Segment[]>>();
+    private pending = new Map<string, PendingRequest>();
+    private readonly maxPending = 8;
     private readonly requestTimeoutMs = 10_000;
 
-    async getSegments(videoId: string, enabled: boolean): Promise<Segment[]> {
-        if (!enabled || !/^[\w-]{11}$/.test(videoId)) {
+    async getSegments(
+        videoId: string, enabled: boolean, { signal, waitMs }: { signal?: AbortSignal; waitMs?: number } = {}
+    ): Promise<Segment[]> {
+        if (!enabled || signal?.aborted || !/^[\w-]{11}$/.test(videoId)) {
             return [];
         }
 
         const cached = this.cache.get(videoId);
         if (cached) return cached;
-        if (this.pending.has(videoId)) return this.pending.get(videoId)!;
-        if (this.pending.size >= 8) return [];
-        const promise = this.fetchSegments(videoId).then(segments => {
-            this.cache.set(videoId, segments);
-            return segments;
-        }).finally(() => this.pending.delete(videoId));
-        this.pending.set(videoId, promise);
-        return promise;
+        const request = this.pending.get(videoId) ?? this.startRequest(videoId);
+        if (!request) return [];
+
+        request.readers++;
+        if (!signal && waitMs === undefined) return request.promise;
+
+        let stopWaiting!: () => void;
+        const interrupted = new Promise<Segment[]>(resolve => {
+            let stopped = false;
+            stopWaiting = () => {
+                if (stopped) return;
+                stopped = true;
+                if (--request.readers === 0) {
+                    // Laisser la transition suivante reprendre la même vidéo après /skip.
+                    setImmediate(() => this.cancelIfUnused(videoId, request));
+                }
+                resolve([]);
+            };
+        });
+        const timer = waitMs === undefined ? undefined : setTimeout(stopWaiting, waitMs);
+        timer?.unref?.();
+        signal?.addEventListener('abort', stopWaiting, { once: true });
+        try {
+            return await Promise.race([request.promise, interrupted]);
+        } finally {
+            clearTimeout(timer);
+            signal?.removeEventListener('abort', stopWaiting);
+        }
     }
 
-    private async fetchSegments(videoId: string): Promise<Segment[]> {
+    private cancelIfUnused(videoId: string, request: PendingRequest): void {
+        if (request.readers || this.pending.get(videoId) !== request) return;
+        this.pending.delete(videoId);
+        request.controller.abort();
+    }
+
+    private startRequest(videoId: string): PendingRequest | undefined {
+        // À saturation, récupérer tout de suite la place d'une attente abandonnée.
+        if (this.pending.size >= this.maxPending) {
+            for (const [id, request] of this.pending) {
+                if (!request.readers) {
+                    this.cancelIfUnused(id, request);
+                    break;
+                }
+            }
+            if (this.pending.size >= this.maxPending) return;
+        }
+        const controller = new AbortController();
+        const promise = this.fetchSegments(videoId, controller.signal).then(segments => {
+            if (!controller.signal.aborted && (request.readers > 0 || segments.length > 0)) {
+                this.cache.set(videoId, segments);
+            }
+            return segments;
+        }).finally(() => {
+            if (this.pending.get(videoId) === request) this.pending.delete(videoId);
+        });
+        const request = { controller, promise, readers: 0 };
+        this.pending.set(videoId, request);
+        return request;
+    }
+
+    private async fetchSegments(videoId: string, signal: AbortSignal): Promise<Segment[]> {
         const categories = ['sponsor', 'music_offtopic', 'selfpromo', 'interaction', 'intro', 'outro'];
         const query = new URLSearchParams({
             videoID: videoId,
@@ -51,7 +111,8 @@ export class SponsorBlockService {
         for (const endpoint of this.endpoints) {
             const url = `${endpoint}?${query}`;
             try {
-                const response = await this.requestText(url);
+                const response = await this.requestText(url, signal);
+                if (signal.aborted) return [];
                 if (!response) {
                     continue;
                 }
@@ -88,6 +149,7 @@ export class SponsorBlockService {
 
                 return segments;
             } catch (error) {
+                if (signal.aborted) return [];
                 // 404 est la réponse normale de SponsorBlock pour une vidéo sans passage signalé.
                 if (error instanceof Error && /^HTTP 404\b/.test(error.message)) {
                     log.debug(`Aucun segment SponsorBlock pour ${videoId}`);
@@ -119,8 +181,8 @@ export class SponsorBlockService {
         return true;
     }
 
-    private async requestText(url: string): Promise<string | null> {
-        const response = await httpRequest({ url, allowedDomains: ['api.sponsor.ajay.app', 'sponsor.ajay.app'],
+    private async requestText(url: string, signal: AbortSignal): Promise<string | null> {
+        const response = await httpRequest({ url, signal, allowedDomains: ['api.sponsor.ajay.app', 'sponsor.ajay.app'],
             timeoutMs: this.requestTimeoutMs, maxBytes: 512 * 1024, maxRedirects: 1,
             headers: { 'User-Agent': 'LolBot SponsorBlockClient' } });
         return String(response.body);
