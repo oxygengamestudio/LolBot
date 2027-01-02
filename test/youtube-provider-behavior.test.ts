@@ -37,6 +37,51 @@ function videoInfo(id: string): Record<string, unknown> {
     };
 }
 
+const abortError = new DOMException('Provider aborted', 'AbortError');
+const searchFailureCases = [
+    { name: 'abort with cancelled signal', error: abortError, signalState: 'cancelled', logs: false },
+    { name: 'abort with live signal', error: abortError, signalState: 'live', logs: true },
+    { name: 'abort without signal', error: abortError, signalState: 'absent', logs: true },
+    { name: 'timeout before cancellation', error: new Error('Provider timed out'), signalState: 'cancelled', logs: true },
+    { name: '429 before cancellation', error: new Error('HTTP 429'), signalState: 'cancelled', logs: true },
+] as const;
+
+for (const stage of ['web', 'yt-dlp'] as const) {
+    test(`${stage} search silences only cancellation errors with a cancelled signal`, async (t) => {
+        for (const { name, error, signalState, logs } of searchFailureCases) {
+            await t.test(name, async (t) => {
+                const service = new YouTubeService();
+                const controller = new AbortController();
+                const signal = signalState === 'absent' ? undefined : controller.signal;
+                const fail = (operationSignal?: AbortSignal): Promise<never> => {
+                    assert.equal(operationSignal, signal);
+                    const failure = Promise.reject(error);
+                    if (signalState === 'cancelled') controller.abort();
+                    return failure;
+                };
+                const warn = t.mock.method(console, 'warn', () => {});
+                t.mock.method(service, 'searchWithYouTubeWeb', async (_query: string, _limit: number, operationSignal?: AbortSignal) =>
+                    stage === 'web' ? fail(operationSignal) : []);
+                const fallback = t.mock.method(service, 'runYtdlpJson', async (_args: string[], operationSignal?: AbortSignal) =>
+                    stage === 'yt-dlp' ? fail(operationSignal) : { entries: [{ id: 'abcdefghijk', title: 'Fixture' }] });
+
+                const result = service.search('fixture', 1, { signal });
+                if (signalState === 'cancelled') {
+                    await assert.rejects(result, { name: 'AbortError', message: 'Media search aborted' });
+                } else {
+                    const ids = (await result).map((item: { id: string }) => item.id);
+                    assert.deepEqual(ids, stage === 'web' ? ['abcdefghijk'] : []);
+                }
+                assert.equal(fallback.mock.callCount(), stage === 'web' && signalState === 'cancelled' ? 0 : 1);
+                const warning = stage === 'web'
+                    ? 'YouTube web search failed, falling back to yt-dlp:'
+                    : 'yt-dlp ytsearch fallback failed:';
+                assert.deepEqual(warn.mock.calls.map((call) => call.arguments), logs ? [[warning, error.message]] : []);
+            });
+        }
+    });
+}
+
 async function waitFor(predicate: () => boolean, timeoutMs = 1_000): Promise<void> {
     const deadline = Date.now() + timeoutMs;
     while (!predicate()) {

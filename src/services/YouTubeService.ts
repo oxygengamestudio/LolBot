@@ -107,6 +107,14 @@ function createAbortError(): Error {
     return error;
 }
 
+function isSearchCancellation(error: unknown, signal?: AbortSignal): boolean {
+    return signal?.aborted === true
+        && typeof error === 'object'
+        && error !== null
+        && 'name' in error
+        && error.name === 'AbortError';
+}
+
 export interface RankedSearchResult extends SearchResult {
     score: number;
 }
@@ -254,8 +262,11 @@ export class YouTubeService implements MediaProvider {
 
         const unique = new Map<string, SearchResult>();
         const webLimit = Math.min(Math.max(maxResults * 2, maxResults), 20);
-        const webResults = await this.searchWithYouTubeWeb(query, webLimit, context?.signal).catch((error) => {
-            console.warn('YouTube web search failed, falling back to yt-dlp:', this.formatError(error));
+        const signal = context?.signal;
+        const webResults = await this.searchWithYouTubeWeb(query, webLimit, signal).catch((error) => {
+            if (!isSearchCancellation(error, signal)) {
+                console.warn('YouTube web search failed, falling back to yt-dlp:', this.formatError(error));
+            }
             return [] as SearchResult[];
         });
         this.throwIfAborted(context?.signal);
@@ -902,6 +913,7 @@ export class YouTubeService implements MediaProvider {
         maxResults: number,
         context?: MediaSearchContext
     ): Promise<SearchResult[]> {
+        const signal = context?.signal;
         try {
             const payload = await this.runYtdlpJson([
                 '--no-warnings',
@@ -909,7 +921,7 @@ export class YouTubeService implements MediaProvider {
                 '--flat-playlist',
                 '--dump-single-json',
                 `${prefix}${Math.max(1, maxResults)}:${query}`,
-            ], context?.signal);
+            ], signal);
 
             const entries = Array.isArray(payload?.entries) ? payload.entries : [];
             return entries
@@ -917,7 +929,9 @@ export class YouTubeService implements MediaProvider {
                 .filter((entry: SearchResult | null): entry is SearchResult => entry !== null)
                 .slice(0, maxResults);
         } catch (error) {
-            console.warn(`yt-dlp ${prefix} fallback failed:`, this.formatError(error));
+            if (!isSearchCancellation(error, signal)) {
+                console.warn(`yt-dlp ${prefix} fallback failed:`, this.formatError(error));
+            }
             return [];
         }
     }
