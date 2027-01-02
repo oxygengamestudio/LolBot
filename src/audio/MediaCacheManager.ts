@@ -838,13 +838,16 @@ export class MediaCacheManager {
     private async withDownloadSlot<T>(operation: () => Promise<T>): Promise<T> {
         if (this.activeDownloads >= this.maxConcurrentDownloads) {
             await new Promise<void>((resolve) => this.downloadWaiters.push(resolve));
+        } else {
+            this.activeDownloads += 1;
         }
-        this.activeDownloads += 1;
         try {
             return await operation();
         } finally {
-            this.activeDownloads -= 1;
-            this.downloadWaiters.shift()?.();
+            // Le suivant hérite de la place sans la rendre disponible entre deux microtâches.
+            const next = this.downloadWaiters.shift();
+            if (next) next();
+            else this.activeDownloads -= 1;
         }
     }
 
