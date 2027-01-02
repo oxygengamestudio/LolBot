@@ -124,6 +124,65 @@ test('stale bounded download and manifest temp files are removed on restart', as
     await assert.rejects(readFile(manifestTemp));
 });
 
+test('one startup listing cleans temporary files in small batches even when one unlink fails', async t => {
+    const root = join(testDataDir, 'cleanup-batches');
+    const audio = join(root, 'audio');
+    await writeManifest(root, [{ id: 'keep', size: 12, lastUsedAt: Date.now() }]);
+    for (let n = 0; n < 13; n++) await writeFile(join(audio, n + '.tmp'), 'a');
+    const remove = fs.unlink;
+    let active = 0;
+    let peak = 0;
+    const unlinks = t.mock.method(fs, 'unlink', async (path: string) => {
+        if (!path.startsWith(audio)) return remove(path);
+        active++;
+        peak = Math.max(peak, active);
+        try {
+            await setImmediate();
+            if (path === join(audio, '0.tmp')) throw new Error('inaccessible');
+            return await remove(path);
+        } finally {
+            active--;
+        }
+    });
+    const listings = t.mock.method(fs, 'readdir');
+    syncBuiltinESMExports();
+    try {
+        const cache = await managerFor(root);
+        assert.equal(cache.getCacheSize(), 1);
+        assert.equal(listings.mock.calls.filter(call => call.arguments[0] === audio).length, 1);
+        assert.equal(peak, 4);
+        assert.equal(active, 0);
+    } finally {
+        unlinks.mock.restore();
+        listings.mock.restore();
+        syncBuiltinESMExports();
+    }
+    assert.deepEqual((await readdir(audio)).filter(file => file.endsWith('.tmp')), ['0.tmp']);
+});
+
+test('missing files preserve later manifest metadata and allow unindexed and legacy media on restart', async () => {
+    const root = join(testDataDir, 'missing-at-start');
+    const audio = join(root, 'audio');
+    const time = Date.now() - 12_345;
+    await writeManifest(root, [
+        { id: 'gone', size: 12, lastUsedAt: time },
+        { id: 'keep', size: 16, lastUsedAt: time },
+        { id: 'empty', size: 0, lastUsedAt: time },
+    ]);
+    await rm(join(audio, fileName('youtube:gone')));
+    await writeFile(join(audio, fileName('youtube:stray')), 'abc');
+    await writeFile(join(audio, 'legacy.webm'), 'abc');
+    const cache = await managerFor(root);
+    assert.equal(cache.getCacheSize(), 3);
+    const manifest = JSON.parse(await readFile(join(audio, 'manifest.json'), 'utf8'));
+    assert.equal(manifest.entries.find((item: any) => item.sourceId === 'keep')?.lastUsedAt, time);
+    assert.equal(await cache.getTrackPath('gone'), null);
+    assert.equal(await cache.getTrackPath('empty'), null);
+    assert.equal(await cache.getTrackPath('stray'), join(audio, fileName('youtube:stray')));
+    assert.equal(await cache.getTrackPath('legacy'), join(audio, fileName('youtube:legacy', 'webm')));
+    await (cache as any).manifestWrite;
+});
+
 test('expired entries are rejected by the TTL even when present on disk', async () => {
     const root = join(testDataDir, 'ttl');
     await writeManifest(root, [{

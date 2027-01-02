@@ -1,6 +1,6 @@
 import { spawn } from 'child_process';
 import type { ChildProcess } from 'child_process';
-import { createWriteStream, existsSync } from 'fs';
+import { createWriteStream, existsSync, type Dirent } from 'fs';
 import { mkdir, stat, rename, unlink, readdir, readFile, writeFile } from 'fs/promises';
 import { basename, extname, join } from 'path';
 import { Transform } from 'stream';
@@ -61,6 +61,13 @@ interface ResolvedStream {
 export interface CachedTrackLease {
     path: string;
     release: () => void;
+}
+
+// A stale manifest or a removal between listing and reading is a cache miss.
+// Propagate other I/O errors to the existing recovery path.
+function ignoreMissing(error: NodeJS.ErrnoException): undefined {
+    if (error.code !== 'ENOENT') throw error;
+    return undefined;
 }
 
 export class MediaCacheManager {
@@ -125,28 +132,31 @@ export class MediaCacheManager {
 
     private async initialize(): Promise<void> {
         await mkdir(this.cacheDir, { recursive: true });
-        await this.cleanupStaleTempFiles();
+        // Cleanup only removes .tmp files, so the media listing remains valid.
+        const files = await readdir(this.cacheDir, { withFileTypes: true });
+        await this.cleanupStaleTempFiles(files);
         await this.loadManifest();
-        await this.rebuildIndexFromDisk();
+        await this.rebuildIndexFromDisk(files);
         this.enforceCapacityLimits(new Set());
         await this.persistManifestNow();
         log.info(`Cache audio indexé: ${this.entries.size} piste(s), ${Math.round(this.getCacheBytes() / 1024 / 1024)}MB`);
     }
 
-    private async cleanupStaleTempFiles(): Promise<void> {
-        const files = await readdir(this.cacheDir, { withFileTypes: true });
-        await Promise.all(files
-            .filter((file) => file.isFile() && file.name.endsWith('.tmp'))
-            .map((file) => unlink(join(this.cacheDir, file.name)).catch(() => undefined)));
+    private async cleanupStaleTempFiles(files: Dirent[]): Promise<void> {
+        const batchSize = 4;
+        const stale = files.filter(file => file.isFile() && file.name.endsWith('.tmp'));
+        for (let i = 0; i < stale.length; i += batchSize) {
+            const batch = stale.slice(i, i + batchSize);
+            // Best-effort cleanup must not prevent playback on an otherwise usable cache.
+            await Promise.all(batch.map(file => unlink(join(this.cacheDir, file.name)).catch(() => undefined)));
+        }
     }
 
     private async loadManifest(): Promise<void> {
-        if (!existsSync(this.manifestPath)) {
-            return;
-        }
-
         try {
-            const parsed = JSON.parse(await readFile(this.manifestPath, 'utf8')) as Partial<CacheManifest>;
+            const data = await readFile(this.manifestPath, 'utf8').catch(ignoreMissing);
+            if (data === undefined) return;
+            const parsed = JSON.parse(data) as Partial<CacheManifest>;
             if (parsed.version !== MANIFEST_VERSION || !Array.isArray(parsed.entries)) {
                 log.warn('Manifest cache incompatible, reconstruction depuis le disque');
                 return;
@@ -158,11 +168,8 @@ export class MediaCacheManager {
                 }
                 const safeFile = basename(item.file);
                 const path = join(this.cacheDir, safeFile);
-                if (!existsSync(path)) {
-                    continue;
-                }
-                const info = await stat(path);
-                if (!info.isFile() || info.size <= 0) {
+                const info = await stat(path).catch(ignoreMissing);
+                if (!info?.isFile() || info.size <= 0) {
                     continue;
                 }
                 const container = item.container === 'webm' ? 'webm' : 'ogg';
@@ -183,8 +190,7 @@ export class MediaCacheManager {
         }
     }
 
-    private async rebuildIndexFromDisk(): Promise<void> {
-        const files = await readdir(this.cacheDir, { withFileTypes: true });
+    private async rebuildIndexFromDisk(files: Dirent[]): Promise<void> {
         for (const file of files) {
             if (!file.isFile() || !['.ogg', '.webm'].includes(extname(file.name).toLowerCase())) {
                 continue;
@@ -223,11 +229,11 @@ export class MediaCacheManager {
                 }
             }
 
-            if (this.entries.has(identity.cacheKey) || !existsSync(finalPath)) {
+            if (this.entries.has(identity.cacheKey)) {
                 continue;
             }
-            const info = await stat(finalPath);
-            if (!info.isFile() || info.size <= 0) {
+            const info = await stat(finalPath).catch(ignoreMissing);
+            if (!info?.isFile() || info.size <= 0) {
                 continue;
             }
             this.entries.set(identity.cacheKey, {
