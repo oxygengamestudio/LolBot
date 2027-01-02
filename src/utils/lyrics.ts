@@ -74,8 +74,7 @@ export async function sendLyrics(
     const trackId = targetQueue?.currentTrack?.id ?? null;
 
     try {
-        await interaction.deferReply({ flags: MessageFlags.Ephemeral });
-        await interaction.editReply({ content: t(locale, 'lyrics.loading') });
+        await interaction.reply({ content: t(locale, 'lyrics.loading'), flags: MessageFlags.Ephemeral });
 
         const result = await geniusService.getLyrics(query);
         if (!result) {

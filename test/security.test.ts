@@ -4,6 +4,7 @@ import childProcess from 'node:child_process';
 import { syncBuiltinESMExports } from 'node:module';
 import { EventEmitter } from 'node:events';
 import { PassThrough } from 'node:stream';
+import { ChatInputCommandInteraction, InteractionResponseType, InteractionWebhook, MessageFlags } from 'discord.js';
 
 // Singleton constructors probe local binaries and install background timers.
 // Keep these tests entirely offline, including their import-time side effects.
@@ -227,6 +228,60 @@ test('shared lyrics path enforces roles before fetching or publishing', async t 
     await lyrics.sendLyrics(interaction(), 'song');
     assert.equal(fetch.mock.callCount(), 1);
 });
+
+for (const [outcome, finalContent] of [
+    ['found', '✅ Lyrics posted.'],
+    ['missing', 'Lyrics not found.'],
+    ['error', 'Something went wrong.'],
+] as const) {
+    test(`lyrics acknowledge with one ephemeral request and edit the original on ${outcome}`, async t => {
+        queue.currentTrack = null;
+        t.mock.method(queues, 'clearLyrics', () => {});
+
+        const trace: unknown[][] = [];
+        const client = {
+            options: {},
+            rest: {
+                post: async (route: string, { body }: { body: {
+                    type: number; data: { content?: string; flags?: number };
+                } }) => trace.push(['POST', route, body.type, body.data.content, body.data.flags]),
+                patch: async (route: string, { body }: { body: { content: string } }) =>
+                    trace.push(['PATCH', route, body.content]),
+                delete: async (route: string) => trace.push(['DELETE', route]),
+            },
+        };
+        const { deferReply, reply, editReply, deleteReply } = ChatInputCommandInteraction.prototype;
+        const i = interaction({
+            id: 'interaction', token: 'offline', client,
+            webhook: new InteractionWebhook(client as never, 'application', 'offline'),
+            deferReply, reply, editReply, deleteReply,
+        });
+        t.mock.method(genius, 'getLyrics', async (query: string) => {
+            trace.push(['Genius', query]);
+            if (outcome === 'error') throw new Error('offline lookup failure');
+            if (outcome === 'missing') return null;
+            return { title: 'Fixture', artist: 'Example', url: '', lyrics: 'Synthetic line' };
+        });
+
+        const timeout = t.mock.method(globalThis, 'setTimeout');
+        await lyrics.sendLyrics(i, 'fixture');
+        assert.equal(timeout.mock.callCount(), 1);
+        const [{ arguments: [deleteReplyLater, delay], result: timer }] = timeout.mock.calls;
+        clearTimeout(timer);
+        assert.equal(delay, config.audio.ephemeralInfoDeleteDelay);
+
+        const original = '/webhooks/application/offline/messages/%40original';
+        assert.equal(trace.some(([method]) => method === 'DELETE'), false);
+        await deleteReplyLater();
+        assert.deepEqual(trace, [
+            ['POST', '/interactions/interaction/offline/callback', InteractionResponseType.ChannelMessageWithSource,
+                'Fetching lyrics...', MessageFlags.Ephemeral],
+            ['Genius', 'fixture'],
+            ['PATCH', original, finalContent],
+            ['DELETE', original],
+        ]);
+    });
+}
 
 test('lyrics publish for authorized members, but not after a mid-lookup revocation', async t => {
     queue.currentTrack = null;
