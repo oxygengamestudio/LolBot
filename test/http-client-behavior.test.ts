@@ -113,6 +113,22 @@ test('redirect loops stop at the configured maximum', async () => {
 const request = { url: 'https://example.com/data', allowedDomains: ['example.com'] };
 const payload = Buffer.alloc(64 * 1024, 0xff);
 
+test('a malformed redirect rejects without exposing either URL and releases the response', { timeout: 2000 }, async () => {
+    const { signal } = new AbortController();
+    const { requests, streams } = mockHttps([
+        { statusCode: 302, location: '/next?key=origin' },
+        { statusCode: 302, location: 'https://[invalid.test]/?token=target' },
+    ]);
+
+    await assert.rejects(httpRequest({ ...request, signal }), (error: Error) => {
+        assert.deepEqual(error, new Error('Invalid HTTP redirect URL'));
+        return true;
+    });
+    assert.deepEqual(requests, [request.url, 'https://example.com/next?key=origin']);
+    assert.equal(streams[1].destroyed, true);
+    assert.equal(getEventListeners(signal, 'abort').length, 0);
+});
+
 test('a stalled redirect or error body still times out after the result settles', async () => {
     const pending: EventEmitter[] = [];
     const stall = (response: PassThrough, req: EventEmitter) => {

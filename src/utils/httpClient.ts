@@ -148,7 +148,12 @@ async function requestInternal(
             const statusCode = res.statusCode ?? 0;
 
             if (statusCode >= 300 && statusCode < 400 && res.headers.location) {
-                const redirectUrl = new URL(res.headers.location, parsed).toString();
+                const redirectUrl = URL.parse(res.headers.location, parsed)?.href;
+                if (!redirectUrl) {
+                    finishReject(new Error('Invalid HTTP redirect URL'));
+                    res.destroy();
+                    return;
+                }
                 res.resume();
 
                 const shouldSwitchToGet =
