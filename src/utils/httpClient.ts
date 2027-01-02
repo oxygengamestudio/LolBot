@@ -5,7 +5,7 @@ import { createWriteStream } from 'fs';
 import { unlink } from 'fs/promises';
 import type { IncomingHttpHeaders, IncomingMessage, RequestOptions } from 'http';
 import { Writable } from 'stream';
-import { pipeline } from 'stream/promises';
+import { finished, pipeline } from 'stream/promises';
 import { assertHttpsUrlAllowed, sanitizeUrlForLogs } from './networkSafety.js';
 
 export interface HttpRequestOptions {
@@ -127,7 +127,7 @@ async function requestInternal(
         }
 
         let settled = false;
-        let collector: Writable | undefined;
+        let bodyStream: IncomingMessage | Writable | undefined;
         const finishResolve = (value: HttpResponse<string | Buffer | null>) => {
             if (settled) return;
             settled = true;
@@ -204,19 +204,33 @@ async function requestInternal(
             const chunks: Buffer[] = [];
             let totalBytes = 0;
 
-            collector = new Writable({
-                write(chunk: Buffer, _encoding, done) {
-                    totalBytes += chunk.length;
-                    if (totalBytes > maxBytes) {
-                        done(new Error(`Response too large for ${sanitizeUrlForLogs(url)}`));
-                        return;
-                    }
-                    chunks.push(chunk);
-                    done();
-                },
-            });
+            const append = (chunk: Buffer) => {
+                totalBytes += chunk.length;
+                if (totalBytes > maxBytes) {
+                    return new Error(`Response too large for ${sanitizeUrlForLogs(url)}`);
+                }
+                chunks.push(chunk);
+            };
 
-            pipeline(decoder ? [res, decoder, collector] : [res, collector]).then(() => {
+            let reading: Promise<void>;
+            if (decoder) {
+                bodyStream = new Writable({
+                    write(chunk: Buffer, _encoding, done) {
+                        done(append(chunk));
+                    },
+                });
+                reading = pipeline(res, decoder, bodyStream);
+            } else {
+                bodyStream = res;
+                const onData = (chunk: Buffer | string) => {
+                    const error = append(typeof chunk === 'string' ? Buffer.from(chunk) : chunk);
+                    if (error) cancel(error);
+                };
+                res.on('data', onData);
+                reading = finished(res, { cleanup: true }).finally(() => res.off('data', onData));
+            }
+
+            reading.then(() => {
                 if (settled) return;
                 const buffer = Buffer.concat(chunks);
                 finishResolve({
@@ -232,7 +246,7 @@ async function requestInternal(
             if (settled) return;
             finishReject(error);
             // The HTTP request can already be complete while zlib is still producing output.
-            if (collector) collector.destroy(error);
+            if (bodyStream) bodyStream.destroy(error);
             else req.destroy();
         };
         const onAbort = () => {
@@ -243,6 +257,11 @@ async function requestInternal(
         signal?.addEventListener('abort', onAbort, { once: true });
 
         req.setTimeout(timeoutMs, () => {
+            // A discarded redirect or error body may still be draining after settlement.
+            if (settled) {
+                req.destroy();
+                return;
+            }
             cancel(new Error(`Request timeout after ${timeoutMs}ms for ${sanitizeUrlForLogs(url)}`));
         });
         req.on('error', cancel);

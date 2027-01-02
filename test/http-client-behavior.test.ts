@@ -25,9 +25,11 @@ function mockHttps(responses: FakeResponse[]) {
         requests.push(`${String(options.protocol)}//${String(options.hostname)}${String(options.path)}`);
         requestHeaders.push(options.headers as Record<string, string>);
         const request = new EventEmitter() as any;
+        let activeResponse: PassThrough | undefined;
         request.setTimeout = (_ms: number, callback: () => void) => request.on('timeout', callback);
         request.write = () => true;
         request.destroy = (error?: Error) => {
+            activeResponse?.destroy();
             if (error) queueMicrotask(() => request.emit('error', error));
         };
         request.end = () => {
@@ -38,6 +40,7 @@ function mockHttps(responses: FakeResponse[]) {
                     statusCode: next.statusCode,
                     headers: { location: next.location, 'content-encoding': next.encoding },
                 });
+                activeResponse = response;
                 streams.push(response);
                 // Once the HTTP message is complete, destroying its request has no effect on zlib.
                 response.once('end', () => { request.destroy = () => {}; });
@@ -110,6 +113,24 @@ test('redirect loops stop at the configured maximum', async () => {
 const request = { url: 'https://example.com/data', allowedDomains: ['example.com'] };
 const payload = Buffer.alloc(64 * 1024, 0xff);
 
+test('a stalled redirect or error body still times out after the result settles', async () => {
+    const pending: EventEmitter[] = [];
+    const stall = (response: PassThrough, req: EventEmitter) => {
+        response.write('partial');
+        pending.push(req);
+    };
+    const { streams } = mockHttps([
+        { statusCode: 302, location: '/target', send: stall },
+        { statusCode: 200, body: Buffer.from('ok') },
+        { statusCode: 404, send: stall },
+    ]);
+    assert.equal((await httpRequest(request)).body, 'ok');
+    await assert.rejects(httpRequest(request), /HTTP 404/);
+    for (const req of pending) req.emit('timeout');
+    assert.equal(streams[0].destroyed, true);
+    assert.equal(streams[2].destroyed, true);
+});
+
 for (const [encoding, body] of [
     ['identity', payload],
     ['gzip', gzipSync(payload)],
@@ -135,6 +156,28 @@ for (const [encoding, body] of [
         assert.equal(getEventListeners(signal, 'abort').length, 0);
     });
 }
+
+test('identity counts UTF-8 bytes and removes listeners between requests', async () => {
+    const text = 'Été • 東京';
+    const reply = {
+        statusCode: 200,
+        send(response: PassThrough) {
+            response.setEncoding('utf8');
+            response.end(text);
+        },
+    };
+    const { signal } = new AbortController();
+    const { streams } = mockHttps([reply, reply]);
+    const maxBytes = Buffer.byteLength(text);
+    assert.equal((await httpRequest({ ...request, signal, maxBytes })).body, text);
+    await assert.rejects(httpRequest({ ...request, signal, maxBytes: maxBytes - 1 }), /Response too large/);
+    await new Promise((resolve) => setImmediate(resolve));
+    assert.equal(getEventListeners(signal, 'abort').length, 0);
+    for (const stream of streams) {
+        assert.equal(stream.listenerCount('data'), 0);
+        assert.equal(stream.listenerCount('error'), 0);
+    }
+});
 
 test('abort after HTTP end still interrupts decompression', async () => {
     const controller = new AbortController();
