@@ -142,6 +142,25 @@ test('the runtime image pins its base and excludes vulnerable build tooling', as
     assertRuntimeImageContract(source);
 });
 
+test('runtime files are owned at copy time without a recursive chown layer', async () => {
+    const source = await read('Dockerfile');
+    const runtime = source.split('FROM ${NODE_BASE} AS runtime')[1];
+    const commands = runtime.replace(/[ \t]*\\\n[ \t]*/g, ' ').split('\n');
+    const workdir = commands.indexOf('WORKDIR /opt/lolbot');
+    const ownership = commands.indexOf('RUN mkdir -p /home/container && chown node:node /home/container /opt/lolbot');
+    const user = commands.indexOf('USER node');
+    assert.ok(workdir >= 0 && workdir < ownership && ownership < user);
+    const copies = commands.filter(line => line.startsWith('COPY '));
+    assert.deepEqual(copies, ['package.json', 'package-lock.json', 'node_modules', 'dist'].map(
+        name => `COPY --from=build --chown=node:node /opt/lolbot/${name} ./${name}`
+    ));
+    for (const copy of copies) {
+        const index = commands.indexOf(copy);
+        assert.ok(ownership < index && index < user);
+    }
+    assert.doesNotMatch(runtime, /\bchown\s+(?:-\w*R|--recursive)/);
+});
+
 test('the runtime image contract rejects a disabled yt-dlp checksum pipeline', async () => {
     const source = await read('Dockerfile');
     const disabledVerification = source.replace(

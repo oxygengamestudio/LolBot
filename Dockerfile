@@ -43,13 +43,13 @@ RUN apk upgrade --no-cache \
 
 WORKDIR /opt/lolbot
 
-COPY --from=build /opt/lolbot/package.json ./package.json
-COPY --from=build /opt/lolbot/package-lock.json ./package-lock.json
-COPY --from=build /opt/lolbot/node_modules ./node_modules
-COPY --from=build /opt/lolbot/dist ./dist
+RUN mkdir -p /home/container \
+    && chown node:node /home/container /opt/lolbot
 
-RUN mkdir -p /home/container /opt/lolbot \
-    && chown -R node:node /home/container /opt/lolbot
+COPY --from=build --chown=node:node /opt/lolbot/package.json ./package.json
+COPY --from=build --chown=node:node /opt/lolbot/package-lock.json ./package-lock.json
+COPY --from=build --chown=node:node /opt/lolbot/node_modules ./node_modules
+COPY --from=build --chown=node:node /opt/lolbot/dist ./dist
 
 USER node
 
