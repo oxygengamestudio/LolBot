@@ -21,7 +21,11 @@ import { capturePlaybackControl } from './PendingPlaybackCommands.js';
 
 const log = logger.createModuleLogger('NowPlaying');
 
-type RenderRequest = 'createOrUpdate' | 'refresh';
+type RenderRequest = 'createOrUpdate' | 'control' | 'refresh';
+
+function mergeRequest(current: RenderRequest, incoming: RenderRequest): RenderRequest {
+    return current === 'createOrUpdate' || incoming === 'refresh' ? current : incoming;
+}
 
 interface PendingUpdate {
     request: RenderRequest;
@@ -32,6 +36,8 @@ interface PendingUpdate {
 class NowPlayingManager {
     private updateIntervals: Map<string, NodeJS.Timeout> = new Map();
     private pendingUpdates = new Map<GuildQueue, PendingUpdate>();
+    private pendingActions = new Map<GuildQueue, PendingUpdate>();
+    private preferRefresh = false;
     private retryTimers = new Map<string, { queue: GuildQueue; timer: NodeJS.Timeout; request: RenderRequest }>();
     private retryAttempts: Map<string, number> = new Map();
     private nowPlayingDeletes: Map<string, Promise<void>> = new Map();
@@ -61,7 +67,7 @@ class NowPlayingManager {
 
         queueManager.on('trackStart', (queue: GuildQueue) => this.onTrackStart(queue));
         queueManager.on('trackEnd', (queue: GuildQueue) => this.onTrackEnd(queue));
-        queueManager.on('trackPaused', (queue: GuildQueue) => this.scheduleUpdate(queue));
+        queueManager.on('trackPaused', (queue: GuildQueue) => this.scheduleUpdate(queue, 'control'));
         queueManager.on('queueStopped', (queue: GuildQueue) => this.deleteNowPlaying(queue));
         queueManager.on('queueEmpty', (queue: GuildQueue) => this.deleteNowPlaying(queue));
         queueManager.on('queueDeleted', (guildId: string, queue?: GuildQueue) => {
@@ -109,47 +115,51 @@ class NowPlayingManager {
         return this.requestRender(queue, 'createOrUpdate');
     }
 
-    async updateNowPlaying(queue: GuildQueue): Promise<void> {
+    async updateNowPlaying(queue: GuildQueue, request: 'refresh' | 'control' = 'refresh'): Promise<void> {
         // A pause during the initial send must refresh the card once it exists.
         if (!queue.nowPlayingMessage && !this.renders.has(queue)) return;
-        await this.requestRender(queue, 'refresh');
+        await this.requestRender(queue, request);
     }
 
     private async requestRender(queue: GuildQueue, request: RenderRequest): Promise<void> {
         if (!queue.currentTrack || queue.playback === 'stopping' || queueManager.getQueue(queue.guildId) !== queue) return;
         const retry = this.retryTimers.get(queue.guildId);
         if (retry?.queue === queue) {
-            if (request === 'createOrUpdate') retry.request = request;
+            retry.request = mergeRequest(retry.request, request);
             return;
         }
         if (retry) this.clearRetryState(queue.guildId);
 
-        const pending = this.pendingUpdates.get(queue);
+        const pending = this.pendingActions.get(queue) ?? this.pendingUpdates.get(queue);
         if (pending) {
-            if (request === 'createOrUpdate') pending.request = request;
+            pending.request = mergeRequest(pending.request, request);
+            // A promoted refresh joins the tail once, keeping the original waiters.
+            if (request !== 'refresh' && this.pendingUpdates.delete(queue)) this.pendingActions.set(queue, pending);
             return pending.done;
         }
 
         let resolve!: () => void;
         const done = new Promise<void>(finish => { resolve = finish; });
-        this.pendingUpdates.set(queue, { request, done, resolve });
+        const updates = request === 'refresh' ? this.pendingUpdates : this.pendingActions;
+        updates.set(queue, { request, done, resolve });
         this.pumpUpdates();
         return done;
     }
 
     private cancelPendingUpdate(queue: GuildQueue): void {
-        const pending = this.pendingUpdates.get(queue);
-        this.pendingUpdates.delete(queue);
+        const updates = this.pendingActions.has(queue) ? this.pendingActions : this.pendingUpdates;
+        const pending = updates.get(queue);
+        updates.delete(queue);
         pending?.resolve();
     }
 
-    private scheduleUpdate(queue: GuildQueue): void {
-        void this.updateNowPlaying(queue);
+    private scheduleUpdate(queue: GuildQueue, request: 'refresh' | 'control' = 'refresh'): void {
+        void this.updateNowPlaying(queue, request);
     }
 
-    private pumpUpdates(): void {
-        for (const [queue, pending] of this.pendingUpdates) {
-            if (this.updatesInFlight >= this.maxConcurrentUpdates) break;
+    private takeReady(updates: Map<GuildQueue, PendingUpdate>): [GuildQueue, PendingUpdate] | undefined {
+        for (const entry of updates) {
+            const [queue] = entry;
             const { guildId } = queue;
             if (queueManager.getQueue(guildId) !== queue) {
                 this.cancelPendingUpdate(queue);
@@ -159,7 +169,22 @@ class NowPlayingManager {
             // for the same guild never overlap. Leave busy queues in FIFO order.
             const editing = !!queue.nowPlayingMessage;
             if (this.renders.has(queue) || (editing && this.editingGuilds.has(guildId))) continue;
-            this.pendingUpdates.delete(queue);
+            updates.delete(queue);
+            return entry;
+        }
+    }
+
+    private pumpUpdates(): void {
+        // Alternate ready actions and progress ticks. Neither class reserves an idle slot.
+        while (this.updatesInFlight < this.maxConcurrentUpdates) {
+            const next = this.preferRefresh
+                ? this.takeReady(this.pendingUpdates) ?? this.takeReady(this.pendingActions)
+                : this.takeReady(this.pendingActions) ?? this.takeReady(this.pendingUpdates);
+            if (!next) return;
+            const [queue, pending] = next;
+            const { guildId } = queue;
+            const editing = !!queue.nowPlayingMessage;
+            this.preferRefresh = pending.request !== 'refresh';
             this.renders.set(queue, pending.done);
             this.updatesInFlight++;
             if (editing) this.editingGuilds.add(guildId);
@@ -182,7 +207,7 @@ class NowPlayingManager {
         }
 
         const messageAtStart = queue.nowPlayingMessage;
-        if (!messageAtStart && request === 'refresh') return;
+        if (!messageAtStart && request !== 'createOrUpdate') return;
         const isCurrent = () => queue.nowPlayingMessage === messageAtStart &&
             this.isRenderCurrent(queue, generation, track);
         try {
@@ -193,7 +218,7 @@ class NowPlayingManager {
             let message = messageAtStart;
             if (message) {
                 const confirmed = this.confirmedCards.get(queue);
-                if (request === 'refresh' && confirmed?.message === message && confirmed.components === serialized) {
+                if (request !== 'createOrUpdate' && confirmed?.message === message && confirmed.components === serialized) {
                     return;
                 }
                 log.trace('Mise a jour du message Now Playing existant');
@@ -484,7 +509,8 @@ class NowPlayingManager {
 
         const attempt = previousAttempts + 1;
         this.retryAttempts.set(queue.guildId, attempt);
-        if (this.pendingUpdates.get(queue)?.request === 'createOrUpdate') request = 'createOrUpdate';
+        const action = this.pendingActions.get(queue);
+        if (action) request = mergeRequest(request, action.request);
         this.cancelPendingUpdate(queue);
         const retryAfterSeconds = Number((error as { retry_after?: unknown })?.retry_after);
         const retryAfterMs = Number.isFinite(retryAfterSeconds) ? retryAfterSeconds * 1000 : 0;
@@ -606,7 +632,7 @@ class NowPlayingManager {
             case 'np_pause':
                 log.info('Pause via bouton');
                 queueManager.pause(guildId);
-                this.scheduleUpdate(queue);
+                this.scheduleUpdate(queue, 'control');
                 await replyEphemeral(interaction, '⏸️');
                 break;
 
@@ -618,7 +644,7 @@ class NowPlayingManager {
                 } else if (!resumed) {
                     await replyEphemeral(interaction, t(locale, 'resume.failed'));
                 } else {
-                    this.scheduleUpdate(queue);
+                    this.scheduleUpdate(queue, 'control');
                     await replyEphemeral(interaction, '▶️');
                 }
                 break;

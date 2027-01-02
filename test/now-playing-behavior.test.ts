@@ -79,6 +79,8 @@ function resetManager(): void {
     nowPlayingManager.retryTimers.clear();
     nowPlayingManager.retryAttempts.clear();
     nowPlayingManager.pendingUpdates.clear();
+    nowPlayingManager.pendingActions.clear();
+    nowPlayingManager.preferRefresh = false;
     nowPlayingManager.nowPlayingDeletes.clear();
     nowPlayingManager.renders = new WeakMap();
     nowPlayingManager.controls = new WeakMap();
@@ -328,6 +330,81 @@ test('two busy guilds defer a third and stopping one cancels its pending refresh
     }
 });
 
+async function withBusyEditSlots(run: (releaseOne: () => void, releaseSlow: () => void) => Promise<void>) {
+    const slow = createGate();
+    const start = createGate();
+    const both = Promise.all([
+        nowPlayingManager.updateNowPlaying(createQueue('slow', () => slow.promise)),
+        nowPlayingManager.updateNowPlaying(createQueue('start', () => start.promise)),
+    ]);
+    try {
+        await flushUpdates();
+        assert.equal(nowPlayingManager.updatesInFlight, 2);
+        await run(start.resolve, slow.resolve);
+    } finally {
+        start.resolve();
+        slow.resolve();
+        await both;
+    }
+}
+
+test('new cards alternate with progress in FIFO order even with one slot blocked and more arrivals', async () => {
+    const calls: string[] = [];
+    const refresh = (id: string) => nowPlayingManager.updateNowPlaying(createQueue(id, async () => { calls.push(id); }));
+    const send = (id: string) => {
+        const queue = createQueue(id, async () => undefined);
+        const message = queue.nowPlayingMessage;
+        queue.nowPlayingMessage = null;
+        queue.textChannel.send = (async () => {
+            calls.push(id);
+            if (id === 'new1') {
+                void send('new3');
+                void refresh('tick3');
+            }
+            return message;
+        }) as never;
+        return nowPlayingManager.createOrUpdateNowPlaying(queue);
+    };
+    await withBusyEditSlots(async releaseOne => {
+        const work = [refresh('tick1'), refresh('tick2'), send('new1'), send('new2')];
+        releaseOne();
+        await Promise.all(work);
+        await flushUpdates();
+        assert.deepEqual(calls, ['new1', 'tick1', 'new2', 'tick2', 'new3', 'tick3']);
+        assert.equal(nowPlayingManager.updatesInFlight, 1);
+    });
+});
+
+test('a promoted tick joins the action tail once and track end resolves all cancelled waiters', async (t) => {
+    t.mock.method(queueManager, 'getCurrentTime', () => 10);
+    const calls: string[] = [];
+    const card = (id: string) => createQueue(id, async () => { calls.push(id); });
+    const promoted = card('promoted');
+    await nowPlayingManager.updateNowPlaying(promoted);
+    calls.length = 0;
+    await withBusyEditSlots(async releaseOne => {
+        const cancelled = card('cancelled');
+        const tick = nowPlayingManager.updateNowPlaying(cancelled);
+        const action = nowPlayingManager.createOrUpdateNowPlaying(cancelled);
+        nowPlayingManager.onTrackEnd(cancelled);
+        await Promise.all([tick, action]);
+
+        const work = [
+            nowPlayingManager.updateNowPlaying(promoted),
+            nowPlayingManager.updateNowPlaying(card('tick')),
+            nowPlayingManager.createOrUpdateNowPlaying(card('older')),
+            nowPlayingManager.createOrUpdateNowPlaying(promoted),
+            nowPlayingManager.createOrUpdateNowPlaying(card('later')),
+            nowPlayingManager.createOrUpdateNowPlaying(promoted),
+            nowPlayingManager.updateNowPlaying(promoted),
+        ];
+        releaseOne();
+        await Promise.all(work);
+        assert.deepEqual(calls, ['older', 'tick', 'promoted', 'later']);
+        assert.equal(nowPlayingManager.pendingActions.size + nowPlayingManager.pendingUpdates.size, 0);
+    });
+});
+
 test('periodic refreshes only edit changed content on the same confirmed card', async (t) => {
     let seconds = 10;
     t.mock.method(queueManager, 'getCurrentTime', () => seconds);
@@ -352,6 +429,28 @@ test('periodic refreshes only edit changed content on the same confirmed card', 
     queue.nowPlayingMessage = replacement as never;
     await refresh();
     assert.equal(edits, 5);
+});
+
+test('a queued track start survives a failed refresh without bypassing retry_after', async (t) => {
+    t.mock.timers.enable({ apis: ['setTimeout'] });
+    let edits = 0;
+    const queue = createQueue('guild-pending-start', async () => {
+        if (++edits === 1) throw { status: 429, retry_after: 3 };
+    });
+    await Promise.all([
+        nowPlayingManager.updateNowPlaying(queue),
+        nowPlayingManager.createOrUpdateNowPlaying(queue),
+    ]);
+    queueManager.emit('trackPaused', queue);
+    await nowPlayingManager.updateNowPlaying(queue);
+    assert.equal(nowPlayingManager.retryTimers.get(queue.guildId)?.request, 'createOrUpdate');
+    t.mock.timers.tick(2_999);
+    await flushUpdates();
+    assert.equal(edits, 1);
+    t.mock.timers.tick(1);
+    await flushUpdates();
+    assert.equal(edits, 2);
+    assert.equal(nowPlayingManager.retryTimers.size, 0);
 });
 
 test('a failed edit waits for retry_after and retries the latest state even if it matches the previous card', async (t) => {
@@ -898,6 +997,41 @@ test('Skip rejects another message, legacy controls and a second click on a repe
     assert.equal(skip.mock.callCount(), 1);
     await nowPlayingManager.handleButtonInteraction(next);
     assert.equal(skip.mock.callCount(), 2);
+});
+
+test('pause and resume pass ticks without overlapping a busy guild or forcing unchanged edits', async (t) => {
+    t.mock.method(queueManager, 'getCurrentTime', () => 10);
+    const calls: string[] = [];
+    const card = (id: string) => createQueue(id, async () => { calls.push(id); });
+    const paused = card('pause');
+    const resumed = card('resume');
+    resumed.playback = 'paused';
+    t.mock.method(queueManager, 'pause', () => {
+        paused.playback = 'paused';
+        queueManager.emit('trackPaused', paused);
+        return true;
+    });
+    t.mock.method(queueManager, 'resume', async () => {
+        resumed.playback = 'playing';
+        return true;
+    });
+    await withBusyEditSlots(async (releaseOne, releaseSlow) => {
+        const replacement = nowPlayingManager.createOrUpdateNowPlaying(card('slow'));
+        const ticks = ['tick1', 'tick2'].map(id => nowPlayingManager.updateNowPlaying(card(id)));
+        const events: string[] = [];
+        await nowPlayingManager.handleButtonInteraction(makeButton(paused, 'np_pause', events));
+        await nowPlayingManager.handleButtonInteraction(makeButton(resumed, 'np_resume', events));
+        assert.deepEqual(events, ['reply', 'defer', 'edit']);
+        assert.deepEqual(calls, []);
+        releaseOne();
+        await Promise.all(ticks);
+        queueManager.emit('trackPaused', paused);
+        await flushUpdates();
+        assert.deepEqual(calls, ['pause', 'tick1', 'resume', 'tick2']);
+        releaseSlow();
+        await replacement;
+        assert.deepEqual(calls, ['pause', 'tick1', 'resume', 'tick2', 'slow']);
+    });
 });
 
 test('Pause acknowledges a replacement queue while both edit slots are busy and refreshes it later', async (t) => {
