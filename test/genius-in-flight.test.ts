@@ -25,7 +25,7 @@ function mockPublicProvider(t: TestContext) {
         fetchText(url: string): Promise<string>;
     };
     t.mock.method(service, 'getAccessToken', async () => null);
-    const search = t.mock.method(service, 'fetchJsonPublic', async () => found);
+    const search = t.mock.method(service, 'fetchJsonPublic', async (_url: string) => found);
     const page = t.mock.method(service, 'fetchText', async () => asPage(rows));
     return { search, page };
 }
