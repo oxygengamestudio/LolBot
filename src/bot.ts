@@ -48,6 +48,7 @@ import { getDiscordErrorCode, isKnownInteractionResponseError } from './utils/di
 import { loginDiscordWithRetry } from './utils/discordLogin.js';
 import { resolveLocale, t } from './utils/i18n.js';
 import { getInviteLink } from './utils/invite.js';
+import { getSettingsUserKey, SettingsPromptSender } from './utils/commandHelpers.js';
 import { clearStaleGuildCommands } from './utils/commandCleanup.js';
 import { safeContent } from './utils/text.js';
 import fs from 'fs';
@@ -89,6 +90,7 @@ type SettingsPromptState = {
 
 const settingsPromptStates = new Map<string, SettingsPromptState>();
 const settingsPromptByUser = new Map<string, string>();
+const settingsPromptSender = new SettingsPromptSender<SettingsPromptInteraction>(registerSettingsPrompt);
 let processLock: ReturnType<typeof acquireProcessLock> | null = null;
 
 function isVoiceOrStageChannel(channel: unknown): channel is VoiceChannel | StageChannel {
@@ -105,11 +107,6 @@ function parsePermissionMode(mode: string): VoiceChannelMode | RolePermissionMod
         return mode;
     }
     return null;
-}
-
-function getSettingsUserKey(interaction: SettingsPromptInteraction): string {
-    const guildId = interaction.guildId ?? 'dm';
-    return `${guildId}:${interaction.user.id}`;
 }
 
 async function deleteSettingsPromptByToken(messageId: string, token: string): Promise<void> {
@@ -524,44 +521,28 @@ async function handleSettingsButton(interaction: ButtonInteraction): Promise<voi
         case SETTINGS_BUTTON_IDS.preferred: {
             if (interaction.message?.id) {
                 const promptMessage = buildPreferredChannelPrompt(settings, interaction.message.id);
-                await interaction.reply({ ...promptMessage, flags: MessageFlags.Ephemeral });
-                const promptReply = await interaction.fetchReply().catch(() => null);
-                const promptId = promptReply?.id ?? interaction.id;
-                registerSettingsPrompt(interaction, promptId);
+                await settingsPromptSender.send(interaction, promptMessage);
             }
             return;
         }
         case SETTINGS_BUTTON_IDS.voice: {
             if (interaction.message?.id) {
                 const promptMessage = buildVoiceChannelsPrompt(settings, interaction.message.id);
-                await interaction.reply({ ...promptMessage, flags: MessageFlags.Ephemeral });
-                const promptReply = await interaction.fetchReply().catch(() => null);
-                const promptId = promptReply?.id ?? interaction.id;
-                registerSettingsPrompt(interaction, promptId);
+                await settingsPromptSender.send(interaction, promptMessage);
             }
             return;
         }
         case SETTINGS_BUTTON_IDS.roles: {
             if (interaction.message?.id) {
                 const promptMessage = buildRolesPrompt(settings, interaction.message.id, interaction.guild?.roles.cache);
-                await interaction.reply({ ...promptMessage, flags: MessageFlags.Ephemeral });
-                const promptReply = await interaction.fetchReply().catch(() => null);
-                const promptId = promptReply?.id ?? interaction.id;
-                registerSettingsPrompt(interaction, promptId);
+                await settingsPromptSender.send(interaction, promptMessage);
             }
             return;
         }
         case SETTINGS_BUTTON_IDS.locale: {
             if (interaction.message?.id) {
                 const promptMessage = buildLocalePrompt(settings, interaction.message.id);
-                await interaction.reply({
-                    ...promptMessage,
-                    flags: MessageFlags.Ephemeral,
-                    allowedMentions: { parse: [] },
-                });
-                const promptReply = await interaction.fetchReply().catch(() => null);
-                const promptId = promptReply?.id ?? interaction.id;
-                registerSettingsPrompt(interaction, promptId);
+                await settingsPromptSender.send(interaction, promptMessage);
             }
             return;
         }
@@ -964,15 +945,10 @@ async function handleRolesAddModal(interaction: ModalSubmitInteraction): Promise
 
     await updateSettingsMessage(interaction, messageId, updated);
     const prompt = buildRolesPrompt(updated, messageId, interaction.guild?.roles.cache);
-    await interaction.reply({
+    await settingsPromptSender.send(interaction, {
         content: `✅ ${t(updated.locale, 'settings.rolesAdded')}\n${prompt.content}`,
         components: prompt.components,
-        flags: MessageFlags.Ephemeral,
-        allowedMentions: { parse: [] },
     });
-    const promptReply = await interaction.fetchReply().catch(() => null);
-    const promptId = promptReply?.id ?? interaction.id;
-    registerSettingsPrompt(interaction, promptId);
 }
 
 async function updateSettingsMessage(
@@ -1102,6 +1078,7 @@ async function gracefulShutdown(reason: NodeJS.Signals | 'unhandledRejection' | 
     }
     settingsPromptStates.clear();
     settingsPromptByUser.clear();
+    settingsPromptSender.clear();
 
     await queueRecoveryManager.shutdown().catch(error => {
         log.error('Queue recovery flush failed:', error);

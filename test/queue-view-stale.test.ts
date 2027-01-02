@@ -56,7 +56,10 @@ function view(userId = 'member') {
             id: String(++serial), message, member, user: member.user, guildId: 'guild', locale: 'en',
             inCachedGuild: () => true, isFromMessage: () => true, isModalSubmit: () => false,
             isButton: () => true, isStringSelectMenu: () => false,
-            reply: async (body: any) => { if (body.components) payload = body; },
+            reply: async (body: any) => {
+                if (body.components) payload = body;
+                if (body.withResponse) return { interaction: { responseMessageId: message.id } };
+            },
             update: async (body: any) => { payload = body; },
             fetchReply: async () => message, deleteReply: async () => {},
             showModal: async (modal: any) => { modalId = modal.toJSON().custom_id; },
@@ -249,7 +252,7 @@ for (const stage of ['open', 'update']) {
         const delay = async () => { started.resolve(); await release.promise; };
         if (stage === 'update') await old.open();
         const pending = stage === 'open'
-            ? old.open({ fetchReply: async () => { await delay(); return old.interaction().message; } })
+            ? old.open({ reply: async (body: any) => { await delay(); return old.interaction().reply(body); } })
             : old.select(0, { update: async (body: any) => {
                 await delay();
                 await old.interaction().update(body);
@@ -285,4 +288,126 @@ test('an edit completing after expiry cannot revive a view', async () => {
     assert.match(button.custom_id, /^queue_delete_selected:/);
     await menu.click('queue_delete_selected', { customId: button.custom_id });
     assert.equal(queue.tracks.length, 11);
+});
+
+for (const mode of ['callback', 'resource', 'deferred', 'followup', 'fallback']) {
+    test(`queue uses the ${mode} message ID and expires the correct reply`, async () => {
+        const { config } = await import('../src/config.js');
+        const menu = view('open-' + mode);
+        const { message } = menu.interaction();
+        const calls: string[] = [];
+        const deletes: string[] = [];
+        const save = async (payload: any) => {
+            assert.deepEqual(payload.allowedMentions, { parse: [] });
+            await menu.interaction().reply(payload);
+        };
+        await menu.open({
+            deferred: mode === 'deferred',
+            replied: mode === 'followup',
+            reply: async (body: any) => {
+                calls.push('POST');
+                assert.equal(body.withResponse, true);
+                assert.equal(body.flags, 64);
+                await save(body);
+                if (mode === 'resource') return { interaction: {}, resource: { message } };
+                return { interaction: { responseMessageId: mode === 'fallback' ? null : message.id } };
+            },
+            editReply: async (body: any) => { calls.push('PATCH'); await save(body); return message; },
+            followUp: async (body: any) => { calls.push('POST'); await save(body); return message; },
+            fetchReply: async () => { calls.push('GET'); return message; },
+            deleteReply: async () => { deletes.push('original'); },
+            webhook: { deleteMessage: async (id: string) => { deletes.push(id); } },
+        });
+        assert.deepEqual(calls, mode === 'deferred' ? ['PATCH'] : mode === 'fallback' ? ['POST', 'GET'] : ['POST']);
+        assert.equal(views['views'].get(message.id)?.userId, menu.interaction().user.id);
+        assert.deepEqual(deletes, []);
+        mock.timers.tick(config.audio.ephemeralInteractiveDeleteDelay + 1);
+        assert.deepEqual(deletes, [mode === 'followup' ? message.id : 'original']);
+        assert.equal(views['views'].has(message.id), false);
+    });
+}
+
+test('informational queue replies skip retrieval and still expire', async () => {
+    const { config } = await import('../src/config.js');
+    const menu = view();
+    queues.getAllQueues().delete('guild');
+    const calls: string[] = [];
+    await menu.open({
+        reply: async (body: any) => { calls.push('reply'); assert.ok(!body.withResponse); },
+        fetchReply: async () => { calls.push('fetch'); },
+        deleteReply: async () => { calls.push('delete'); },
+    });
+    mock.timers.tick(config.audio.ephemeralInfoDeleteDelay + 1);
+    assert.deepEqual(calls, ['reply', 'delete']);
+});
+
+test('missing callback ID and failed fallback remove the untracked reply', async () => {
+    const menu = view();
+    const calls: string[] = [];
+    await menu.open({
+        reply: async () => ({ interaction: {} }),
+        fetchReply: async () => { calls.push('fetch'); throw new Error('gone'); },
+        deleteReply: async () => { calls.push('delete'); },
+    });
+    assert.deepEqual(calls, ['fetch', 'delete']);
+});
+
+test('reading an ephemeral callback drops only its message from the local cache', async () => {
+    const { replyEphemeralWithId } = await import('../src/utils/commandHelpers.js');
+    const cache = new Map([['player', {}], ['prompt', {}]]);
+    const message = { id: 'prompt', channel: { messages: { cache } } };
+    const interaction = view().interaction({
+        reply: async () => ({ resource: { message }, interaction: { responseMessageId: 'prompt' } }),
+        fetchReply: async () => assert.fail('an ID was already returned'),
+    });
+    assert.equal(await replyEphemeralWithId(interaction, { content: 'Options' }), 'prompt');
+    assert.deepEqual([...cache.keys()], ['player']);
+});
+
+test('a late or unidentified settings reply can only delete itself', async () => {
+    const { SettingsPromptSender } = await import('../src/utils/commandHelpers.js');
+    const registered: string[] = [];
+    const deleted: string[] = [];
+    const prompts = new SettingsPromptSender((_interaction, id) => registered.push(id));
+    const started = Promise.withResolvers<void>();
+    const pending = Promise.withResolvers<{ id: string }>();
+    const slow = prompts.send(view().interaction({
+        reply: async () => ({}),
+        fetchReply: async () => { started.resolve(); return pending.promise; },
+        deleteReply: async () => { deleted.push('slow'); },
+    }), {});
+    await started.promise;
+    await prompts.send(view().interaction({
+        reply: async () => ({ interaction: { responseMessageId: 'new' } }),
+        deleteReply: async () => { deleted.push('new'); },
+    }), {});
+    pending.resolve({ id: 'slow' });
+    await slow;
+    await prompts.send(view().interaction({
+        reply: async () => ({}),
+        fetchReply: async () => { throw new Error('unavailable'); },
+        deleteReply: async () => { deleted.push('missing'); },
+    }), {});
+    assert.deepEqual(registered, ['new']);
+    assert.deepEqual(deleted, ['slow', 'missing']);
+    assert.equal(prompts['pending'].size, 0);
+});
+
+test('settings requests are independent across guilds and invalidated on shutdown', async () => {
+    const { SettingsPromptSender } = await import('../src/utils/commandHelpers.js');
+    const registered: string[] = [];
+    const prompts = new SettingsPromptSender((_interaction, id) => registered.push(id));
+    const delayed = Promise.withResolvers<{ interaction: { responseMessageId: string } }>();
+    const old = prompts.send(view().interaction({ reply: () => delayed.promise }), {});
+    await prompts.send(view().interaction({
+        guildId: 'other', reply: async () => ({ interaction: { responseMessageId: 'second' } }),
+    }), {});
+    delayed.resolve({ interaction: { responseMessageId: 'first' } });
+    await old;
+    const discard = mock.fn(async () => {});
+    const onShutdown = prompts.send(view().interaction({ deleteReply: discard }), {});
+    prompts.clear();
+    await onShutdown;
+    assert.equal(discard.mock.callCount(), 1);
+    assert.deepEqual(registered, ['second', 'first']);
 });

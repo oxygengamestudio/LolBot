@@ -24,6 +24,56 @@ export async function getInteractionLocale(interaction: BaseInteraction): Promis
     return resolveLocale(interaction.guildId, 'locale' in interaction ? interaction.locale : null);
 }
 
+/** The callback normally includes the new message ID. Only fetch incomplete responses. */
+export async function replyEphemeralWithId(
+    interaction: RepliableInteraction,
+    payload: InteractionReplyOptions
+): Promise<string | null> {
+    const response = await interaction.reply({
+        ...payload,
+        flags: MessageFlags.Ephemeral,
+        allowedMentions: { parse: [] },
+        withResponse: true,
+    });
+    // discord.js caches callback resources, unlike GET @original. Keep only the ID.
+    const message = response?.resource?.message;
+    if (message) message.channel?.messages.cache.delete(message.id);
+    return message?.id ?? response?.interaction?.responseMessageId
+        ?? (await interaction.fetchReply().catch(() => null))?.id ?? null;
+}
+
+export function getSettingsUserKey(interaction: BaseInteraction): string {
+    const guildId = interaction.guildId ?? 'dm';
+    return `${guildId}:${interaction.user.id}`;
+}
+
+/** A slow fallback GET must never displace a newer menu for the same member. */
+export class SettingsPromptSender<T extends RepliableInteraction> {
+    private readonly pending = new Map<string, symbol>();
+
+    constructor(private readonly register: (interaction: T, messageId: string) => void) {}
+
+    async send(interaction: T, payload: InteractionReplyOptions): Promise<void> {
+        const key = getSettingsUserKey(interaction);
+        const request = Symbol();
+        this.pending.set(key, request);
+        try {
+            const id = await replyEphemeralWithId(interaction, payload);
+            if (!id || this.pending.get(key) !== request) {
+                await interaction.deleteReply().catch(() => {});
+                return;
+            }
+            this.register(interaction, id);
+        } finally {
+            if (this.pending.get(key) === request) this.pending.delete(key);
+        }
+    }
+
+    clear(): void {
+        this.pending.clear();
+    }
+}
+
 export async function replyEphemeral(
     interaction: RepliableInteraction,
     content: string,
