@@ -424,6 +424,49 @@ test('direct PCM is encoded and drained completely while diagnostics count witho
     }
 });
 
+test('native Opus applies backpressure to a fast HTTP body and resumes without losing packets', async t => {
+    // Synthetic Ogg lacing for the real demuxer. No codec or network is needed.
+    const page = (count: number, size: number) => {
+        const bytes = Buffer.alloc(27 + count + count * size);
+        bytes.write('OggS');
+        bytes[26] = count;
+        bytes.fill(size, 27, 27 + count);
+        return bytes;
+    };
+    const pages = 48;
+    const packets = 200;
+    const packetSize = 240;
+    let sent = 0;
+    t.mock.method(globalThis, 'fetch', async () => new Response(new ReadableStream<Uint8Array>({
+        start(controller) {
+            const head = page(1, 19);
+            head.write('OpusHead', 28);
+            controller.enqueue(head);
+        },
+        pull(controller) {
+            if (sent === pages) return controller.close();
+            const data = page(packets, packetSize);
+            for (let i = 0; i < packets; i++) data.writeUInt16LE(sent * packets + i, 27 + packets + i * packetSize);
+            sent++;
+            controller.enqueue(data);
+        },
+    })));
+    const resource = await wrapper.createNativeOpusResource(track('read-ahead'), 'https://media.invalid/audio.ogg', 'ogg/opus', 0);
+    assert.ok(resource);
+    try {
+        await new Promise(resolve => setImmediate(resolve));
+        // Include the downstream stream queues and one extra Web Streams chunk.
+        assert.ok(sent * packetSize * packets < 1.5 * 1024 * 1024, 'paused consumer should stop upstream pulls');
+        let seen = 0;
+        for await (const packet of resource.playStream) assert.equal(packet.readUInt16LE(0), seen++);
+        assert.equal(seen, pages * packets);
+        assert.equal(sent, pages);
+    } finally {
+        resource.metadata.teardown();
+        resource.playStream.destroy();
+    }
+});
+
 test('native network stream errors are contained and release the upstream response', async () => {
     const originalNetworkFetch = globalThis.fetch;
     let requestSignal: AbortSignal | null = null;

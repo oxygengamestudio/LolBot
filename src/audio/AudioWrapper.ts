@@ -1492,7 +1492,9 @@ export class AudioWrapper extends EventEmitter {
                     return null;
                 }
                 responseStream = Readable.fromWeb(response.body as any, {
-                    highWaterMark: 4 * 1024 * 1024,
+                    // Backpressure on long or paused native streams. About 65 s at 128 kbit/s,
+                    // excluding downstream queues and any overshoot from the final chunk.
+                    highWaterMark: 1024 * 1024,
                 });
                 const byteCounter = new Transform({
                     transform(chunk: Buffer, _encoding, callback) {
