@@ -341,7 +341,7 @@ export async function handlePlaylistChoice(interaction: ButtonInteraction): Prom
         await interaction.update({
             content: parsed.choice === 'video'
                 ? 'Chargement de la vidéo...'
-                : 'Chargement de la playlist...',
+                : t(locale, 'play.playlistLoading'),
             components: [],
             allowedMentions: { parse: [] },
         });
@@ -414,6 +414,12 @@ async function handleYouTubeUrl(request: PlayRequest, url: string): Promise<void
             return;
         }
 
+        await interaction.editReply({
+            content: t(locale, 'play.playlistLoading'),
+            components: [],
+            allowedMentions: { parse: [] },
+        });
+        if (!isCurrent(request)) return rejectPlayInput(interaction, locale, 'play.cancelled');
         await addPlaylistToQueue(request, playlistId);
         return;
     }
@@ -455,12 +461,6 @@ async function promptPlaylistChoice(request: PlayRequest, playlistId: string, vi
 
 async function addPlaylistToQueue(request: PlayRequest, playlistId: string): Promise<void> {
     const { interaction, member, locale, guildId } = request;
-    await interaction.editReply({
-        content: t(locale, 'play.playlistLoading'),
-        components: [],
-        allowedMentions: { parse: [] },
-    });
-    if (!isCurrent(request)) return rejectPlayInput(interaction, locale, 'play.cancelled');
     const playlist = await lookup(request, () => youtubeService.getPlaylistTracks(
         playlistId, member.displayName, member.id, { scopeKey: guildId }
     ));

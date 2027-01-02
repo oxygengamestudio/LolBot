@@ -342,7 +342,9 @@ for (const allFailed of [false, true]) {
         assert.ok(queue);
         assert.deepEqual(queue.tracks, []);
         assert.deepEqual(failures, allFailed ? [first.id, second.id] : [first.id]);
-        const message = replies.at(-1);
+        assert.equal(replies.length, 2);
+        assert.equal(replies[0], translate('fr', 'play.playlistLoading'));
+        const message = replies[1];
         assert.ok(message);
         if (allFailed) {
             assert.equal(queue.currentTrack, null);
@@ -356,6 +358,37 @@ for (const allFailed of [false, true]) {
         }
     });
 }
+
+test('/play reports loading before an empty direct playlist', async t => {
+    const { command, replies } = request('A', playlistUrl);
+    t.mock.method(youtube, 'getPlaylistTracks', async () => {
+        assert.deepEqual(replies, [translate('fr', 'play.playlistLoading')]);
+        return null;
+    });
+    await play(command);
+    assert.deepEqual(replies, [
+        translate('fr', 'play.playlistLoading'),
+        translate('fr', 'play.playlistEmpty'),
+    ]);
+});
+
+test('/leave during the direct playlist status edit prevents lookup', async t => {
+    const { command, replies } = request('A', playlistUrl);
+    const respond = command.editReply.bind(command);
+    const edit = t.mock.method(command, 'editReply');
+    edit.mock.mockImplementationOnce(async payload => {
+        await leave(request('A').command);
+        return respond(payload);
+    });
+    const lookup = t.mock.method(youtube, 'getPlaylistTracks', async () => playlist);
+    await play(command);
+    assert.equal(lookup.mock.callCount(), 0);
+    assert.deepEqual(edit.mock.calls.map(call => call.arguments[0]), [
+        { content: translate('fr', 'play.playlistLoading'), components: [], allowedMentions: { parse: [] } },
+        { content: translate('fr', 'play.cancelled'), components: [], allowedMentions: { parse: [] } },
+    ]);
+    assert.deepEqual(replies, [translate('fr', 'play.playlistLoading'), translate('fr', 'play.cancelled')]);
+});
 
 test('natural end of the last track with default settings preserves a pending search', async t => {
     const { starts } = playback(t);
@@ -374,12 +407,12 @@ test('natural end of the last track with default settings preserves a pending se
     assert.deepEqual(starts, ['original001', second.id]);
 });
 
-async function playlistButton(t: TestContext) {
+async function playlistButton(t: TestContext, choice: 'video' | 'playlist' = 'playlist') {
     const { command } = request('A', 'https://www.youtube.com/watch?v=abcdefghijk&list=PL123');
     const edit = t.mock.method(command, 'editReply');
     await play(command);
     const prompt = edit.mock.calls[0].arguments[0] as any;
-    const customId = prompt.components[0].toJSON().components[1].custom_id;
+    const customId = prompt.components[0].toJSON().components[choice === 'video' ? 0 : 1].custom_id;
     return () => Object.assign(request('A').command, {
         customId, inCachedGuild: () => true, update: async () => {},
     }) as unknown as ButtonInteraction;
@@ -623,13 +656,72 @@ test('simultaneous clicks load one playlist and exclude time waiting for the cli
     assert.deepEqual(queues.getQueue('A')?.tracks, [second]);
 });
 
+for (const locale of ['fr', 'en'] as const) {
+    test(`playlist confirmation shows one loading status in the server locale (${locale})`, async t => {
+        t.mock.method(settings, 'getSettings', async (id: string) => ({ ...settings.getDefaults(id), locale }));
+        const click = (await playlistButton(t))();
+        Object.assign(click, { locale: locale === 'fr' ? 'en-US' : 'fr' });
+        const update = t.mock.method(click, 'update');
+        const edit = t.mock.method(click, 'editReply');
+        const lookup = t.mock.method(youtube, 'getPlaylistTracks', async () => {
+            assert.equal(update.mock.callCount(), 1);
+            assert.equal(edit.mock.callCount(), 0);
+            return null;
+        });
+        await handlePlaylistChoice(click);
+        assert.equal(lookup.mock.callCount(), 1);
+        assert.deepEqual(update.mock.calls.map(call => call.arguments[0]), [
+            { content: translate(locale, 'play.playlistLoading'), components: [], allowedMentions: { parse: [] } },
+        ]);
+        assert.deepEqual(edit.mock.calls.map(call => call.arguments[0]), [
+            { content: translate(locale, 'play.playlistEmpty'), components: [], allowedMentions: { parse: [] } },
+        ]);
+    });
+}
+
+test('a rejected playlist button update consumes the choice and releases the pending command', async t => {
+    const button = await playlistButton(t);
+    const click = button();
+    const rejection = new Error('update rejected');
+    t.mock.method(click, 'update', async () => { throw rejection; });
+    const edit = t.mock.method(click, 'editReply');
+    const lookup = t.mock.method(youtube, 'getPlaylistTracks', async () => playlist);
+    await assert.rejects(handlePlaylistChoice(click), { message: rejection.message });
+    const retry = button();
+    const retryUpdate = t.mock.method(retry, 'update');
+    await handlePlaylistChoice(retry);
+    assert.equal(retryUpdate.mock.callCount(), 0);
+    assert.equal(edit.mock.callCount(), 0);
+    assert.equal(lookup.mock.callCount(), 0);
+    const cancel = request('A');
+    await leave(cancel.command);
+    assert.ok(cancel.replies[0].includes(translate('fr', 'leave.notConnected')));
+});
+
+test('the video confirmation still resolves only the selected video', async t => {
+    playback(t);
+    const click = (await playlistButton(t, 'video'))();
+    const update = t.mock.method(click, 'update');
+    const lookupPlaylist = t.mock.method(youtube, 'getPlaylistTracks', async () => playlist);
+    const lookupVideo = t.mock.method(youtube, 'createTrackFromUrl', async () => first);
+    await handlePlaylistChoice(click);
+    assert.equal(update.mock.callCount(), 1);
+    assert.equal(lookupVideo.mock.calls[0]?.arguments[0], 'https://www.youtube.com/watch?v=abcdefghijk');
+    assert.equal(lookupPlaylist.mock.callCount(), 0);
+    assert.equal(queues.getQueue('A')?.currentTrack, first);
+});
+
 test('/leave invalidates the first confirmation even during the button update', async t => {
     playback(t);
     const button = await playlistButton(t);
     const click = button();
     t.mock.method(click, 'update', async () => leave(request('A').command));
+    const edit = t.mock.method(click, 'editReply');
     const lookup = t.mock.method(youtube, 'getPlaylistTracks', async () => playlist);
     await handlePlaylistChoice(click);
+    assert.deepEqual(edit.mock.calls.map(call => call.arguments[0]), [
+        { content: translate('fr', 'play.cancelled'), components: [], allowedMentions: { parse: [] } },
+    ]);
     assert.equal(lookup.mock.callCount(), 0);
     assert.equal(queues.hasQueue('A'), false);
 });
