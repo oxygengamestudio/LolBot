@@ -363,3 +363,51 @@ test('reading an ephemeral callback drops only its message from the local cache'
     assert.equal(await replyEphemeralWithId(interaction, { content: 'Options' }), 'prompt');
     assert.deepEqual([...cache.keys()], ['player']);
 });
+
+test('a late or unidentified settings reply can only delete itself', async () => {
+    const { SettingsPromptSender } = await import('../src/utils/commandHelpers.js');
+    const registered: string[] = [];
+    const deleted: string[] = [];
+    const prompts = new SettingsPromptSender((_interaction, id) => registered.push(id));
+    const started = Promise.withResolvers<void>();
+    const pending = Promise.withResolvers<{ id: string }>();
+    const slow = prompts.send(view().interaction({
+        reply: async () => ({}),
+        fetchReply: async () => { started.resolve(); return pending.promise; },
+        deleteReply: async () => { deleted.push('slow'); },
+    }), {});
+    await started.promise;
+    await prompts.send(view().interaction({
+        reply: async () => ({ interaction: { responseMessageId: 'new' } }),
+        deleteReply: async () => { deleted.push('new'); },
+    }), {});
+    pending.resolve({ id: 'slow' });
+    await slow;
+    await prompts.send(view().interaction({
+        reply: async () => ({}),
+        fetchReply: async () => { throw new Error('unavailable'); },
+        deleteReply: async () => { deleted.push('missing'); },
+    }), {});
+    assert.deepEqual(registered, ['new']);
+    assert.deepEqual(deleted, ['slow', 'missing']);
+    assert.equal(prompts['pending'].size, 0);
+});
+
+test('settings requests are independent across guilds and invalidated on shutdown', async () => {
+    const { SettingsPromptSender } = await import('../src/utils/commandHelpers.js');
+    const registered: string[] = [];
+    const prompts = new SettingsPromptSender((_interaction, id) => registered.push(id));
+    const delayed = Promise.withResolvers<{ interaction: { responseMessageId: string } }>();
+    const old = prompts.send(view().interaction({ reply: () => delayed.promise }), {});
+    await prompts.send(view().interaction({
+        guildId: 'other', reply: async () => ({ interaction: { responseMessageId: 'second' } }),
+    }), {});
+    delayed.resolve({ interaction: { responseMessageId: 'first' } });
+    await old;
+    const discard = mock.fn(async () => {});
+    const onShutdown = prompts.send(view().interaction({ deleteReply: discard }), {});
+    prompts.clear();
+    await onShutdown;
+    assert.equal(discard.mock.callCount(), 1);
+    assert.deepEqual(registered, ['second', 'first']);
+});
