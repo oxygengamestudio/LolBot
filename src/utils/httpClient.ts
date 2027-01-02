@@ -4,7 +4,8 @@ import zlib from 'zlib';
 import { createWriteStream } from 'fs';
 import { unlink } from 'fs/promises';
 import type { IncomingHttpHeaders, IncomingMessage, RequestOptions } from 'http';
-import { pipeline } from 'stream/promises';
+import { Writable } from 'stream';
+import { finished, pipeline } from 'stream/promises';
 import { assertHttpsUrlAllowed, sanitizeUrlForLogs } from './networkSafety.js';
 
 export interface HttpRequestOptions {
@@ -32,18 +33,17 @@ const DEFAULT_TIMEOUT_MS = 15_000;
 const DEFAULT_MAX_REDIRECTS = 5;
 const DEFAULT_MAX_BYTES = 10 * 1024 * 1024;
 
-function getDecodedStream(res: IncomingMessage): NodeJS.ReadableStream {
+function createDecoder(res: IncomingMessage) {
     const encoding = String(res.headers['content-encoding'] ?? '').toLowerCase();
     if (encoding.includes('br')) {
-        return res.pipe(zlib.createBrotliDecompress());
+        return zlib.createBrotliDecompress();
     }
     if (encoding.includes('gzip')) {
-        return res.pipe(zlib.createGunzip());
+        return zlib.createGunzip();
     }
     if (encoding.includes('deflate')) {
-        return res.pipe(zlib.createInflate());
+        return zlib.createInflate();
     }
-    return res;
 }
 
 export function httpRequest(options: HttpRequestOptions & { responseType: 'none' }): Promise<HttpResponse<null>>;
@@ -127,6 +127,7 @@ async function requestInternal(
         }
 
         let settled = false;
+        let bodyStream: IncomingMessage | Writable | undefined;
         const finishResolve = (value: HttpResponse<string | Buffer | null>) => {
             if (settled) return;
             settled = true;
@@ -140,10 +141,19 @@ async function requestInternal(
             reject(error);
         };
         const req = transport.request(requestOptions, (res) => {
+            if (settled) {
+                res.destroy();
+                return;
+            }
             const statusCode = res.statusCode ?? 0;
 
             if (statusCode >= 300 && statusCode < 400 && res.headers.location) {
-                const redirectUrl = new URL(res.headers.location, parsed).toString();
+                const redirectUrl = URL.parse(res.headers.location, parsed)?.href;
+                if (!redirectUrl) {
+                    finishReject(new Error('Invalid HTTP redirect URL'));
+                    res.destroy();
+                    return;
+                }
                 res.resume();
 
                 const shouldSwitchToGet =
@@ -195,45 +205,71 @@ async function requestInternal(
                 return;
             }
 
-            const source: NodeJS.ReadableStream = decompress ? getDecodedStream(res) : res;
+            const decoder = decompress ? createDecoder(res) : undefined;
             const chunks: Buffer[] = [];
             let totalBytes = 0;
 
-            source.on('data', (chunk: Buffer | string) => {
-                const bufferChunk = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
-                totalBytes += bufferChunk.length;
+            const append = (chunk: Buffer) => {
+                totalBytes += chunk.length;
                 if (totalBytes > maxBytes) {
-                    req.destroy(new Error(`Response too large for ${sanitizeUrlForLogs(url)}`));
-                    return;
+                    return new Error(`Response too large for ${sanitizeUrlForLogs(url)}`);
                 }
-                chunks.push(bufferChunk);
-            });
+                chunks.push(chunk);
+            };
 
-            source.on('end', () => {
+            let reading: Promise<void>;
+            if (decoder) {
+                bodyStream = new Writable({
+                    write(chunk: Buffer, _encoding, done) {
+                        done(append(chunk));
+                    },
+                });
+                reading = pipeline(res, decoder, bodyStream);
+            } else {
+                bodyStream = res;
+                const onData = (chunk: Buffer | string) => {
+                    const error = append(typeof chunk === 'string' ? Buffer.from(chunk) : chunk);
+                    if (error) cancel(error);
+                };
+                res.on('data', onData);
+                reading = finished(res, { cleanup: true }).finally(() => res.off('data', onData));
+            }
+
+            reading.then(() => {
+                if (settled) return;
                 const buffer = Buffer.concat(chunks);
-                const responseBody = responseType === 'buffer' ? buffer : buffer.toString('utf8');
                 finishResolve({
                     statusCode,
                     headers: res.headers,
-                    body: responseBody as string | Buffer,
+                    body: responseType === 'buffer' ? buffer : buffer.toString('utf8'),
                     finalUrl: parsed.toString(),
                 });
-            });
-
-            source.on('error', finishReject);
+            }).catch(finishReject);
         });
 
+        const cancel = (error: Error) => {
+            if (settled) return;
+            finishReject(error);
+            // The HTTP request can already be complete while zlib is still producing output.
+            if (bodyStream) bodyStream.destroy(error);
+            else req.destroy();
+        };
         const onAbort = () => {
             const error = new Error('HTTP request aborted');
             error.name = 'AbortError';
-            req.destroy(error);
+            cancel(error);
         };
         signal?.addEventListener('abort', onAbort, { once: true });
 
         req.setTimeout(timeoutMs, () => {
-            req.destroy(new Error(`Request timeout after ${timeoutMs}ms for ${sanitizeUrlForLogs(url)}`));
+            // A discarded redirect or error body may still be draining after settlement.
+            if (settled) {
+                req.destroy();
+                return;
+            }
+            cancel(new Error(`Request timeout after ${timeoutMs}ms for ${sanitizeUrlForLogs(url)}`));
         });
-        req.on('error', finishReject);
+        req.on('error', cancel);
 
         if (body) {
             req.write(body);
