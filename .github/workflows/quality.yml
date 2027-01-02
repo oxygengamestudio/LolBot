@@ -85,9 +85,6 @@ jobs:
     name: CodeQL
     runs-on: ubuntu-latest
     timeout-minutes: 15
-    # CodeQL launches multiple short JVMs for this small TypeScript project.
-    env:
-      JAVA_TOOL_OPTIONS: -XX:TieredStopAtLevel=1
     permissions:
       contents: read
       security-events: write
@@ -99,6 +96,9 @@ jobs:
           persist-credentials: false
 
       - name: Initialize CodeQL
+        # Short-lived setup processes only. Leave the query evaluator fully optimized.
+        env:
+          JAVA_TOOL_OPTIONS: -XX:TieredStopAtLevel=1
         uses: github/codeql-action/init@536ab0cf61cdc964bbc218ac93b5274e7c297b2c # v4.39.7
         with:
           languages: javascript-typescript
