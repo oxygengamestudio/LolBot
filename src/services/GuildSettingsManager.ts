@@ -1,4 +1,4 @@
-import { existsSync, lstatSync, mkdirSync } from 'fs';
+import { existsSync, mkdirSync, statSync } from 'fs';
 import { readFile } from 'fs/promises';
 import { writeJsonAtomic } from '../utils/atomicJson.js';
 import { join } from 'path';
@@ -139,15 +139,9 @@ export class GuildSettingsManager {
         return this.cache.get(guildId)?.queueRecoveryEnabled;
     }
 
-    /** Startup must not create defaults or cache a miss ahead of a real request. */
-    hasSettings(guildId: string): boolean {
-        if (!/^\d{17,20}$/.test(guildId)) throw new Error('Invalid guild ID');
-        return this.cache.has(guildId) || this.loads.has(guildId) || this.mutations.has(guildId) ||
-            !!lstatSync(this.getFilePath(guildId), { throwIfNoEntry: false }) ||
-            !!lstatSync(this.getLegacyPath(guildId), { throwIfNoEntry: false });
-    }
-
-    async getSettings(guildId: string): Promise<GuildSettings> {
+    getSettings(guildId: string, options: { createIfMissing: false }): Promise<GuildSettings | undefined>;
+    getSettings(guildId: string): Promise<GuildSettings>;
+    async getSettings(guildId: string, options?: { createIfMissing: false }): Promise<GuildSettings | undefined> {
         if (!/^\d{17,20}$/.test(guildId)) throw new Error('Invalid guild ID');
         if (this.cache.has(guildId)) {
             return this.cache.get(guildId)!;
@@ -155,7 +149,16 @@ export class GuildSettingsManager {
 
         let pending = this.loads.get(guildId);
         if (!pending) {
-            pending = this.loadSettings(guildId).then(settings => {
+            // Only a confirmed miss may skip recovery. Never register that miss as
+            // an in-flight load that a real request could join.
+            const existingOnly = options?.createIfMissing === false;
+            const present = existingOnly ? (path: string) => !!statSync(path, { throwIfNoEntry: false }) : existsSync;
+            const current = this.getFilePath(guildId);
+            const legacy = this.getLegacyPath(guildId);
+            const filePath = present(current) ? current : undefined;
+            const legacyPath = !filePath && present(legacy) ? legacy : undefined;
+            if (existingOnly && !filePath && !legacyPath && !this.mutations.has(guildId)) return;
+            pending = this.loadSettings(guildId, filePath, legacyPath).then(settings => {
                 this.cache.set(guildId, settings);
                 return settings;
             }).finally(() => this.loads.delete(guildId));
@@ -173,12 +176,9 @@ export class GuildSettingsManager {
         return this.localeConfigured.get(guildId) ?? false;
     }
 
-    private async loadSettings(guildId: string): Promise<GuildSettings> {
-        const filePath = this.getFilePath(guildId);
-        const legacyPath = this.getLegacyPath(guildId);
-
-        if (!existsSync(filePath)) {
-            if (existsSync(legacyPath)) {
+    private async loadSettings(guildId: string, filePath?: string, legacyPath?: string): Promise<GuildSettings> {
+        if (!filePath) {
+            if (legacyPath) {
                 try {
                     const legacyData = await readFile(legacyPath, 'utf-8');
                     const parsed = JSON.parse(legacyData) as StoredGuildSettings;

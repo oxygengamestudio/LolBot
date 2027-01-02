@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict';
 import childProcess from 'node:child_process';
 import { EventEmitter } from 'node:events';
+import fsSync from 'node:fs';
 import fs from 'node:fs/promises';
 import { syncBuiltinESMExports } from 'node:module';
 import { tmpdir } from 'node:os';
@@ -133,6 +134,43 @@ test('startup discovers legacy policy after a miss even without a recovery file'
     assert.deepEqual(migrated, { ...settings.getDefaults(id), ...policy, _meta: { localeConfigured: true } });
 });
 
+test('cold startup checks a current settings file only once and shares the load with a command', async t => {
+    const { id, client, send } = await fixture(t, true);
+    settings.clearCache(id);
+    const file = join(directory, id, 'settings.json');
+    const probes = [t.mock.method(fsSync, 'statSync'), t.mock.method(fsSync, 'lstatSync'), t.mock.method(fsSync, 'existsSync')];
+    syncBuiltinESMExports();
+    try {
+        const startup = recovery.start(client);
+        const command = settings.getSettings(id);
+        await startup;
+        assert.equal((await command).queueRecoveryEnabled, true);
+        assert.equal(send.mock.callCount(), 1);
+        const checks = probes.map(probe => probe.mock.calls.filter(call => call.arguments[0] === file).length);
+        assert.equal(checks.reduce((sum, n) => sum + n, 0), 1);
+    } finally {
+        for (const probe of probes) probe.mock.restore();
+        syncBuiltinESMExports();
+    }
+});
+
+test('a settings metadata error cannot fall back to defaults and delete a saved queue', async t => {
+    const { id, client, snapshot } = await fixture(t);
+    await store.save(id, snapshot);
+    const probe = t.mock.method(fsSync, 'statSync');
+    probe.mock.mockImplementationOnce(() => { throw Object.assign(new Error('metadata error'), { code: 'EIO' }); });
+    syncBuiltinESMExports();
+    try {
+        await recovery.start(client);
+        assert.equal(settings.getCachedQueueRecoveryEnabled(id), undefined);
+        assert.ok(await store.load(id));
+        await assert.rejects(fs.stat(join(directory, id, 'settings.json')), { code: 'ENOENT' });
+    } finally {
+        probe.mock.restore();
+        syncBuiltinESMExports();
+    }
+});
+
 test('startup cleans up an orphan snapshot but preserves one protected by unreadable settings', async t => {
     const orphan = await fixture(t);
     const broken = await fixture(t);
@@ -179,9 +217,13 @@ test('startup uses cached settings even before their first write', async t => {
 test('a late missing snapshot probe cannot override a concurrent activation and queue change', async t => {
     const { id, client, create } = await fixture(t);
     const probe = Promise.withResolvers<boolean>();
-    const exists = t.mock.method(store, 'exists', () => probe.promise);
+    const checking = Promise.withResolvers<void>();
+    t.mock.method(store, 'exists', () => {
+        checking.resolve();
+        return probe.promise;
+    });
     const startup = recovery.start(client);
-    assert.equal(exists.mock.callCount(), 1);
+    await checking.promise;
     await Promise.all([settings.updateSettings(id, { queueRecoveryEnabled: true }), settings.updateSettings(id, { volume: 74 })]);
     create();
     queues.addTrack(id, track('replacement'));
