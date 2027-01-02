@@ -4,7 +4,7 @@ import childProcess from 'node:child_process';
 import { syncBuiltinESMExports } from 'node:module';
 import { EventEmitter } from 'node:events';
 import { PassThrough } from 'node:stream';
-import { ActionRowBuilder, ChatInputCommandInteraction, InteractionResponseType, InteractionWebhook, MessageFlags } from 'discord.js';
+import { ChatInputCommandInteraction, InteractionResponseType, InteractionWebhook, MessageFlags } from 'discord.js';
 
 // Singleton constructors probe local binaries and install background timers.
 // Keep these tests entirely offline, including their import-time side effects.
@@ -421,6 +421,7 @@ test('invalid lyrics never replace a previous batch or touch its card', async t 
 });
 
 test('a final button serialization failure keeps the old batch and sends no fragments', async t => {
+    const { ActionRowBuilder } = await import('discord.js');
     const unchanged = existingLyrics(t);
     t.mock.method(genius, 'getLyrics', async () => ({ ...lyricsFixture, lyrics: 'x'.repeat(4100) }));
     t.mock.method(ActionRowBuilder.prototype, 'toJSON', () => { throw new Error('Bad component'); });
