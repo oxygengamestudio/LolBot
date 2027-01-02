@@ -137,6 +137,15 @@ test('third-party GitHub actions are pinned to immutable commit SHAs', async () 
     }
 });
 
+test('the Docker build skips declarations and keeps JavaScript source maps', async () => {
+    const source = await read('Dockerfile');
+    assert.match(source, /^RUN npm run build -- --declaration false --declarationMap false && npm prune --omit=dev$/m);
+    const { compilerOptions } = JSON.parse(await read('tsconfig.json'));
+    assert.equal(compilerOptions.declaration, true);
+    assert.equal(compilerOptions.declarationMap, true);
+    assert.equal(compilerOptions.sourceMap, true);
+});
+
 test('the runtime image pins its base and excludes vulnerable build tooling', async () => {
     const source = await read('Dockerfile');
     assertRuntimeImageContract(source);

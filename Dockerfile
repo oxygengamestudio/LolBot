@@ -10,7 +10,7 @@ COPY package.json package-lock.json tsconfig.json ./
 RUN npm ci
 
 COPY src ./src
-RUN npm run build && npm prune --omit=dev
+RUN npm run build -- --declaration false --declarationMap false && npm prune --omit=dev
 
 FROM ${NODE_BASE} AS runtime
 
