@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict';
 import { readFile } from 'node:fs/promises';
+import { createRequire } from 'node:module';
 import test from 'node:test';
 
 async function read(path: string): Promise<string> {
@@ -9,6 +10,7 @@ async function read(path: string): Promise<string> {
 function assertRuntimeImageContract(source: string): void {
     assert.match(source, /ARG NODE_BASE=node:24\.21\.0-alpine3\.24@sha256:[0-9a-f]{64}/);
     assert.deepEqual(source.match(/^FROM .+$/gm), [
+        'FROM ${NODE_BASE} AS install-inputs',
         'FROM ${NODE_BASE} AS build',
         'FROM ${NODE_BASE} AS runtime',
     ]);
@@ -36,6 +38,38 @@ function assertRuntimeImageContract(source: string): void {
     assert.match(runtimeStage, /\/opt\/yarn-v\*/);
     assert.doesNotMatch(runtimeStage, /apt-get|DEBIAN_FRONTEND|python3|pip install/);
 }
+
+test('Docker reuses only release-neutral install inputs and restores the original manifests', async () => {
+    const source = await read('Dockerfile');
+    const temporary = source.indexOf('COPY --from=install-inputs /inputs/package.json /inputs/package-lock.json ./');
+    const install = source.indexOf('RUN npm ci');
+    const restore = source.indexOf('COPY package.json package-lock.json tsconfig.json ./');
+    assert.ok(temporary >= 0 && temporary < install && install < restore && restore < source.indexOf('RUN npm run build'));
+    const { normalizeVersion } = createRequire(import.meta.url)('../docker/install-inputs.cjs');
+    const pkg = JSON.parse(await read('package.json'));
+    const lock = JSON.parse(await read('package-lock.json'));
+    const snapshot = (version: string, patch: Record<string, unknown> = {}) => {
+        const a = { ...pkg, ...patch, version };
+        const b = structuredClone(lock);
+        b.version = b.packages[''].version = version;
+        normalizeVersion(a, b);
+        return { a, b };
+    };
+    const first = snapshot('1.0.0');
+    assert.deepEqual(first, snapshot('1.0.1'));
+    assert.notDeepEqual(first, snapshot('1.0.0', { overrides: { ...pkg.overrides, example: '2.0.0' } }));
+    const changed = structuredClone(lock);
+    changed.packages['node_modules/discord.js'].integrity = 'different';
+    normalizeVersion(structuredClone(pkg), changed);
+    assert.notDeepEqual(first.b, changed);
+
+    for (const patch of [{ scripts: { prepare: 'node build.cjs' } }, { workspaces: ['app'] }]) {
+        assert.notDeepEqual(snapshot('1.0.0', patch), snapshot('1.0.1', patch));
+    }
+    const mismatch = { ...pkg, version: '0.1.0-test' };
+    normalizeVersion(mismatch, structuredClone(lock));
+    assert.equal(mismatch.version, '0.1.0-test');
+});
 
 test('deployment workflows cannot skip the shared quality gate', async () => {
     const expectedRefs = new Map([
