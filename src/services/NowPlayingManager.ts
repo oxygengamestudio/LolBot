@@ -650,7 +650,7 @@ class NowPlayingManager {
                 break;
 
             case 'np_lyrics':
-                await sendLyrics(interaction, buildTrackLyricsQuery(controls.track), queue);
+                await sendLyrics(interaction, buildTrackLyricsQuery(controls.track));
                 break;
         }
     }

@@ -4,7 +4,7 @@ import childProcess from 'node:child_process';
 import { syncBuiltinESMExports } from 'node:module';
 import { EventEmitter } from 'node:events';
 import { PassThrough } from 'node:stream';
-import { ChatInputCommandInteraction, InteractionResponseType, InteractionWebhook, MessageFlags } from 'discord.js';
+import { ActionRowBuilder, ChatInputCommandInteraction, InteractionResponseType, InteractionWebhook, MessageFlags } from 'discord.js';
 
 // Singleton constructors probe local binaries and install background timers.
 // Keep these tests entirely offline, including their import-time side effects.
@@ -25,6 +25,7 @@ let views: any;
 let permissions: any;
 let seek: any;
 let lyrics: any;
+let nowPlaying: any;
 let genius: any;
 let play: any;
 let youtube: any;
@@ -40,6 +41,7 @@ before(async () => {
     permissions = await import('../src/utils/permissions.js');
     seek = await import('../src/commands/seek.js');
     lyrics = await import('../src/utils/lyrics.js');
+    ({ nowPlayingManager: nowPlaying } = await import('../src/services/NowPlayingManager.js'));
     ({ geniusService: genius } = await import('../src/services/GeniusService.js'));
     play = await import('../src/commands/play.js');
     ({ youtubeService: youtube } = await import('../src/services/YouTubeService.js'));
@@ -312,16 +314,16 @@ function lyricsPublisher(t: TestContext) {
     t.mock.method(genius, 'getLyrics', async () => result);
     t.mock.method(queues, 'clearLyrics', () => { queue.lyricsMessages = []; });
 
-    return async (text: string, fields = {}, request = interaction()) => {
+    return async (text: string, fields = {}) => {
         result = { title: 'T', artist: 'A', url: fixtureUrl, lyrics: text, ...fields };
         const sent: any[] = [];
         queue.textChannel.send = async (payload: any) => ({ id: String(sent.push(payload)) });
-        await lyrics.sendLyrics(request, 'fixture');
+        await lyrics.sendLyrics(interaction(), 'fixture');
         assert.deepEqual(queue.lyricsMessages, sent.map((_, i) => ({ id: String(i + 1) })));
         return sent.map(({ content, allowedMentions, components }, i): string => {
             assert.ok(content.length > 0 && content.length <= 2000 && content.isWellFormed());
             assert.deepEqual(allowedMentions, { parse: [] });
-            if (i === sent.length - 1) assert.equal(components[0].toJSON().components[0].custom_id, 'lyrics_delete');
+            if (i === sent.length - 1) assert.equal(components[0].components[0].custom_id, 'lyrics_delete');
             else assert.equal(components, undefined);
             return content;
         });
@@ -347,7 +349,6 @@ test('lyrics count the formatted prefix and neutralized mentions in the Discord 
     const parts = await publish(lines.join('\n'));
     assert.equal(parts.length, 2);
     assert.equal(parts[0], fixturePrefix + lines.slice(0, 9).map(line => '> ' + line).join('\n'));
-    assert.deepEqual(await publish(' \r\n \n'), []);
 });
 
 test('lyrics keep paragraphs and split oversized quotes at grapheme boundaries where possible', async t => {
@@ -376,15 +377,192 @@ test('lyrics keep paragraphs and split oversized quotes at grapheme boundaries w
     assert.equal(continued.join('').slice(fixturePrefix.length).replaceAll('> ', ''), huge.replace('@', '@\u200b'));
 });
 
-test('lyrics keep the source whole or fail before sending any message', async t => {
+test('lyrics keep a source at the exact limit whole', async t => {
     const publish = lyricsPublisher(t);
     const title = 't'.repeat(1992) + '🙂'.repeat(5);
     const url = fixtureUrl.padEnd(1992, 's');
     assert.deepEqual(await publish('x', { title, url }),
         ['## 🎤 ' + 't'.repeat(1992) + '…', 'Source: ' + url, '> x']);
-    const request = interaction({ deferred: true });
-    assert.deepEqual(await publish('x', { url: url + 's' }, request), []);
-    assert.equal(request.editReply.mock.calls.at(-1).arguments[0].content, 'Something went wrong.');
+});
+
+const lyricsFixture = { title: 'T', artist: 'A', url: fixtureUrl, lyrics: 'x' };
+
+function existingLyrics(t: TestContext) {
+    const remove = t.mock.fn(async () => {});
+    const previous = queue.lyricsMessages = [{ id: 'previous', delete: remove }];
+    queue.lyricsTrackId = 'previous-track';
+    const clear = t.mock.method(queues, 'clearLyrics');
+    const detach = t.mock.method(nowPlaying, 'deleteNowPlaying', async () => {});
+    const refresh = t.mock.method(nowPlaying, 'createOrUpdateNowPlaying', async () => {});
+    return () => {
+        assert.equal(queue.lyricsMessages, previous);
+        assert.equal(queue.lyricsTrackId, 'previous-track');
+        for (const fn of [remove, clear, detach, refresh]) assert.equal(fn.mock.callCount(), 0);
+    };
+}
+
+test('invalid lyrics never replace a previous batch or touch its card', async t => {
+    const unchanged = existingLyrics(t);
+    const send = t.mock.method(queue.textChannel, 'send');
+    const lookup = t.mock.method(genius, 'getLyrics');
+    for (const invalid of [
+        { lyrics: ' \r\n \n' }, { url: fixtureUrl.padEnd(1993, 's') },
+        { title: 'x'.repeat(2200) + '\uD800' }, { url: fixtureUrl + '\uDC00' },
+        { lyrics: 'x'.repeat(3100) + '\uD800' }, { lyrics: 'a' + '\u0301'.repeat(1997) + '\uDC00' },
+    ]) {
+        lookup.mock.mockImplementationOnce(async () => ({ ...lyricsFixture, ...invalid }));
+        const request = interaction({ replied: true });
+        await lyrics.sendLyrics(request, 'fixture');
+        unchanged();
+        assert.equal(send.mock.callCount(), 0);
+        assert.equal(request.editReply.mock.calls[0].arguments[0].content,
+            invalid.lyrics?.trim() === '' ? 'Lyrics not found.' : 'Something went wrong.');
+    }
+});
+
+test('a final button serialization failure keeps the old batch and sends no fragments', async t => {
+    const unchanged = existingLyrics(t);
+    t.mock.method(genius, 'getLyrics', async () => ({ ...lyricsFixture, lyrics: 'x'.repeat(4100) }));
+    t.mock.method(ActionRowBuilder.prototype, 'toJSON', () => { throw new Error('Bad component'); });
+    const send = t.mock.method(queue.textChannel, 'send');
+    const request = interaction({ replied: true });
+    await lyrics.sendLyrics(request, 'fixture');
+    unchanged();
+    assert.equal(send.mock.callCount(), 0);
+    assert.equal(request.editReply.mock.calls[0].arguments[0].content, 'Something went wrong.');
+});
+
+test('a rejected Discord send keeps the old batch, releases the reservation and permits a retry', async t => {
+    const unchanged = existingLyrics(t);
+    const oldDelete = queue.lyricsMessages[0].delete;
+    t.mock.method(genius, 'getLyrics', async () => ({ ...lyricsFixture, lyrics: 'x'.repeat(2300) }));
+    let rejectAt = 1;
+    let sends = 0;
+    queue.textChannel.send = async () => {
+        if (++sends === rejectAt) throw new Error('Discord rejected message');
+        unchanged();
+        return { id: String(sends) };
+    };
+    for (rejectAt of [1, 2]) {
+        sends = 0;
+        const request = interaction({ replied: true });
+        await lyrics.sendLyrics(request, 'fixture');
+        unchanged();
+        assert.equal(sends, rejectAt);
+        assert.equal(request.editReply.mock.calls[0].arguments[0].content, 'Something went wrong.');
+    }
+    sends = rejectAt = 0;
+    await lyrics.sendLyrics(interaction(), 'fixture');
+    assert.deepEqual(queue.lyricsMessages.map((message: any) => message.id), ['1', '2']);
+    assert.equal(queue.lyricsTrackId, 'current');
+    assert.equal(oldDelete.mock.callCount(), 1);
+});
+
+test('a late lookup cannot remove a newer batch, even when the new track has the same id', async t => {
+    const late = Promise.withResolvers<typeof lyricsFixture>();
+    const started = Promise.withResolvers<void>();
+    t.mock.method(genius, 'getLyrics', async () => lyricsFixture).mock.mockImplementationOnce(() => {
+        started.resolve();
+        return late.promise;
+    });
+    const refresh = t.mock.method(nowPlaying, 'createOrUpdateNowPlaying', async () => {});
+    queue.lyricsMessages = [];
+    const send = t.mock.method(queue.textChannel, 'send', async () => ({ id: 'B', delete: async () => {} }));
+    const earlier = lyrics.sendLyrics(interaction(), 'first');
+    await started.promise;
+    queue.currentTrack = { ...queue.currentTrack };
+    await lyrics.sendLyrics(interaction(), 'second');
+    const winner = queue.lyricsMessages;
+    late.resolve(lyricsFixture);
+    await earlier;
+    assert.equal(send.mock.callCount(), 1);
+    assert.equal(queue.lyricsMessages, winner);
+    assert.equal(refresh.mock.callCount(), 1);
+});
+
+test('only one simultaneous lyrics request can publish against the same batch', async t => {
+    queue.currentTrack = null;
+    queue.lyricsMessages = [];
+    const started = Promise.withResolvers<void>();
+    const finish = Promise.withResolvers<void>();
+    t.mock.method(genius, 'getLyrics', async () => lyricsFixture);
+    const send = t.mock.method(queue.textChannel, 'send', async () => {
+        started.resolve();
+        await finish.promise;
+        return { id: 'winner', delete: async () => {} };
+    });
+    const first = lyrics.sendLyrics(interaction(), 'fixture');
+    await started.promise;
+    const competing = [interaction(), interaction()];
+    const others = competing.map(request => lyrics.sendLyrics(request, 'fixture'));
+    await new Promise(resolve => setImmediate(resolve));
+    finish.resolve();
+    await Promise.all([first, ...others]);
+    assert.equal(send.mock.callCount(), 1);
+    assert.equal(queue.lyricsMessages[0].id, 'winner');
+    for (const request of competing) assert.match(request.editReply.mock.calls[0].arguments[0].content, /try again/i);
+});
+
+test('a late Discord acknowledgement cannot overwrite the next track or its card', async t => {
+    const unchanged = existingLyrics(t);
+    const next = [{ id: 'later', delete: t.mock.fn(async () => {}) }];
+    t.mock.method(genius, 'getLyrics', async () => lyricsFixture);
+    queue.textChannel.send = async () => {
+        unchanged();
+        queue.currentTrack = { ...queue.currentTrack, id: 'later' };
+        queue.lyricsMessages = next;
+        queue.lyricsTrackId = 'later';
+        return { id: 'stale' };
+    };
+    const request = interaction();
+    await lyrics.sendLyrics(request, 'fixture');
+    assert.equal(queue.lyricsMessages, next);
+    assert.equal(queue.lyricsTrackId, 'later');
+    assert.equal(next[0].delete.mock.callCount(), 0);
+    assert.equal(nowPlaying.deleteNowPlaying.mock.callCount(), 0);
+    assert.match(request.editReply.mock.calls[0].arguments[0].content, /try again/i);
+});
+
+test('deleting the new lyrics during card refresh still restores the active card', async t => {
+    queue.lyricsMessages = [];
+    t.mock.method(genius, 'getLyrics', async () => lyricsFixture);
+    queue.textChannel.send = async () => ({ id: 'new', delete: async () => {} });
+    t.mock.method(nowPlaying, 'deleteNowPlaying', async () => queues.clearLyrics(queue));
+    const refresh = t.mock.method(nowPlaying, 'createOrUpdateNowPlaying', async () => {});
+    await lyrics.sendLyrics(interaction(), 'fixture');
+    assert.equal(refresh.mock.callCount(), 1);
+    assert.deepEqual(queue.lyricsMessages, []);
+});
+
+test('a track boundary during a multi-message send invalidates even an empty batch', async t => {
+    queue.lyricsMessages = [];
+    const refresh = t.mock.method(nowPlaying, 'createOrUpdateNowPlaying', async () => {});
+    t.mock.method(genius, 'getLyrics', async () => ({ ...lyricsFixture, lyrics: 'x'.repeat(4100) }));
+    const send = t.mock.method(queue.textChannel, 'send', async () => {
+        // Simulate A -> B -> A reusing the very same track object.
+        queues.clearLyrics(queue, queue.currentTrack.id);
+        return { id: 'stale' };
+    });
+    await lyrics.sendLyrics(interaction(), 'fixture');
+    assert.equal(send.mock.callCount(), 1);
+    assert.deepEqual(queue.lyricsMessages, []);
+    assert.equal(queue.lyricsTrackId, null);
+    assert.equal(refresh.mock.callCount(), 0);
+});
+
+test('a manual lyrics request without a queue cannot replace a queue created during permission checks', async t => {
+    const command = await import('../src/commands/lyrics.js');
+    const unchanged = existingLyrics(t);
+    const initial = queue;
+    const request = interaction({ options: { getString: () => 'fixture' } });
+    const send = t.mock.method(request.channel, 'send');
+    t.mock.method(genius, 'getLyrics', async () => lyricsFixture);
+    queue = undefined;
+    const pending = command.execute(request);
+    queue = initial;
+    await pending;
+    unchanged();
+    assert.equal(send.mock.callCount(), 1);
 });
 
 test('lyrics deletion authorizes the caller and binds the current batch', async t => {

@@ -1,6 +1,5 @@
 import { SlashCommandBuilder, ChatInputCommandInteraction, GuildMember } from 'discord.js';
-import { queueManager } from '../services/QueueManager.js';
-import { buildTrackLyricsQuery, sendLyrics } from '../utils/lyrics.js';
+import { buildTrackLyricsQuery, captureLyricsTarget, sendLyrics } from '../utils/lyrics.js';
 import { commandDescriptionLocalizations, t } from '../utils/i18n.js';
 import { getInteractionLocale, replyEphemeral } from '../utils/commandHelpers.js';
 import { logger } from '../utils/Logger.js';
@@ -27,6 +26,7 @@ export async function execute(interaction: ChatInputCommandInteraction): Promise
         return;
     }
 
+    const target = captureLyricsTarget(interaction);
     const member = interaction.member as GuildMember;
     if (!(await canUseBot(member))) {
         await replyEphemeral(interaction, `❌ ${t(interaction.locale, 'error.noPermission')}`, false);
@@ -38,10 +38,9 @@ export async function execute(interaction: ChatInputCommandInteraction): Promise
     const locale = await getInteractionLocale(interaction);
     const query = interaction.options.getString('query');
     const guildId = interaction.guildId;
-    const queue = guildId ? queueManager.getQueue(guildId) : undefined;
 
     if (query?.trim()) {
-        await sendLyrics(interaction, query.trim(), queue);
+        await sendLyrics(interaction, query.trim(), target);
         return;
     }
 
@@ -50,10 +49,10 @@ export async function execute(interaction: ChatInputCommandInteraction): Promise
         return;
     }
 
-    if (!queue?.currentTrack) {
+    if (!target.track) {
         await replyEphemeral(interaction, t(locale, 'lyrics.noTrack'));
         return;
     }
 
-    await sendLyrics(interaction, buildTrackLyricsQuery(queue.currentTrack), queue);
+    await sendLyrics(interaction, buildTrackLyricsQuery(target.track), target);
 }
