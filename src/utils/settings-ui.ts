@@ -450,7 +450,11 @@ export function getPagedRoles(
     page: number,
     pageSize = 25
 ): { pageRoles: Role[]; page: number; pageCount: number; total: number } {
-    const allRoles = Array.from(roles.values()).sort((a, b) => b.position - a.position);
+    // Match discord.js role ranks without scanning the cache for every comparison.
+    // At equal raw positions, the smaller snowflake ranks higher.
+    const allRoles = Array.from(roles.values()).sort((a, b) => {
+        return b.rawPosition - a.rawPosition || Number(BigInt(a.id) - BigInt(b.id));
+    });
     const total = allRoles.length;
     const pageCount = Math.max(1, Math.ceil(total / pageSize));
     const safePage = Math.min(Math.max(0, page), pageCount - 1);
