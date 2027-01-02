@@ -669,6 +669,7 @@ export class YouTubeService implements MediaProvider {
     private async getVideoInfoWithGoogle(videoId: string, signal?: AbortSignal): Promise<YouTubeVideoInfo | null> {
         const params = new URLSearchParams({
             part: 'snippet,contentDetails',
+            fields: 'items(id,snippet(title,channelTitle,channelId,thumbnails(high/url,default/url)),contentDetails/duration)',
             id: videoId,
             key: this.apiKey!,
         });
