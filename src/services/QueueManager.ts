@@ -46,13 +46,6 @@ export type PlaybackStartResult =
         continuedWith?: Track;
     };
 
-type PlaybackStep = PlaybackStartResult | {
-    status: 'advance';
-    code: 'resource_failed' | 'start_timeout';
-    track: Track;
-    next: Promise<PlaybackStep>;
-};
-
 type PlaybackRecoveryContext = {
     signal: AbortSignal;
     transitionNonce: number;
@@ -968,21 +961,7 @@ class QueueManager extends EventEmitter {
                 return { status: 'failed', code: 'cancelled', retryable: true };
             }
             try {
-                let step: PlaybackStep | undefined = await this.playNextInternal(guildId);
-                if (step.status !== 'advance') return step;
-
-                // Seule la première erreur doit survivre à l'attente de la piste suivante.
-                const { code, track } = step;
-                do {
-                    const next: Promise<PlaybackStep> = step.next;
-                    step = undefined; // Libérer la piste intermédiaire avant de suspendre la boucle.
-                    step = await next;
-                } while (step.status === 'advance');
-                if (step.status === 'failed' && step.code === 'cancelled') return step;
-                return {
-                    status: 'failed', code, retryable: true, track,
-                    ...(step.status === 'started' ? { continuedWith: step.track } : {}),
-                };
+                return await this.playNextInternal(guildId);
             } catch (error) {
                 if (!isCurrent()) return { status: 'failed', code: 'cancelled', retryable: true };
                 // Une exception ne doit ni bloquer le démarrage ni détruire une lecture de remplacement.
@@ -995,7 +974,7 @@ class QueueManager extends EventEmitter {
         });
     }
 
-    private async playNextInternal(guildId: string): Promise<PlaybackStep> {
+    private async playNextInternal(guildId: string, isFirstTrack = true): Promise<PlaybackStartResult> {
         const requestStartedAt = Date.now();
         log.debug(`playNext appele pour guild: ${guildId}`);
         const queue = this.queues.get(guildId);
@@ -1143,7 +1122,7 @@ class QueueManager extends EventEmitter {
                     }
                     const failure = retryStage === 'source' ? 'resource_failed' : 'start_timeout';
                     reportRetry('failed');
-                    return this.advanceAfterFailure(queue, track, failure, isCurrent);
+                    return this.advanceAfterFailure(queue, track, failure, isCurrent, isFirstTrack);
                 }
 
                 const started = await this.startTrackResource(queue, track, resource, preparedVolume, transitionNonce, sessionSignal);
@@ -1152,7 +1131,7 @@ class QueueManager extends EventEmitter {
                 if (preparedVolume === queue.volume) {
                     if (retryStage === 'playback') {
                         reportRetry('failed');
-                        return this.advanceAfterFailure(queue, track, 'start_timeout', isCurrent);
+                        return this.advanceAfterFailure(queue, track, 'start_timeout', isCurrent, isFirstTrack);
                     }
                     // La source est disponible, mais le lecteur n'a pas atteint Playing.
                     reportRetry('recovered');
@@ -1175,19 +1154,33 @@ class QueueManager extends EventEmitter {
         }
     }
 
-    // La méthode reste asynchrone pour qu'une exception d'un écouteur de trackFailed
-    // remonte au verrou sans être comptée comme un second incident de lecture.
-    private async advanceAfterFailure(
-        queue: GuildQueue, track: Track, code: 'resource_failed' | 'start_timeout', isCurrent: () => boolean
-    ): Promise<PlaybackStep> {
-        if (queue.currentTrack === track) queue.currentTrack = null;
-        // Deux ajouts du même titre sont deux éléments indépendants.
-        const index = queue.tracks.indexOf(track);
-        if (index >= 0) queue.tracks.splice(index, 1);
-        this.emit('trackFailed', queue, track, code);
-        if (!isCurrent()) return { status: 'failed', code: 'cancelled', retryable: true, track };
-        // Réserver la suite dans le même tour, sans garder chaque échec en attente.
-        return { status: 'advance', code, track, next: this.playNextInternal(queue.guildId) };
+    private advanceAfterFailure(
+        queue: GuildQueue, track: Track, code: 'resource_failed' | 'start_timeout',
+        isCurrent: () => boolean, isFirstTrack: boolean
+    ): Promise<PlaybackStartResult> {
+        try {
+            if (queue.currentTrack === track) queue.currentTrack = null;
+            // Deux ajouts du même titre sont deux éléments indépendants.
+            const index = queue.tracks.indexOf(track);
+            if (index >= 0) queue.tracks.splice(index, 1);
+            this.emit('trackFailed', queue, track, code);
+            if (!isCurrent()) return Promise.resolve({ status: 'failed', code: 'cancelled', retryable: true, track });
+        } catch (error) {
+            // Le journal a déjà compté l'échec. Ne pas le recompter si un écouteur lève une exception.
+            return Promise.reject(error);
+        }
+
+        const pending = this.playNextInternal(queue.guildId, false);
+        // Une réaction par échec, attachée immédiatement même si la suite a déjà échoué.
+        // Seule la première conserve sa piste pendant l'attente du prochain démarrage.
+        if (!isFirstTrack) return pending.then();
+        return pending.then(next => {
+            if (next.status === 'failed' && next.code === 'cancelled') return next;
+            return {
+                status: 'failed', code, retryable: true, track,
+                ...(next.status === 'started' ? { continuedWith: next.track } : {}),
+            };
+        });
     }
 
     private async startTrackResource(

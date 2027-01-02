@@ -282,7 +282,7 @@ test('the 15 second start watchdog is retryable and retries the source exactly o
     }
 });
 
-test('failed steps settle before Playing while the transition keeps the first failure and the confirmed track', async t => {
+test('only the first failure wraps the confirmed track after mixed playback failures', async t => {
     const { incidentJournal } = await import('../src/services/IncidentJournal.js');
     const { runtimeTelemetry } = await import('../src/services/RuntimeTelemetry.js');
     const manager = modules.queueModule.queueManager as any;
@@ -302,13 +302,7 @@ test('failed steps settle before Playing while the transition keeps the first fa
         manager.deleteQueue(queue.guildId, true);
     });
 
-    // Compter les promesses encore en attente sans dépendre du ramasse-miettes.
-    const playStep = manager.playNextInternal.bind(manager);
-    let pending = 0;
-    t.mock.method(manager, 'playNextInternal', (id: string) => {
-        pending++;
-        return playStep(id).finally(() => { pending--; });
-    });
+    const steps = t.mock.method(manager, 'playNextInternal');
     const journal = t.mock.method(incidentJournal, 'record', () => {});
     const metrics = t.mock.method(runtimeTelemetry, 'recordPlaybackStart');
     const attempts: Track[] = [];
@@ -322,7 +316,7 @@ test('failed steps settle before Playing while the transition keeps the first fa
 
     const start = manager.playNext(queue.guildId);
     await new Promise(resolve => setImmediate(resolve));
-    assert.equal(pending, 1);
+    assert.equal(steps.mock.callCount(), 3);
     assert.deepEqual(attempts, [first, first, second, second, third]);
     assert.deepEqual(failures, [[first, 'resource_failed'], [second, 'start_timeout']]);
     assert.equal(targets[0], second);
@@ -338,13 +332,35 @@ test('failed steps settle before Playing while the transition keeps the first fa
 
     player.transition('playing');
     const result = await start;
-    assert.equal(pending, 0);
+    const confirmed = await steps.mock.calls[2].result;
+    assert.deepEqual(confirmed, { status: 'started', track: third });
+    assert.equal(await steps.mock.calls[1].result, confirmed, 'la piste intermédiaire transmet directement le résultat');
     assert.deepEqual(result, { status: 'failed', code: 'resource_failed', retryable: true, track: first, continuedWith: third });
     assert.equal(result.continuedWith, third);
     assert.equal(queue.currentTrack, third);
     assert.deepEqual(queue.tracks, [last]);
     assert.equal(metrics.mock.callCount(), 3);
     assert.equal(typeof metrics.mock.calls[2].arguments[0], 'number');
+});
+
+test('an intermediate failure observes an immediate queueEmpty rejection before later handlers', async t => {
+    const manager = modules.queueModule.queueManager as any;
+    const queue = createQueue('guild-throw-empty', new FakeAudioPlayer(true));
+    const last = track('unavailable');
+    queue.tracks.push(last);
+    const error = new Error('queueEmpty');
+    const onEmpty = () => { throw error; };
+    manager.once('queueEmpty', onEmpty);
+    t.after(() => {
+        manager.off('queueEmpty', onEmpty);
+        manager.deleteQueue(queue.guildId, true);
+    });
+
+    const steps = t.mock.method(manager, 'playNextInternal');
+    const advance = manager.advanceAfterFailure(queue, last, 'resource_failed', () => true, false);
+    // Un simple retour de promesse depuis une méthode async rattacherait le rejet trop tard.
+    const later = steps.mock.calls[0].result.catch(() => 'late');
+    await assert.rejects(Promise.race([advance, later]), caught => caught === error);
 });
 
 test('stop during a later retry cancels the old transition without consuming the new session', async t => {
