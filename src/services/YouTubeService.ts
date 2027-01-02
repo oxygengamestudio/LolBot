@@ -37,6 +37,16 @@ type TimedCacheEntry<T> = {
     value: T;
 };
 
+// Autocomplete owns its transport. A /play command only owns its subscription.
+type TextSearchContext = (MediaSearchContext & { playbackSignal?: never })
+    | { scopeKey: string; playbackSignal: AbortSignal; signal?: never };
+
+type SearchFlight = {
+    result: Promise<SearchResult[]>;
+    waiting?: AbortController;
+    subscribers: number;
+};
+
 class AsyncSemaphore {
     private available: number;
     private readonly waiters: PermitWaiter[] = [];
@@ -163,7 +173,7 @@ export class YouTubeService implements MediaProvider {
     private readonly shortsMarkerPattern = /(?:^|[^a-z0-9])(?:shorts|#shorts)(?:$|[^a-z0-9])/i;
     private readonly searchCache = new Map<string, { expiresAt: number; results: SearchResult[] }>();
     private readonly searchCacheTtlMs = 3 * 60 * 1000;
-    private readonly searchInFlight = new Map<string, Promise<SearchResult[]>>();
+    private readonly searchInFlight = new Map<string, SearchFlight>();
     private readonly videoInfoCache = new Map<string, TimedCacheEntry<YouTubeVideoInfo | null>>();
     private readonly videoInfoInFlight = new Map<string, Promise<YouTubeVideoInfo | null>>();
     private readonly playlistCache = new Map<string, TimedCacheEntry<PlaylistInfo | null>>();
@@ -192,7 +202,7 @@ export class YouTubeService implements MediaProvider {
     async searchWithRanking(
         query: string,
         maxResults = 10,
-        context?: MediaSearchContext
+        context?: TextSearchContext
     ): Promise<RankedSearchResult[]> {
         const normalizedQuery = this.normalizeSearchInput(query);
         const rawResults = await this.searchIndependent(normalizedQuery, maxResults, context);
@@ -228,21 +238,25 @@ export class YouTubeService implements MediaProvider {
     private async searchIndependent(
         query: string,
         maxResults = 10,
-        context?: MediaSearchContext
+        { scopeKey, signal, playbackSignal }: TextSearchContext = {}
     ): Promise<SearchResult[]> {
+        if (playbackSignal?.aborted) return [];
         const cacheKey = `${query}:${maxResults}`;
         const cached = this.searchCache.get(cacheKey);
         if (cached && cached.expiresAt > Date.now()) {
             return cached.results;
         }
 
-        const inFlightKey = `${context?.scopeKey ?? 'shared'}:${context?.signal ? 'abortable' : 'stable'}:${cacheKey}`;
+        const inFlightKey = `${scopeKey ?? 'shared'}:${signal ? 'abortable' : 'stable'}:${cacheKey}`;
         const current = this.searchInFlight.get(inFlightKey);
-        if (current) {
-            return current;
+        if (current && !current.waiting?.signal.aborted) {
+            return this.subscribeToSearch(current, playbackSignal);
         }
 
-        const pending = this.withProviderPermit(context, async () => {
+        const waiting = playbackSignal ? new AbortController() : undefined;
+        const pending = this.withProviderPermit({ scopeKey, signal: waiting?.signal ?? signal }, async () => {
+            // Once admitted, keep the operation available even if all current callers leave.
+            flight.waiting = undefined;
             // Another search can populate the cache while this request waits for admission.
             const latest = this.searchCache.get(cacheKey);
             // An empty or entirely filtered suggestion list must not suppress a queued retry.
@@ -250,15 +264,32 @@ export class YouTubeService implements MediaProvider {
                 && this.rankSearchResults(query, latest.results).some(result => result.score >= 0)) {
                 return latest.results;
             }
-            return this.fetchIndependentSearch(query, maxResults, context);
+            return this.fetchIndependentSearch(query, maxResults, { scopeKey, signal });
         })
             .finally(() => {
-                if (this.searchInFlight.get(inFlightKey) === pending) {
+                if (this.searchInFlight.get(inFlightKey) === flight) {
                     this.searchInFlight.delete(inFlightKey);
                 }
             });
-        this.searchInFlight.set(inFlightKey, pending);
-        return pending;
+        const flight: SearchFlight = { result: pending, waiting, subscribers: 0 };
+        this.searchInFlight.set(inFlightKey, flight);
+        return this.subscribeToSearch(flight, playbackSignal);
+    }
+
+    private subscribeToSearch(flight: SearchFlight, playbackSignal?: AbortSignal): Promise<SearchResult[]> {
+        flight.subscribers++;
+        if (!playbackSignal) return flight.result;
+
+        let cancel: () => void;
+        return new Promise<SearchResult[]>((resolve, reject) => {
+            cancel = () => {
+                // Only this cancelled command sees an empty result. Never cache it.
+                resolve([]);
+                if (--flight.subscribers === 0) flight.waiting?.abort();
+            };
+            playbackSignal.addEventListener('abort', cancel, { once: true });
+            flight.result.then(resolve, reject);
+        }).finally(() => playbackSignal.removeEventListener('abort', cancel));
     }
 
     private async fetchIndependentSearch(

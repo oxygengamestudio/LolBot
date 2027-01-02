@@ -1,5 +1,7 @@
 import assert from 'node:assert/strict';
+import { getEventListeners } from 'node:events';
 import { before, test } from 'node:test';
+import { setImmediate as turn } from 'node:timers/promises';
 
 process.env.NODE_ENV = 'test';
 process.env.DISCORD_TOKEN = process.env.DISCORD_TOKEN || 'test-token';
@@ -146,13 +148,83 @@ test('a queued text search reuses autocomplete only if it found a usable result'
         service.searchWithYtdlp = async () => [];
         const scopeKey = 'guild';
         const suggestions = service.search(query, 1, { scopeKey, signal: new AbortController().signal });
-        const play = service.searchWithRanking(query, 1, { scopeKey });
+        const play = service.searchWithRanking(query, 1, { scopeKey, playbackSignal: new AbortController().signal });
         const [options, tracks] = await Promise.all([suggestions, play]);
         const usable = firstBatch[0] === match;
         assert.equal(options.length, usable ? 1 : 0);
         assert.equal(tracks[0]?.id, match.id);
         assert.equal(calls, usable ? 1 : 2);
     }
+});
+
+for (const limit of ['guild', 'global']) {
+    test(`cancelled text searches release the ${limit} wait list and allow immediate resubmission`, async () => {
+        const service = new YouTubeService();
+        const gate = Promise.withResolvers<void>();
+        const calls: string[] = [];
+        service.searchWithYouTubeWeb = async (query: string) => {
+            calls.push(query);
+            await gate.promise;
+            return [{ id: 'abcdefghijk', title: query, duration: '3:00', thumbnail: '' }];
+        };
+        const blockers = Array.from({ length: limit === 'guild' ? 1 : 4 }, (_, i) =>
+            service.search(`busy ${i}`, 1, { scopeKey: String(i) }));
+        const scopeKey = limit === 'guild' ? '0' : 'other';
+        const search = (query: string, controller: AbortController) =>
+            service.searchWithRanking(query, 1, { scopeKey, playbackSignal: controller.signal });
+        const [first, second, fresh] = [new AbortController(), new AbortController(), new AbortController()];
+        const cancelled = [search('café', first), search('CAFE!', second)];
+        await turn();
+        const semaphore = limit === 'guild' ? service.scopedProviderSemaphores.get(scopeKey) : service.globalProviderSemaphore;
+        assert.equal(semaphore.waiters.length, 1);
+        second.abort();
+        assert.equal(semaphore.waiters.length, 1);
+        const ahead = service.search('next', 1, { scopeKey: limit === 'guild' ? scopeKey : 'another' });
+        await turn();
+        assert.equal(semaphore.waiters.length, 2);
+        first.abort();
+        assert.equal(semaphore.waiters.length, 1);
+        const retry = search('cafe', fresh); // Before the abandoned promise's finally runs.
+        await turn();
+        const late = service.search('Café', 1, { scopeKey });
+        await turn();
+        assert.equal(semaphore.waiters.length, 2);
+        assert.equal(service.searchCache.size, 0);
+        assert.equal(calls.length, blockers.length);
+        gate.resolve();
+        await Promise.all([...blockers, ...cancelled, ahead]);
+        assert.equal((await retry)[0]?.title, 'cafe');
+        assert.equal((await late)[0]?.title, 'cafe');
+        assert.deepEqual(calls.slice(blockers.length), ['next', 'cafe']);
+        assert.equal(getEventListeners(fresh.signal, 'abort').length, 0);
+        assert.equal(service.searchInFlight.size, 0);
+        assert.equal(service.scopedProviderSemaphores.size, 0);
+        assert.equal(service.globalProviderSemaphore.idle, true);
+    });
+}
+
+test('a stable subscriber survives both /play and autocomplete cancellation', async () => {
+    const service = new YouTubeService();
+    const scopeKey = 'guild';
+    const autocomplete = new AbortController();
+    const playback = new AbortController();
+    const signals: Array<AbortSignal | undefined> = [];
+    service.searchWithYouTubeWeb = async (title: string, _limit: number, signal?: AbortSignal) => {
+        signals.push(signal);
+        if (signal) {
+            autocomplete.abort();
+            throw abortError;
+        }
+        return [{ id: 'abcdefghijk', title, duration: '3:00', thumbnail: '' }];
+    };
+    const suggestions = service.search('song', 1, { scopeKey, signal: autocomplete.signal });
+    const play = service.searchWithRanking('song', 1, { scopeKey, playbackSignal: playback.signal });
+    const stable = service.search('song', 1, { scopeKey });
+    playback.abort();
+    await assert.rejects(suggestions, { name: 'AbortError' });
+    await play;
+    assert.equal((await stable)[0]?.title, 'song');
+    assert.deepEqual(signals, [autocomplete.signal, undefined]);
 });
 
 test('a queued metadata resolution is cancelled before it reaches the provider', async () => {

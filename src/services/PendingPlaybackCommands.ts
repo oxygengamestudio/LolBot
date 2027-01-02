@@ -1,10 +1,37 @@
 import type { GuildMember } from 'discord.js';
 import type { GuildQueue, Track } from '../types/index.js';
 import { queueManager } from './QueueManager.js';
+import { AsyncSemaphore } from './providers/YtdlpRunner.js';
 
 // Seules les demandes en cours sont référencées, y compris pendant une confirmation.
 const active = new Set<PendingPlaybackCommand>();
 const submitted = new WeakMap<Track, number>();
+
+const CANCEL_REPLY_SLOTS = 4;
+
+// Chaque arrêt possède son propre lot fermé, sans attente commune entre deux arrêts.
+function cancellationReplies() {
+    const slots = new AsyncSemaphore(CANCEL_REPLY_SLOTS);
+    const expiry = AbortSignal.timeout(15_000);
+    return async () => {
+        const release = await slots.acquire(expiry).catch(error => {
+            if (!expiry.aborted) throw error;
+            // Après le délai maximal, laisser le client Discord gérer le reste du lot.
+        });
+        if (!release) return;
+
+        // Réutiliser une place après au moins 100 ms en cas de succès. Les reprises de
+        // Discord ou une édition bloquée ne l'occupent que 500 ms. La libération est idempotente.
+        const next = performance.now() + 100;
+        const deadline = setTimeout(release, 500);
+        return () => {
+            clearTimeout(deadline);
+            const delay = next - performance.now();
+            if (delay > 0) setTimeout(release, delay);
+            else release();
+        };
+    };
+}
 
 export function preferredVoiceChannel(member: GuildMember, id: string | null) {
     const channel = id && member.guild.channels.cache.get(id);
@@ -17,6 +44,7 @@ export class PendingPlaybackCommand {
     private references = 1;
     private created?: GuildQueue;
     targetId?: string;
+    reserveCancellationReply?: ReturnType<typeof cancellationReplies>;
 
     constructor(readonly guildId: string, readonly initialChannelId: string | null) {
         active.add(this);
@@ -35,8 +63,9 @@ export class PendingPlaybackCommand {
         for (let i = 0; i < added; i++) submitted.set(tracks[i], this.order);
     }
 
-    cancel(): boolean {
+    cancel(reserveReply?: ReturnType<typeof cancellationReplies>): boolean {
         if (!active.delete(this)) return false;
+        this.reserveCancellationReply = reserveReply;
         this.controller.abort();
         return true;
     }
@@ -70,13 +99,14 @@ export function capturePlaybackControl(guildId: string, member: GuildMember) {
         let ownsQueue = !!current && current === queue;
         let cancelled = false;
         const earlier = new Set<number>();
+        const reserveReply = pending.length > CANCEL_REPLY_SLOTS ? cancellationReplies() : undefined;
         for (const command of pending) {
             // Le salon peut encore être inconnu si /play ou /join attend ses premiers contrôles.
             const target = command.targetId ?? preferredVoiceChannel(member, preferredId)?.id ?? command.initialChannelId;
             if (target !== voiceId) continue;
             earlier.add(command.order);
             if (current && command.createdQueue(current)) ownsQueue = true;
-            if (command.cancel()) cancelled = true;
+            if (command.cancel(reserveReply)) cancelled = true;
         }
         // Pendant l'acquittement, la recherche A a pu créer sa file ou la recherche B
         // (postérieure à l'arrêt) a pu terminer avant A. Ne jamais fermer la file de B.
