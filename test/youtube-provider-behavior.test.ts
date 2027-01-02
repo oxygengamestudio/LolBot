@@ -215,6 +215,48 @@ test('playlist cache misses use the same scoped admission and remain single-flig
     assert.equal(fetchCount, 2);
 });
 
+test('Data API video fields preserve metadata and yt-dlp fallback behavior', async (t) => {
+    const service = new YouTubeService();
+    service.apiKey = 'test';
+    t.mock.method(console, 'warn', () => {});
+    const fallback = t.mock.method(service, 'getVideoInfoWithYtdlp', async (id: string) => videoInfo(id));
+    const requests: URL[] = [];
+    service.fetchJson = async (rawUrl: string) => {
+        const url = new URL(rawUrl);
+        requests.push(url);
+        const id = url.searchParams.get('id');
+        if (id === 'missing') return { items: [] };
+        if (id === 'error') throw new Error('test request failure');
+
+        const thumbnails = { default: { url: 'small' }, ...(id === 'high' && { high: { url: 'large' } }) };
+        return { items: [{
+            id,
+            snippet: { title: 'A &amp; B', channelTitle: 'C &amp; D', channelId: 'UC1', thumbnails },
+            contentDetails: { duration: 'PT1M2S' },
+        }] };
+    };
+
+    for (const [id, thumbnail] of [['high', 'large'], ['default', 'small']]) {
+        assert.deepEqual(await service.getVideoInfo(id), {
+            id, title: 'A & B', channelTitle: 'C & D', channelId: 'UC1', duration: 62, thumbnail,
+        });
+    }
+    assert.equal(await service.getVideoInfo('missing'), null);
+    assert.equal(fallback.mock.callCount(), 0);
+
+    assert.deepEqual(await service.getVideoInfo('error'), videoInfo('error'));
+    assert.equal(fallback.mock.callCount(), 1);
+    assert.equal(fallback.mock.calls[0].arguments[0], 'error');
+
+    assert.deepEqual(requests.map(({ searchParams }) => searchParams.get('id')), ['high', 'default', 'missing', 'error']);
+    for (const { pathname, searchParams } of requests) {
+        assert.equal(pathname, '/youtube/v3/videos');
+        assert.equal(searchParams.get('part'), 'snippet,contentDetails');
+        assert.equal(searchParams.get('fields'),
+            'items(id,snippet(title,channelTitle,channelId,thumbnails(high/url,default/url)),contentDetails/duration)');
+    }
+});
+
 test('createTrackFromUrl delegates admission once and propagates the abort signal without nested deadlock', { timeout: 5_000 }, async () => {
     const service = new YouTubeService();
     const controller = new AbortController();
