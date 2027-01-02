@@ -22,6 +22,8 @@ const MANIFEST_VERSION = 1;
 const MAX_PROCESS_OUTPUT_BYTES = 64 * 1024;
 const MAX_CACHE_TRACK_OUTPUT_BYTES = 256 * 1024 * 1024;
 
+type CacheTrack = Pick<Track, 'id' | 'provider' | 'sourceId'>;
+
 interface MediaIdentity {
     provider: string;
     sourceId: string;
@@ -105,7 +107,7 @@ export class MediaCacheManager {
         this.startCleanup();
     }
 
-    private normalizeIdentity(trackOrId: Track | string): MediaIdentity {
+    private normalizeIdentity(trackOrId: CacheTrack | string): MediaIdentity {
         if (typeof trackOrId === 'string') {
             const separator = trackOrId.indexOf(':');
             if (separator > 0 && separator < trackOrId.length - 1) {
@@ -242,6 +244,17 @@ export class MediaCacheManager {
         }
     }
 
+    private isFresh(entry: CacheEntry): boolean {
+        return Date.now() - entry.lastUsedAt <= this.maxAgeMs && existsSync(entry.path);
+    }
+
+    /** Best effort while the index loads. Never renew a TTL or count a playback hit here. */
+    hasFreshTrack(track: CacheTrack): boolean {
+        const { cacheKey } = this.normalizeIdentity(track);
+        const entry = this.entries.get(cacheKey);
+        return !!entry && !this.pendingRemovals.has(cacheKey) && this.isFresh(entry);
+    }
+
     async getTrackPath(trackOrId: Track | string): Promise<string | null> {
         await this.ready;
         const identity = this.normalizeIdentity(trackOrId);
@@ -254,7 +267,7 @@ export class MediaCacheManager {
             runtimeTelemetry.recordCacheResult(false);
             return null;
         }
-        if (!existsSync(existing.path) || Date.now() - existing.lastUsedAt > this.maxAgeMs) {
+        if (!this.isFresh(existing)) {
             this.removeEntry(identity.cacheKey);
             runtimeTelemetry.recordCacheResult(false);
             return null;

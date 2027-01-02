@@ -122,6 +122,63 @@ test('warmups are globally bounded and stale guild work is cancelled before publ
     assert.equal(wrapper.isTrackWarm('guild-leave', 'leave'), false);
 });
 
+test('local warmups skip external resolution without renewing TTL or marking a URL warm', async t => {
+    const { mediaCacheManager: cache } = await import('../src/audio/MediaCacheManager.js');
+    await cache['ready'];
+    const item = { ...track('alias'), provider: 'soundcloud', sourceId: '321' };
+    const cacheKey = 'soundcloud:321';
+    const path = cache['getPathFor'](cacheKey, 'ogg');
+    const lastUsedAt = Date.now() - 10_000;
+    await writeFile(path, 'ogg');
+    cache['entries'].set(cacheKey, {
+        cacheKey, provider: 'soundcloud', sourceId: '321', path, size: 3,
+        downloadedAt: lastUsedAt, lastUsedAt, codec: 'opus', container: 'ogg',
+    });
+    t.after(() => {
+        cache['entries'].delete(cacheKey);
+        cache['pendingRemovals'].delete(cacheKey);
+    });
+    const fetch = t.mock.method(wrapper, 'fetchDirectStreamUrl', async () => ({
+        url: 'https://media.invalid/audio', ytdlpErrors: '',
+    }));
+    await Promise.all(Array.from({ length: 20 }, (_, i) => wrapper.warmTrack('hit-' + i, item)));
+    assert.equal(fetch.mock.callCount(), 0);
+    assert.equal(cache['entries'].get(cacheKey)?.lastUsedAt, lastUsedAt);
+    assert.equal(cache['activeLeases'].has(cacheKey), false);
+    assert.equal(wrapper.isTrackWarm('hit-0', item.id), false);
+    assert.equal(wrapper.activeWarmupSlots, 0);
+
+    await wrapper.warmTrack('other-provider', track('321'));
+    cache['pendingRemovals'].add(cacheKey);
+    await wrapper.warmTrack('removing', item);
+    cache['pendingRemovals'].delete(cacheKey);
+    const entry = cache['entries'].get(cacheKey)!;
+    entry.lastUsedAt = lastUsedAt - cache['maxAgeMs'];
+    await wrapper.warmTrack('expired', item);
+    entry.lastUsedAt = lastUsedAt;
+    await rm(path);
+    await wrapper.warmTrack('hit-0', item);
+    assert.equal(fetch.mock.callCount(), 4);
+    assert.equal(wrapper.isTrackWarm('hit-0', item.id), true);
+});
+
+test('warmup rechecks local availability after waiting for a slot', async t => {
+    const { mediaCacheManager: cache } = await import('../src/audio/MediaCacheManager.js');
+    const fetch = t.mock.method(wrapper, 'fetchDirectStreamUrl', async () => ({ url: null, ytdlpErrors: '' }));
+    let ready = false;
+    t.mock.method(cache, 'hasFreshTrack', () => ready);
+    const slots = wrapper.maxConcurrentWarmups;
+    for (let i = 0; i < slots; i++) await wrapper.acquireWarmupSlot(new AbortController().signal);
+    const queued = wrapper.warmTrack('pending-cache', track('pending-local'));
+    assert.equal(wrapper.warmupSlotWaiters.length, 1);
+    ready = true;
+    for (let i = 0; i < slots; i++) wrapper.releaseWarmupSlot();
+    await queued;
+    assert.equal(fetch.mock.callCount(), 0);
+    assert.equal(wrapper.activeWarmupSlots, 0);
+    assert.equal(wrapper.warmupSlotWaiters.length, 0);
+});
+
 test('an immediate retry of a cancelled warmup for the same track starts once and publishes fresh data', async (t) => {
     const guildId = 'guild-same-track';
     const song = track('retry');
