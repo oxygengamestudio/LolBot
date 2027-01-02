@@ -163,8 +163,19 @@ async function play(interaction: ChatInputCommandInteraction, member: GuildMembe
         return;
     }
 
+    const inputKind = classifyPlayInput(query);
+    const searching = inputKind === 'search' ? {
+        content: t(locale, 'play.searching', { query: safeContent(query) }),
+        allowedMentions: { parse: [] },
+    } : null;
+    // La limite porte sur le texte traduit, après neutralisation des mentions.
+    const replyWithSearch = searching !== null && searching.content.length <= 2_000 && command.current;
     try {
-        await interaction.deferReply({ flags: MessageFlags.Ephemeral });
+        if (replyWithSearch) {
+            await interaction.reply({ ...searching, flags: MessageFlags.Ephemeral });
+        } else {
+            await interaction.deferReply({ flags: MessageFlags.Ephemeral });
+        }
     } catch (error) {
         if (isKnownInteractionResponseError(error)) {
             log.warn('Interaction /play déjà traitée ou expirée, abandon.');
@@ -176,7 +187,7 @@ async function play(interaction: ChatInputCommandInteraction, member: GuildMembe
     const request = { interaction, guildId, member, voiceChannel: targetChannel, textChannel, locale, command, startedAt };
     try {
         if (!isCurrent(request)) return await rejectPlayInput(interaction, locale, 'play.cancelled');
-        switch (classifyPlayInput(query)) {
+        switch (inputKind) {
             case 'youtube':
                 log.debug('Detecte comme URL YouTube');
                 await handleYouTubeUrl(request, query);
@@ -193,6 +204,7 @@ async function play(interaction: ChatInputCommandInteraction, member: GuildMembe
                 break;
             case 'search':
                 log.debug('Detecte comme recherche YouTube (auto)');
+                if (searching && !replyWithSearch) await interaction.editReply(searching);
                 await handleSearchAuto(request, query);
                 break;
         }
@@ -533,10 +545,6 @@ async function ensurePlayAccess(
 
 async function handleSearchAuto(request: PlayRequest, query: string): Promise<void> {
     const { interaction, member, locale, guildId } = request;
-    await interaction.editReply({
-        content: t(locale, 'play.searching', { query: safeContent(query) }),
-        allowedMentions: { parse: [] },
-    });
     if (!isCurrent(request)) return rejectPlayInput(interaction, locale, 'play.cancelled');
     const track = await lookup(request, async () => {
         const [selected] = await youtubeService.searchWithRanking(query, config.audio.searchResults, { scopeKey: guildId });

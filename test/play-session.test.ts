@@ -18,6 +18,7 @@ mock.method(childProcess, 'spawn', () => {
 });
 syncBuiltinESMExports();
 
+const { MessageFlags } = await import('discord.js');
 const { execute: joinVoice } = await import('../src/commands/join.js');
 const { execute: play, handlePlaylistChoice } = await import('../src/commands/play.js');
 const { execute: stop } = await import('../src/commands/stop.js');
@@ -62,10 +63,13 @@ function request(id: string, query = '') {
     const member = { id: user.id, user, displayName: user.tag, guild, roles: { cache: [] }, permissions: { has: () => false },
         voice: { channel: voice, channelId: voice.id } };
     const replies: string[] = [];
-    const reply = async ({ content }: { content: string }) => { replies.push(content); };
+    const reply = async ({ content }: { content: string }) => {
+        interaction.replied = true;
+        replies.push(content);
+    };
     const interaction = {
         guildId: id, guild, member, user, locale: 'fr', channel: text, inGuild: () => true,
-        options: { getString: () => query }, reply, editReply: reply, followUp: reply,
+        options: { getString: () => query }, reply, editReply: reply, followUp: reply, replied: false,
         deferReply: async () => { interaction.deferred = true; }, deferred: false, deleteReply: async () => {},
     };
     return { command: interaction as unknown as ChatInputCommandInteraction, replies, guild, member };
@@ -122,6 +126,88 @@ const first = track('unavailable');
 const second = track('playable002');
 const playlist = { id: 'PL123', title: 'Weekend Mix', itemCount: 2, tracks: [first, second] };
 const playlistUrl = 'https://www.youtube.com/playlist?list=' + playlist.id;
+
+for (const length of [2_000, 2_001]) {
+    test(`/play acknowledges a search rendering to ${length} UTF-16 units before lookup`, async t => {
+        const padding = 'x'.repeat(length - translate('fr', 'play.searching', { query: '@\u200b🎧' }).length);
+        const query = `  @🎧${padding}  `;
+        const content = translate('fr', 'play.searching', { query: `@\u200b🎧${padding}` });
+        const { command, replies } = request('A', query);
+        const reply = t.mock.method(command, 'reply');
+        const defer = t.mock.method(command, 'deferReply');
+        const edit = t.mock.method(command, 'editReply');
+        const classify = t.mock.method(youtube, 'isYouTubeUrl');
+        const lookup = delayed([]);
+        const search = t.mock.method(youtube, 'searchWithRanking', lookup.lookup);
+        const finish = await lookup.start(command);
+        const direct = length === 2_000;
+        const flags = MessageFlags.Ephemeral;
+        const status = { content, allowedMentions: { parse: [] } };
+        assert.equal(classify.mock.callCount(), 1);
+        assert.deepEqual(reply.mock.calls.map(c => c.arguments[0]), direct ? [{ ...status, flags }] : []);
+        assert.deepEqual(defer.mock.calls.map(c => c.arguments[0]), direct ? [] : [{ flags }]);
+        assert.deepEqual(edit.mock.calls.map(c => c.arguments[0]), direct ? [] : [status]);
+        assert.deepEqual(search.mock.calls[0].arguments, [query, config.audio.searchResults, { scopeKey: 'A' }]);
+        await finish();
+        assert.equal(edit.mock.callCount(), direct ? 1 : 2);
+        assert.deepEqual(replies, [content, translate('fr', 'play.noResults')]);
+    });
+}
+
+test('/stop before acknowledgement skips the search message and reports cancellation', async t => {
+    const { command, replies } = request('A', 'cancel before reply');
+    const gate = delayed(true);
+    t.mock.method(settings, 'isLocaleConfigured', async () => true).mock.mockImplementationOnce(gate.lookup);
+    const search = t.mock.method(youtube, 'searchWithRanking', async () => []);
+    const finish = await gate.start(command);
+    await stop(request('A').command);
+    await finish();
+    assert.equal(command.deferred, true);
+    assert.deepEqual(replies, [translate('fr', 'play.cancelled')]);
+    assert.equal(search.mock.callCount(), 0);
+});
+
+test('/stop while the initial search reply is pending prevents provider work', async t => {
+    const { command, replies } = request('A', 'cancel during reply');
+    const gate = delayed(undefined);
+    t.mock.method(command, 'reply', gate.lookup);
+    const search = t.mock.method(youtube, 'searchWithRanking', async () => []);
+    const finish = await gate.start(command);
+    await stop(request('A').command);
+    await finish();
+    assert.deepEqual(replies, [translate('fr', 'play.cancelled')]);
+    assert.equal(search.mock.callCount(), 0);
+});
+
+for (const code of [10062, 40060]) {
+    test(`/play stops after Discord rejects the search reply with ${code}`, async t => {
+        const { command, replies } = request('A', 'expired');
+        const reply = t.mock.method(command, 'reply', async () => { throw Object.assign(new Error(), { code }); });
+        const search = t.mock.method(youtube, 'searchWithRanking', async () => []);
+        await play(command);
+        assert.equal(reply.mock.callCount(), 1);
+        assert.equal(command.deferred, false);
+        assert.deepEqual(replies, []);
+        assert.equal(search.mock.callCount(), 0);
+    });
+}
+
+test('/play reports permission loss after text search without joining or queueing', async t => {
+    const { command } = request('A', 'late denial');
+    const followUp = t.mock.method(command, 'followUp');
+    const lookup = delayed([{ ...second, duration: '2:00', channelTitle: 'DJ', score: 1 }]);
+    t.mock.method(youtube, 'searchWithRanking', lookup.lookup);
+    t.mock.method(youtube, 'createTrackFromSearch', async () => second);
+    const finish = await lookup.start(command);
+    t.mock.method(settings, 'getSettings', async (id: string) => ({
+        ...settings.getDefaults(id), rolePermissionMode: 'whitelist',
+    }));
+    await finish();
+    assert.deepEqual(followUp.mock.calls[0].arguments[0], {
+        content: `❌ ${translate('fr', 'error.noPermission')}`, flags: MessageFlags.Ephemeral, allowedMentions: { parse: [] },
+    });
+    assert.equal(queues.hasQueue('A'), false);
+});
 
 test('a concurrent channel move invalidates a /play still validating the old target', async t => {
     const { starts } = playback(t);
