@@ -44,7 +44,7 @@ test('global publication gates recovery and presence, a pending guild cleanup do
         return stale.promise;
     });
     const { queueRecoveryManager } = await import('../src/services/QueueRecoveryManager.js');
-    t.mock.method(queueRecoveryManager, 'start', async () => {
+    const start = t.mock.method(queueRecoveryManager, 'start', async () => {
         calls.push('recover');
         await recovered.promise;
     });
@@ -63,10 +63,16 @@ test('global publication gates recovery and presence, a pending guild cleanup do
     published.resolve();
     await setImmediate();
     assert.deepEqual(calls, [`publish ${globalRoute}`, `get ${guildRoute}`, 'recover']);
+    const cleanup = start.mock.calls[0].arguments[1];
+    assert.ok(cleanup);
+    let finished = false;
+    void cleanup.then(() => { finished = true; });
     recovered.resolve();
     await setImmediate();
     assert.equal(calls.at(-1), 'presence');
+    assert.equal(finished, false);
     stale.resolve([{ name: 'play' }]);
     await setImmediate();
+    assert.equal(finished, true);
     assert.deepEqual(calls, [`publish ${globalRoute}`, `get ${guildRoute}`, 'recover', 'presence', `clear ${guildRoute}`]);
 });

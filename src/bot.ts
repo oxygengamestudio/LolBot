@@ -276,9 +276,9 @@ client.once(Events.ClientReady, async (readyClient) => {
     });
 
     // Enregistrer les commandes au démarrage
-    await registerCommands();
+    const registration = await registerCommands();
     if (isShuttingDown) return;
-    await queueRecoveryManager.start(client);
+    await queueRecoveryManager.start(client, registration?.cleanup);
 
     if (!isShuttingDown) {
         stopPresence = startPresence(queueManager, activity => readyClient.user.setActivity(activity));
@@ -997,7 +997,7 @@ async function updateSettingsMessage(
 }
 
 // Fonction pour enregistrer les commandes
-async function registerCommands(): Promise<void> {
+async function registerCommands(): Promise<{ cleanup: Promise<void> } | undefined> {
     try {
         const { REST, Routes } = await import('discord.js');
         if (isShuttingDown) return;
@@ -1055,7 +1055,7 @@ async function registerCommands(): Promise<void> {
             guildIds.add(config.discord.guildId);
         }
         // Une fois le PUT global acquitté, la passe séquentielle peut coexister avec les reprises.
-        void clearStaleGuildCommands(
+        const cleanup = clearStaleGuildCommands(
             rest,
             (guildId) => Routes.applicationGuildCommands(config.discord.clientId, guildId),
             guildIds,
@@ -1072,6 +1072,7 @@ async function registerCommands(): Promise<void> {
         log.info(
             `${commandsData.length} commande(s) actualisée(s) (configured: ${configuredScope}, effective: global)`
         );
+        return { cleanup };
     } catch (error) {
         log.error('Erreur lors de l\'actualisation des commandes:', error);
     }

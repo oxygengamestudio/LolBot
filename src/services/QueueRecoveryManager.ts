@@ -198,10 +198,15 @@ export class QueueRecoveryManager {
         finally { if (this.writes.get(guildId) === work) this.writes.delete(guildId); }
     }
 
-    async start(client: Client): Promise<void> {
+    async start(client: Client, commandCleanup?: Promise<void>): Promise<void> {
         this.client = client;
         const guilds = client.guilds.cache.keys();
-        await Promise.all(Array.from({ length: STARTUP_CONCURRENCY }, () => this.startGuilds(guilds)));
+        const workers = Array.from({ length: STARTUP_CONCURRENCY - 1 }, () => this.startGuilds(guilds));
+        // Réserver une place au nettoyage tant qu'il reste des serveurs à attribuer.
+        // Le premier parcours terminé signale un itérateur épuisé ou un arrêt du bot.
+        if (commandCleanup) await Promise.race([commandCleanup, ...workers]);
+        if (!this.closed) workers.push(this.startGuilds(guilds));
+        await Promise.all(workers);
     }
 
     private async startGuilds(guilds: IterableIterator<string>): Promise<void> {

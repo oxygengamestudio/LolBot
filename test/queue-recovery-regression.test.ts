@@ -184,6 +184,41 @@ test('startup checks guilds concurrently within a limit before a slow send expir
     assert.ok(peak > 1 && peak < cache.size, `peak concurrent loads: ${peak}`);
 });
 
+for (const phase of ['pending', 'finishing', 'finished', 'absent']) {
+    test(`startup reserves one slot only while command cleanup is active (${phase})`, async t => {
+        const cleanup = Promise.withResolvers<void>();
+        const release = Promise.withResolvers<void>();
+        const snapshots = new Map<string, QueueSnapshot>();
+        const cache = new Map<string, unknown>();
+        const sends: string[] = [];
+        for (let i = 0; i < 5; i++) {
+            const { id, guild, send, message } = await fixture(t, true);
+            cache.set(id, guild);
+            snapshots.set(id, (await store.load(id))!);
+            send.mock.mockImplementation(async () => {
+                sends.push(id);
+                await release.promise;
+                return message;
+            });
+        }
+        t.mock.method(store, 'load', async (id: string) => snapshots.get(id));
+        if (phase === 'finished') cleanup.resolve();
+        const client = { guilds: { cache } } as unknown as Client;
+        const startup = recovery.start(client, phase === 'absent' ? undefined : cleanup.promise);
+        await new Promise(resolve => setImmediate(resolve));
+        assert.equal(sends.length, phase === 'finished' || phase === 'absent' ? 4 : 3);
+        if (phase === 'finishing') {
+            cleanup.resolve();
+            await new Promise(resolve => setImmediate(resolve));
+            assert.equal(sends.length, 4);
+        }
+        release.resolve();
+        await startup; // A pending cleanup must not delay presence once all offers are sent.
+        cleanup.resolve();
+        assert.deepEqual(sends.sort(), [...cache.keys()].sort());
+    });
+}
+
 test('a failed /join releases its empty queue without changing the saved queue or offer', async t => {
     const { id, client, member, text, deferReply, editReply, flush, message } = await fixture(t, true);
     await recovery.start(client);
