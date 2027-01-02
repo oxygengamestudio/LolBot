@@ -1,16 +1,18 @@
 import assert from 'node:assert/strict';
 import { EventEmitter } from 'node:events';
 import { after, before, test } from 'node:test';
-import { mkdir, rm } from 'node:fs/promises';
+import { mkdir, readFile, rm, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { tmpdir } from 'node:os';
 import type { Track } from '../src/types/index.js';
+import type { CachedTrackLease } from '../src/audio/MediaCacheManager.js';
 
 const testDataDir = join(tmpdir(), `lolbot-queue-${process.pid}`);
 process.env.NODE_ENV = 'test';
 process.env.DISCORD_TOKEN = process.env.DISCORD_TOKEN || 'test-token';
 process.env.DISCORD_CLIENT_ID = process.env.DISCORD_CLIENT_ID || '123456789012345678';
 process.env.DATA_DIR = testDataDir;
+process.env.CACHE_MAX_MB = '1';
 
 class FakeAudioPlayer extends EventEmitter {
     state: Record<string, unknown> = { status: 'idle' };
@@ -101,9 +103,9 @@ let restore: (() => void) | undefined;
 async function loadModules() {
     const queueModule = await import('../src/services/QueueManager.js');
     const { audioWrapper } = await import('../src/audio/AudioWrapper.js');
-    const { mediaCacheManager } = await import('../src/audio/MediaCacheManager.js');
+    const { MediaCacheManager, mediaCacheManager } = await import('../src/audio/MediaCacheManager.js');
     const { guildSettingsManager } = await import('../src/services/GuildSettingsManager.js');
-    return { queueModule, audioWrapper, mediaCacheManager, guildSettingsManager };
+    return { queueModule, audioWrapper, MediaCacheManager, mediaCacheManager, guildSettingsManager };
 }
 
 function installIsolatedDoubles() {
@@ -1762,7 +1764,7 @@ test('simultaneous crossfades defer and share one cache sweep using the latest a
     const queues = ['a', 'b'].map(id => createQueue('guild-prune-' + id, new FakeAudioPlayer(true)));
     t.after(() => queues.forEach(queue => manager.deleteQueue(queue.guildId, true)));
     const scans: Set<string>[] = [];
-    t.mock.method(modules.mediaCacheManager, 'clearUnused', async (tracks: Set<string>) => { scans.push(tracks); });
+    t.mock.method(modules.mediaCacheManager, 'clearUnused', (collect: () => Set<string>) => { scans.push(collect()); });
     for (const queue of queues) {
         queue.currentTrack = track('first-' + queue.guildId);
         queue.playback = 'playing';
@@ -1777,6 +1779,75 @@ test('simultaneous crossfades defer and share one cache sweep using the latest a
     assert.equal(scans[0]!.has('fresh-before-sweep'), true);
     for (const queue of queues) assert.equal(scans[0]!.has(queue.currentTrack.id), true);
 });
+
+for (const limit of ['age', 'capacity']) {
+    test(`deferred cache eviction by ${limit} uses the latest queue and cache state`, async t => {
+        await new Promise<void>(resolve => setImmediate(resolve));
+        const manager = modules.queueModule.queueManager as any;
+        const cache = modules.mediaCacheManager as any;
+        await cache.ready;
+        assert.equal(cache.getCacheSize(), 0);
+        t.mock.method(cache, 'clearUnused', modules.MediaCacheManager.prototype.clearUnused);
+        const collect = t.mock.method(manager, 'getActiveTrackIds');
+        const first = createQueue('guild-sweep-first', new FakeAudioPlayer(true));
+        const second = createQueue('guild-sweep-second', new FakeAudioPlayer(true));
+        let lease: CachedTrackLease | null = null;
+        t.after(async () => {
+            lease?.release();
+            manager.deleteQueue(first.guildId, true);
+            manager.deleteQueue(second.guildId, true);
+            await new Promise<void>(resolve => setImmediate(resolve));
+            cache.clearAll();
+            await Promise.all(cache.pendingUnlinks.values());
+            await cache.manifestWrite;
+        });
+
+        const youtube = track('shared-source');
+        const soundcloud: Track = { ...youtube, id: 'soundcloud:shared-source', provider: 'soundcloud' };
+        const leased = track('leased');
+        const evictable = track('evictable');
+        first.tracks.push(youtube);
+        second.tracks.push(youtube);
+        const now = Date.now();
+        const stale = now - (limit === 'age' ? cache.maxAgeMs + 1_000 : 10_000);
+        async function file(item: Track, size: number, lastUsedAt: number) {
+            const identity = cache.normalizeIdentity(item);
+            const path = cache.getPathFor(identity.cacheKey, 'ogg');
+            await writeFile(path, Buffer.alloc(size));
+            return { ...identity, path, size, lastUsedAt, downloadedAt: lastUsedAt, codec: 'opus', container: 'ogg' };
+        }
+        const [sharedEntry, soundcloudEntry, leaseEntry, eviction] = await Promise.all([
+            file(youtube, 128 * 1024, stale - 2_000),
+            file(soundcloud, 128 * 1024, stale - 2_000),
+            file(leased, 128 * 1024, now),
+            file(evictable, (limit === 'capacity' ? 768 : 128) * 1024, stale),
+        ]);
+        cache.entries.set(leaseEntry.cacheKey, leaseEntry);
+        lease = await cache.acquireTrackPath(leased);
+        assert.ok(lease);
+        await cache.manifestWrite;
+
+        assert.equal(manager.removeTrackAt(first.guildId, 0), youtube);
+        assert.equal(collect.mock.callCount(), 0);
+        first.tracks.push(soundcloud);
+        leaseEntry.lastUsedAt = stale - 1_000;
+        for (const entry of [sharedEntry, soundcloudEntry, eviction]) cache.entries.set(entry.cacheKey, entry);
+        await new Promise<void>(resolve => setImmediate(resolve));
+
+        assert.equal(collect.mock.callCount(), 1);
+        assert.equal(cache.entries.has(eviction.cacheKey), false);
+        await cache.pendingUnlinks.get(eviction.cacheKey);
+        await assert.rejects(readFile(eviction.path), { code: 'ENOENT' });
+        for (const entry of [sharedEntry, soundcloudEntry, leaseEntry]) {
+            assert.equal(cache.entries.has(entry.cacheKey), true);
+            assert.equal((await readFile(entry.path)).length, entry.size);
+        }
+        assert.equal(cache.pendingRemovals.has(leaseEntry.cacheKey), true);
+        lease.release();
+        await cache.pendingUnlinks.get(leaseEntry.cacheKey);
+        await assert.rejects(readFile(lease.path), { code: 'ENOENT' });
+    });
+}
 
 for (const faster of ['voice', 'source']) {
     test('connection and source timings are independent when the faster step is ' + faster, async t => {

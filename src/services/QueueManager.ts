@@ -1968,7 +1968,7 @@ class QueueManager extends EventEmitter {
         setImmediate(() => {
             this.cacheSweepPending = false;
             try {
-                mediaCacheManager.clearUnused(this.getActiveTrackIds());
+                mediaCacheManager.clearUnused(() => this.getActiveTrackIds());
             } catch {
                 log.warn('Nettoyage du cache audio impossible');
             }

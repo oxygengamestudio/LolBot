@@ -151,6 +151,32 @@ test('capacity eviction is LRU and keeps the most recently used entry', async ()
     assert.equal(manager.getCacheSize(), 1);
 });
 
+test('a deferred sweep collects protections only beyond the age or capacity limit', async t => {
+    const root = join(testDataDir, 'deferred-sweep');
+    const lastUsedAt = Date.now();
+    const size = 1024 * 1024;
+    await writeManifest(root, [{ id: 'at-the-limit', size, lastUsedAt }]);
+    const manager = await managerFor(root) as any;
+    const path = join(root, 'audio', fileName('youtube:at-the-limit'));
+    let now = lastUsedAt + 60 * 60 * 1000;
+    t.mock.method(Date, 'now', () => now);
+    const collect = t.mock.fn(() => new Set<string>());
+
+    manager.clearUnused(collect);
+    assert.equal(collect.mock.callCount(), 0);
+    assert.equal((await readFile(path)).length, size);
+
+    now++;
+    manager.clearUnused(collect);
+    assert.equal(collect.mock.callCount(), 1);
+    await manager.pendingUnlinks.get('youtube:at-the-limit');
+    await manager.manifestWrite;
+    await assert.rejects(readFile(path), { code: 'ENOENT' });
+
+    manager.clearUnused(collect);
+    assert.equal(collect.mock.callCount(), 1);
+});
+
 test('an actively leased cache file is never credited as evicted capacity', async () => {
     const root = join(testDataDir, 'active-lease');
     const now = Date.now();
