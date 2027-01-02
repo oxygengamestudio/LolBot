@@ -90,6 +90,26 @@ test('metadata cache misses share the global limit and keep one active operation
     assert.equal(maxActiveByScope.get('a'), 1);
 });
 
+test('a queued text search reuses autocomplete only if it found a usable result', async () => {
+    const query = 'fixture artist';
+    const match = { id: 'abcdefghijk', title: query, duration: '3:00', thumbnail: '' };
+    const unrelated = { ...match, title: 'completely unrelated' };
+    for (const firstBatch of [[match], [], [unrelated]]) {
+        const service = new YouTubeService();
+        let calls = 0;
+        service.searchWithYouTubeWeb = async () => ++calls === 1 ? firstBatch : [match];
+        service.searchWithYtdlp = async () => [];
+        const scopeKey = 'guild';
+        const suggestions = service.search(query, 1, { scopeKey, signal: new AbortController().signal });
+        const play = service.searchWithRanking(query, 1, { scopeKey });
+        const [options, tracks] = await Promise.all([suggestions, play]);
+        const usable = firstBatch[0] === match;
+        assert.equal(options.length, usable ? 1 : 0);
+        assert.equal(tracks[0]?.id, match.id);
+        assert.equal(calls, usable ? 1 : 2);
+    }
+});
+
 test('a queued metadata resolution is cancelled before it reaches the provider', async () => {
     const service = new YouTubeService();
     let releaseFirst!: () => void;
