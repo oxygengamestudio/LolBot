@@ -53,6 +53,7 @@ type PlayRequest = {
     locale: 'en' | 'fr';
     command: PendingPlaybackCommand;
     startedAt: number;
+    textSearch?: boolean;
 };
 export type PlayInputKind = 'youtube' | 'soundcloud' | 'unsupported-soundcloud' | 'unsupported-url' | 'search';
 type AutocompleteState = {
@@ -186,7 +187,11 @@ async function play(interaction: ChatInputCommandInteraction, member: GuildMembe
         throw error;
     }
 
-    const request = { interaction, guildId, member, voiceChannel: targetChannel, textChannel, locale, command, startedAt };
+    const request = {
+        interaction, guildId, member, voiceChannel: targetChannel, textChannel, locale, command, startedAt,
+        textSearch: searching !== null,
+    };
+    if (request.textSearch && !isCurrent(request)) return confirmCancellation(request);
     try {
         if (!isCurrent(request)) return await rejectPlayInput(interaction, locale, 'play.cancelled');
         switch (inputKind) {
@@ -211,6 +216,7 @@ async function play(interaction: ChatInputCommandInteraction, member: GuildMembe
                 break;
         }
     } catch {
+        if (request.textSearch && !isCurrent(request)) return confirmCancellation(request);
         if (isCurrent(request)) log.error('Impossible de traiter la commande de lecture');
         await interaction.editReply({
             content: t(locale, isCurrent(request) ? 'error.generic' : 'play.cancelled'),
@@ -545,9 +551,31 @@ async function ensurePlayAccess(
     return true;
 }
 
+async function confirmCancellation({ interaction, locale, command, textSearch }: PlayRequest): Promise<void> {
+    if (!textSearch) return rejectPlayInput(interaction, locale, 'play.cancelled');
+    const reserve = command.reserveCancellationReply;
+    const onSuccess = reserve && await reserve();
+    try {
+        await rejectPlayInput(interaction, locale, 'play.cancelled');
+        onSuccess?.();
+    } catch (error) {
+        if (isKnownInteractionResponseError(error) || (error instanceof DiscordAPIError && error.status === 404)) return;
+        // discord.js has already exhausted its HTTP and transport retries for this edit.
+        if (error instanceof HTTPError) {
+            log.warn(`Échec de la réponse d’annulation de recherche (HTTP ${error.status}).`);
+        } else if (error instanceof Error && (error.name === 'AbortError' ||
+            ('code' in error && error.code === 'ECONNRESET') || error.message.includes('ECONNRESET'))) {
+            log.warn('Échec réseau de la réponse d’annulation de recherche.');
+        } else {
+            throw error;
+        }
+        deleteEphemeralAfterDelay(interaction);
+    }
+}
+
 async function handleSearchAuto(request: PlayRequest, query: string): Promise<void> {
     const { interaction, member, locale, guildId } = request;
-    if (!isCurrent(request)) return rejectPlayInput(interaction, locale, 'play.cancelled');
+    if (!isCurrent(request)) return confirmCancellation(request);
     const track = await lookup(request, async () => {
         const [selected] = await youtubeService.searchWithRanking(query, config.audio.searchResults, {
             scopeKey: guildId, playbackSignal: request.command.signal,
@@ -555,17 +583,7 @@ async function handleSearchAuto(request: PlayRequest, query: string): Promise<vo
         if (!selected || !isCurrent(request)) return null;
         return youtubeService.createTrackFromSearch(selected, member.displayName, member.id);
     });
-    if (!isCurrent(request)) {
-        const reserve = request.command.reserveCancellationReply;
-        const onSuccess = reserve && await reserve();
-        return rejectPlayInput(interaction, locale, 'play.cancelled').then(onSuccess, (error: unknown) => {
-            // Do not retry a missing reply or multiply discord.js retries during a mass cancellation.
-            if (isKnownInteractionResponseError(error) || (error instanceof DiscordAPIError && error.status === 404)) return;
-            if (!(error instanceof HTTPError)) throw error;
-            log.warn(`Échec de la réponse d’annulation de recherche (HTTP ${error.status}).`);
-            deleteEphemeralAfterDelay(interaction);
-        });
-    }
+    if (!isCurrent(request)) return confirmCancellation(request);
     if (!track) {
         incidentJournal.record(randomUUID(), 'search', 'failed', 'no_result');
         return rejectPlayInput(interaction, locale, 'play.noResults');
@@ -588,7 +606,7 @@ async function enqueue(request: PlayRequest, tracks: Track[], playlistTitle?: st
     const queue = await ensureQueueForPlayback(request);
     if (!isCurrent(request) || (queue && (queueManager.getQueue(guildId) !== queue ||
         queue.voiceChannel.id !== request.voiceChannel.id || queueManager.isMoving(queue)))) {
-        return rejectPlayInput(interaction, locale, 'play.cancelled');
+        return confirmCancellation(request);
     }
     if (!queue) {
         deleteEphemeralAfterDelay(interaction);
@@ -606,7 +624,7 @@ async function enqueue(request: PlayRequest, tracks: Track[], playlistTitle?: st
     if (canBeginPlayback(queue)) {
         const result = await queueManager.playNext(guildId);
         if (result.status === 'failed' && result.code === 'cancelled') {
-            return rejectPlayInput(interaction, locale, 'play.cancelled');
+            return confirmCancellation(request);
         }
         const continued = result.status === 'failed' ? result.continuedWith : undefined;
         if (result.status !== 'started' && !continued) {

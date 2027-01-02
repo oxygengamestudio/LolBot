@@ -497,6 +497,74 @@ test('/leave drops queued text searches and a new /play can still join the activ
     assert.equal(incidents.mock.callCount(), 0);
 });
 
+test('one /leave limits text cancellation edits across pending replies, deferrals and searches', async t => {
+    const { gate } = holdSearches(t);
+    const search = t.mock.method(youtube, 'searchWithRanking');
+    const ack = Promise.withResolvers<void>();
+    t.mock.method(performance, 'now', () => 0);
+    const jobs = Array.from({ length: 8 }, (_, i) => {
+        const { command } = request('A', i < 2 ? 'x'.repeat(2_001) : `mixed ${i}`);
+        if (i < 4) t.mock.method(command, i < 2 ? 'deferReply' : 'reply', () => ack.promise);
+        const edit = t.mock.method(command, 'editReply');
+        return { edit, done: play(command) };
+    });
+    await turn();
+    assert.equal(search.mock.callCount(), 4);
+    await leave(request('A').command);
+    await turn();
+    const counts = () => jobs.map(job => job.edit.mock.callCount());
+    assert.deepEqual(counts(), [0, 0, 0, 0, 1, 1, 1, 1]);
+    ack.resolve();
+    await turn();
+    assert.deepEqual(counts(), [0, 0, 0, 0, 1, 1, 1, 1]);
+    mock.timers.tick(100);
+    gate.resolve();
+    await Promise.all(jobs.map(job => job.done));
+    assert.equal(search.mock.callCount(), 4);
+    for (const { edit } of jobs) {
+        assert.deepEqual(edit.mock.calls.map(call => call.arguments[0]), [
+            { content: translate('fr', 'play.cancelled'), components: [], allowedMentions: { parse: [] } },
+        ]);
+    }
+});
+
+for (const stage of ['reply', 'search', 'member refresh']) {
+    test(`cancelled text edits do not retry exhausted Discord transport errors during ${stage}`, async t => {
+        const gate = Promise.withResolvers<void>();
+        const search = t.mock.method(youtube, 'searchWithRanking', async () => {
+            if (stage === 'search') await gate.promise;
+            return [{ ...second, duration: '2:00', channelTitle: 'DJ', score: 1 }];
+        });
+        t.mock.method(youtube, 'createTrackFromSearch', async () => second);
+        const errors = [
+            Object.assign(new Error('reset'), { code: 'ECONNRESET' }),
+            new Error('read ECONNRESET'),
+            Object.assign(new Error('timeout'), { name: 'AbortError' }),
+            new HTTPError(503, 'Unavailable', 'PATCH', '', {}),
+        ];
+        const jobs = errors.map((error, i) => {
+            const { command, guild, member } = request('A', `fault ${i}`);
+            if (stage === 'reply') t.mock.method(command, 'reply', () => gate.promise);
+            if (stage === 'member refresh') t.mock.method(guild.members, 'fetch', async () => {
+                await gate.promise;
+                return member;
+            });
+            const edit = t.mock.method(command, 'editReply', async () => { throw error; });
+            const remove = t.mock.method(command, 'deleteReply');
+            return { edit, remove, done: play(command) };
+        });
+        await turn();
+        await stop(request('A').command);
+        gate.resolve();
+        await Promise.all(jobs.map(job => job.done));
+        assert.equal(search.mock.callCount(), stage === 'reply' ? 0 : 4);
+        assert.deepEqual(jobs.map(job => job.edit.mock.callCount()), [1, 1, 1, 1]);
+        mock.timers.tick(config.audio.ephemeralInfoDeleteDelay + 1);
+        assert.deepEqual(jobs.map(job => job.remove.mock.callCount()), [1, 1, 1, 1]);
+        assert.equal(queues.hasQueue('A'), false);
+    });
+}
+
 test('cancelled searches do not repeat missing replies or exhausted Discord requests', async t => {
     const { gate } = holdSearches(t);
     const errors = [
