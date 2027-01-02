@@ -53,6 +53,10 @@ type PlayRequest = {
     startedAt: number;
 };
 export type PlayInputKind = 'youtube' | 'soundcloud' | 'unsupported-soundcloud' | 'unsupported-url' | 'search';
+type PlayDestination =
+    | { kind: PlayInputKind | 'invalid-playlist' }
+    | { kind: 'playlist'; playlistId: string }
+    | { kind: 'playlist-choice'; playlistId: string; videoId: string };
 type AutocompleteState = {
     lastApiCallAt: number;
     lastQuery: string;
@@ -163,16 +167,23 @@ async function play(interaction: ChatInputCommandInteraction, member: GuildMembe
         return;
     }
 
-    const inputKind = classifyPlayInput(query);
-    const searching = inputKind === 'search' ? {
+    const destination = command.current ? resolvePlayDestination(query) : null;
+    const searching = destination?.kind === 'search' ? {
         content: t(locale, 'play.searching', { query: safeContent(query) }),
         allowedMentions: { parse: [] },
     } : null;
     // La limite porte sur le texte traduit, après neutralisation des mentions.
-    const replyWithSearch = searching !== null && searching.content.length <= 2_000 && command.current;
+    const replyWithSearch = searching !== null && searching.content.length <= 2_000;
     try {
         if (replyWithSearch) {
             await interaction.reply({ ...searching, flags: MessageFlags.Ephemeral });
+        } else if (destination?.kind === 'playlist') {
+            await interaction.reply({
+                content: t(locale, 'play.playlistLoading'),
+                flags: MessageFlags.Ephemeral,
+                components: [],
+                allowedMentions: { parse: [] },
+            });
         } else {
             await interaction.deferReply({ flags: MessageFlags.Ephemeral });
         }
@@ -186,11 +197,25 @@ async function play(interaction: ChatInputCommandInteraction, member: GuildMembe
 
     const request = { interaction, guildId, member, voiceChannel: targetChannel, textChannel, locale, command, startedAt };
     try {
-        if (!isCurrent(request)) return await rejectPlayInput(interaction, locale, 'play.cancelled');
-        switch (inputKind) {
+        if (!destination || !isCurrent(request)) return await rejectPlayInput(interaction, locale, 'play.cancelled');
+        switch (destination.kind) {
             case 'youtube':
                 log.debug('Detecte comme URL YouTube');
-                await handleYouTubeUrl(request, query);
+                await addVideoUrlToQueue(request, query);
+                break;
+            case 'playlist':
+                await addPlaylistToQueue(request, destination.playlistId);
+                break;
+            case 'playlist-choice':
+                await promptPlaylistChoice(request, destination.playlistId, destination.videoId);
+                break;
+            case 'invalid-playlist':
+                log.warn('ID de playlist invalide');
+                await interaction.editReply({
+                    content: t(locale, 'play.playlistInvalid'),
+                    allowedMentions: { parse: [] },
+                });
+                deleteEphemeralAfterDelay(interaction);
                 break;
             case 'soundcloud':
                 log.debug('Detecte comme URL SoundCloud');
@@ -216,6 +241,17 @@ async function play(interaction: ChatInputCommandInteraction, member: GuildMembe
         });
         deleteEphemeralAfterDelay(interaction);
     }
+}
+
+function resolvePlayDestination(query: string): PlayDestination {
+    const kind = classifyPlayInput(query);
+    if (kind !== 'youtube' || !youtubeService.isPlaylistUrl(query)) return { kind };
+
+    log.debug('URL de playlist detectee');
+    const playlistId = youtubeService.extractPlaylistId(query);
+    if (!playlistId) return { kind: 'invalid-playlist' };
+    const videoId = youtubeService.extractVideoId(query);
+    return videoId ? { kind: 'playlist-choice', playlistId, videoId } : { kind: 'playlist', playlistId };
 }
 
 export function classifyPlayInput(query: string): PlayInputKind {
@@ -391,40 +427,6 @@ async function lookup<T>(request: PlayRequest, fetch: () => Promise<T>): Promise
     } finally {
         runtimeTelemetry.recordSearch(Date.now() - start);
     }
-}
-
-async function handleYouTubeUrl(request: PlayRequest, url: string): Promise<void> {
-    const { interaction, locale } = request;
-    if (youtubeService.isPlaylistUrl(url)) {
-        log.debug('URL de playlist detectee');
-        const playlistId = youtubeService.extractPlaylistId(url);
-        if (!playlistId) {
-            log.warn('ID de playlist invalide');
-            await interaction.editReply({
-                content: t(locale, 'play.playlistInvalid'),
-                allowedMentions: { parse: [] },
-            });
-            deleteEphemeralAfterDelay(interaction);
-            return;
-        }
-
-        const videoId = youtubeService.extractVideoId(url);
-        if (videoId) {
-            await promptPlaylistChoice(request, playlistId, videoId);
-            return;
-        }
-
-        await interaction.editReply({
-            content: t(locale, 'play.playlistLoading'),
-            components: [],
-            allowedMentions: { parse: [] },
-        });
-        if (!isCurrent(request)) return rejectPlayInput(interaction, locale, 'play.cancelled');
-        await addPlaylistToQueue(request, playlistId);
-        return;
-    }
-
-    await addVideoUrlToQueue(request, url);
 }
 
 async function promptPlaylistChoice(request: PlayRequest, playlistId: string, videoId: string): Promise<void> {
