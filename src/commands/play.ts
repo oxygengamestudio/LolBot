@@ -6,7 +6,9 @@
     SlashCommandBuilder,
     AutocompleteInteraction,
     ChatInputCommandInteraction,
+    DiscordAPIError,
     GuildMember,
+    HTTPError,
     MessageFlags,
     StageChannel,
     StringSelectMenuInteraction,
@@ -547,11 +549,23 @@ async function handleSearchAuto(request: PlayRequest, query: string): Promise<vo
     const { interaction, member, locale, guildId } = request;
     if (!isCurrent(request)) return rejectPlayInput(interaction, locale, 'play.cancelled');
     const track = await lookup(request, async () => {
-        const [selected] = await youtubeService.searchWithRanking(query, config.audio.searchResults, { scopeKey: guildId });
+        const [selected] = await youtubeService.searchWithRanking(query, config.audio.searchResults, {
+            scopeKey: guildId, playbackSignal: request.command.signal,
+        });
         if (!selected || !isCurrent(request)) return null;
         return youtubeService.createTrackFromSearch(selected, member.displayName, member.id);
     });
-    if (!isCurrent(request)) return rejectPlayInput(interaction, locale, 'play.cancelled');
+    if (!isCurrent(request)) {
+        const reserve = request.command.reserveCancellationReply;
+        const onSuccess = reserve && await reserve();
+        return rejectPlayInput(interaction, locale, 'play.cancelled').then(onSuccess, (error: unknown) => {
+            // Do not retry a missing reply or multiply discord.js retries during a mass cancellation.
+            if (isKnownInteractionResponseError(error) || (error instanceof DiscordAPIError && error.status === 404)) return;
+            if (!(error instanceof HTTPError)) throw error;
+            log.warn(`Échec de la réponse d’annulation de recherche (HTTP ${error.status}).`);
+            deleteEphemeralAfterDelay(interaction);
+        });
+    }
     if (!track) {
         incidentJournal.record(randomUUID(), 'search', 'failed', 'no_result');
         return rejectPlayInput(interaction, locale, 'play.noResults');
