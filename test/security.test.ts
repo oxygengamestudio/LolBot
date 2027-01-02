@@ -458,6 +458,50 @@ test('a rejected Discord send keeps the old batch, releases the reservation and 
     assert.equal(oldDelete.mock.callCount(), 1);
 });
 
+for (const reason of ['channel', 'role', 'last message'] as const) {
+    test(`losing publication access during a send protects the previous lyrics (${reason})`, async t => {
+        const unchanged = existingLyrics(t);
+        const text = reason === 'last message' ? 'x' : 'x'.repeat(2300);
+        t.mock.method(genius, 'getLyrics', async () => ({ ...lyricsFixture, lyrics: text }));
+        const send = t.mock.method(queue.textChannel, 'send', async () => {
+            if (reason === 'role') blockMember();
+            else queue.textChannel.permissionsFor = () => ({ has: () => false });
+            return { id: 'fragment', delete: async () => {} };
+        });
+        const request = interaction({ replied: true });
+        await lyrics.sendLyrics(request, 'fixture');
+        unchanged();
+        assert.equal(send.mock.callCount(), 1);
+        assert.equal(member.guild.members.fetch.mock.callCount(), 1);
+        assert.equal(request.editReply.mock.calls[0].arguments[0].content, 'You are not allowed to use this bot.');
+    });
+}
+
+test('a lyrics click waiting on the locale cannot resurrect a batch removed in the meantime', async t => {
+    const gate = Promise.withResolvers<void>();
+    t.mock.method(settingsManager, 'getSettings', async () => settings).mock.mockImplementationOnce(async () => {
+        await gate.promise;
+        return settings;
+    });
+    const remove = t.mock.fn(async () => {});
+    queue.lyricsMessages = [{ id: 'old', delete: remove }];
+    queue.nowPlayingMessage = { id: 'card', delete: async () => {} };
+    const controls = { token: 'fixture', track: queue.currentTrack, epoch: queues.getCommandEpoch('guild') };
+    nowPlaying.controls.set(queue, controls);
+    const send = t.mock.method(queue.textChannel, 'send');
+    const lookup = t.mock.method(genius, 'getLyrics', async () => lyricsFixture);
+    const refresh = t.mock.method(nowPlaying, 'createOrUpdateNowPlaying', async () => {});
+    const click = interaction({ message: queue.nowPlayingMessage, customId: 'np_lyrics:fixture' });
+    const pending = nowPlaying.handleButtonInteraction(click);
+    await lyrics.handleLyricsDelete(interaction({ message: { id: 'old' } }));
+    gate.resolve();
+    await pending;
+    assert.equal(remove.mock.callCount(), 1);
+    assert.equal(lookup.mock.callCount(), 0);
+    assert.equal(send.mock.callCount() + refresh.mock.callCount(), 0);
+    assert.deepEqual(queue.lyricsMessages, []);
+});
+
 test('a late lookup cannot remove a newer batch, even when the new track has the same id', async t => {
     const late = Promise.withResolvers<typeof lyricsFixture>();
     const started = Promise.withResolvers<void>();

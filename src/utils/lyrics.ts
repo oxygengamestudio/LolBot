@@ -17,7 +17,7 @@ import { logger } from './Logger.js';
 import { safeContent } from './text.js';
 import type { Track } from '../types/index.js';
 import { ensureCanUseBot, getFreshInteractionMember, replyEphemeral } from './commandHelpers.js';
-import { isBotOwner } from './permissions.js';
+import { canUseBot, isBotOwner } from './permissions.js';
 
 const log = logger.createModuleLogger('Lyrics');
 
@@ -31,7 +31,8 @@ export function captureLyricsTarget(interaction: LyricsInteraction) {
     const previous = queue?.lyricsMessages;
     const sameTrack = () => !queue || (queueManager.getQueue(queue.guildId) === queue &&
         queue.currentTrack === track && queue.textChannel === channel && queue.playback !== 'stopping');
-    return { queue, channel, track, previous, sameTrack };
+    const current = () => sameTrack() && queue?.lyricsMessages === previous;
+    return { queue, channel, track, previous, sameTrack, current };
 }
 
 export function buildTrackLyricsQuery(track: Track): string {
@@ -83,6 +84,7 @@ export async function sendLyrics(
     const { queue, channel, track, sameTrack } = target;
 
     try {
+        if (!target.current()) return await replyEphemeral(interaction, t(locale, 'lyrics.changed'));
         await interaction.reply({ content: t(locale, 'lyrics.loading'), flags: MessageFlags.Ephemeral });
 
         const result = await geniusService.getLyrics(query);
@@ -106,9 +108,9 @@ export async function sendLyrics(
             return;
         }
 
-        const messages = await sendLyricsMessages(channel, result, target);
-        if (!messages?.length) {
-            await interaction.editReply({ content: t(locale, messages ? 'lyrics.notFound' : 'lyrics.changed') });
+        const messages = await sendLyricsMessages(channel, result, target, currentMember);
+        if (typeof messages === 'string') {
+            await interaction.editReply({ content: t(locale, messages) });
             scheduleDelete(interaction);
             return;
         }
@@ -170,22 +172,24 @@ function prepareLyricsMessages(result: LyricsResult): MessageCreateOptions[] {
 async function sendLyricsMessages(
     channel: TextBasedChannel & { send: (...args: any[]) => Promise<Message> },
     result: LyricsResult,
-    target: ReturnType<typeof captureLyricsTarget>
-): Promise<Message[] | null> {
+    target: ReturnType<typeof captureLyricsTarget>,
+    member: GuildMember
+): Promise<Message[] | 'lyrics.changed' | 'lyrics.notFound' | 'error.noPermission'> {
+    const { queue, previous, track, current } = target;
+    if (!current() || (previous && publishing.has(previous))) return 'lyrics.changed';
     const payloads = prepareLyricsMessages(result);
-    if (!payloads.length) return [];
-    const { queue, previous, track, sameTrack } = target;
-    const current = () => sameTrack() && queue?.lyricsMessages === previous;
+    if (!payloads.length) return 'lyrics.notFound';
     // Two lookups may share their result. Only one can replace this exact batch.
-    if (previous && publishing.has(previous)) return null;
     if (previous) publishing.add(previous);
     try {
         const messages: Message[] = [];
         for (const payload of payloads) {
-            if (!current()) return null;
             messages.push(await channel.send(payload));
+            // Reuse the refreshed member. Recheck local access before sending more or committing.
+            if ((queue || messages.length < payloads.length) &&
+                (!(await canUseBot(member)) || !canPublishLyrics(channel, member))) return 'error.noPermission';
+            if (!current()) return 'lyrics.changed';
         }
-        if (!current()) return null;
         if (queue) {
             // No await between the final check, retiring the old batch and recording the new one.
             queueManager.clearLyrics(queue);

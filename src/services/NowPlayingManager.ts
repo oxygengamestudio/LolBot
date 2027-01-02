@@ -9,7 +9,7 @@ import {
 } from 'discord.js';
 import { queueManager } from './QueueManager.js';
 import { queueViewManager } from './QueueViewManager.js';
-import { buildTrackLyricsQuery, sendLyrics } from '../utils/lyrics.js';
+import { buildTrackLyricsQuery, captureLyricsTarget, sendLyrics } from '../utils/lyrics.js';
 import { config } from '../config.js';
 import { resolveLocale, t } from '../utils/i18n.js';
 import { logger } from '../utils/Logger.js';
@@ -560,6 +560,7 @@ class NowPlayingManager {
         const [action] = interaction.customId.split(':');
         const queue = queueManager.getQueue(guildId);
         const controls = queue && this.controls.get(queue);
+        const lyricsTarget = action === 'np_lyrics' ? captureLyricsTarget(interaction) : undefined;
         const message = queue?.nowPlayingMessage;
         const member = interaction.member as GuildMember;
         const stop = action === 'np_stop' && queue && member?.voice ? capturePlaybackControl(guildId, member) : null;
@@ -650,7 +651,7 @@ class NowPlayingManager {
                 break;
 
             case 'np_lyrics':
-                await sendLyrics(interaction, buildTrackLyricsQuery(controls.track));
+                await sendLyrics(interaction, buildTrackLyricsQuery(controls.track), lyricsTarget);
                 break;
         }
     }
