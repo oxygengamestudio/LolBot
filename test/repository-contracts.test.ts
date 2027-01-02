@@ -231,6 +231,7 @@ test('deployment readiness is bound to the exact GitHub build before Discord Rea
     assert.ok(fastPath < socket && socket < fallback);
     assert.match(preprodSource.slice(fastPath, socket), /if check_readiness_receipt; then[\s\S]*exit 0[\s\S]*attempt=2/);
     assert.match(preprodSource.slice(fallback), /if check_readiness_receipt; then/);
+    assert.match(preprodSource, /sleep 0\.5\s+if read_readiness_receipt 3; then return 0; fi/);
     assert.equal(preprodSource.match(/"signal":"restart"/g)?.length, 1);
     const preprodWebsocket = preprodSource.slice(
         preprodSource.indexOf('websocket_json="$(mktemp)"'),

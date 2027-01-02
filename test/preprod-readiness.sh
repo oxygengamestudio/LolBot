@@ -11,7 +11,7 @@ bash -n "$tmp/restart.sh"
 
 export PTERO_URL=https://offline.invalid PTERO_TARGET_SERVER_ID=test PTERO_CLIENT_API_KEY=offline
 export EXPECTED_BUILD_SHA=AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA
-sleep() { :; }
+sleep() { if [ "$1" = 0.5 ]; then touch "$tmp/reread"; fi; }
 node() {
   if [ "$#" -gt 1 ]; then command node "$@"; return; fi
   # The WebSocket transport is a stub. Its module must still parse.
@@ -40,11 +40,21 @@ curl() {
     startup)
       if [ "$scenario" = setup ] && [ ! -f "$tmp/socket" ]; then return 1; fi
       printf '{"data":[{"attributes":{"env_variable":"DATA_DIR","default_value":"./data"}}]}' > "$out" ;;
-    command) printf 204 ;;
+    command)
+      if [[ "$form" != *lolbot:clear-console* ]]; then
+        local challenge
+        challenge="$(jq -er '.command | capture("^lolbot:ready (?<value>[0-9a-f]{64})$").value' <<< "$form")" || return 1
+        printf '%s' "$challenge" > "$tmp/challenge"
+        echo ready >> "$tmp/requests"
+      fi
+      printf 204 ;;
     contents)
       [ "$form" = 'file=/data/runtime-readiness.json' ] || return 1
-      local build="$normalized_build_sha" challenge="$readiness_challenge" expires=4102444800000 ready=true
+      local build=aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa expires=4102444800000 ready=true
+      local challenge
+      challenge="$(cat "$tmp/challenge")" || return 1
       case "$scenario" in
+        delayed) if [ ! -f "$tmp/reread" ]; then printf 404; return; fi ;;
         socket|wrong) build=bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb ;;
         expired) expires=1 ;;
         notready) ready=false ;;
@@ -61,8 +71,8 @@ curl() {
   esac
 }
 
-for scenario in fast socket retry setup wrong expired notready replay unchanged; do
-  rm -f "$tmp/requests" "$tmp/restarted" "$tmp/socket"
+for scenario in fast delayed socket retry setup wrong expired notready replay unchanged; do
+  rm -f "$tmp/requests" "$tmp/restarted" "$tmp/socket" "$tmp/reread" "$tmp/challenge"
   status=0
   # Running the subshell outside an if-condition keeps errexit enabled in the step.
   set +e
@@ -72,9 +82,19 @@ for scenario in fast socket retry setup wrong expired notready replay unchanged;
   test "$(grep -c '^power$' "$tmp/requests")" = 1
   case "$scenario" in
     fast) test "$status" = 0 && test ! -f "$tmp/socket" && test "$(grep -c '^contents$' "$tmp/requests")" = 1 || exit 1 ;;
-    socket|retry|setup) test "$status" = 0 && test -f "$tmp/socket" || exit 1 ;;
+    delayed)
+      test "$status" = 0
+      test ! -f "$tmp/socket"
+      test "$(grep -c '^contents$' "$tmp/requests")" = 2
+      test "$(grep -c '^ready$' "$tmp/requests")" = 1 ;;
+    socket) test "$status" = 0 && test -f "$tmp/socket" && test "$(grep -c '^ready$' "$tmp/requests")" = 1 || exit 1 ;;
+    retry|setup) test "$status" = 0 && test -f "$tmp/socket" || exit 1 ;;
     unchanged) test "$status" != 0 && test ! -f "$tmp/socket" && ! grep -q '^startup$' "$tmp/requests" || exit 1 ;;
-    *) test "$status" != 0 && test -f "$tmp/socket" && test "$(grep -c '^contents$' "$tmp/requests")" = 30 || exit 1 ;;
+    *)
+      test "$status" != 0
+      test -f "$tmp/socket"
+      test "$(grep -c '^ready$' "$tmp/requests")" = 30
+      test "$(grep -c '^contents$' "$tmp/requests")" = 31 ;;
   esac
   echo "PASS $scenario"
 done

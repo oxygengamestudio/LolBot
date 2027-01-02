@@ -268,7 +268,7 @@ jobs:
           }
 
           check_readiness_receipt() {
-            local command_body command_status now_ms
+            local command_body command_status
             command_body="$(mktemp)" || return 1
             if ! command_status="$(curl --silent --show-error \
               --request POST \
@@ -290,11 +290,24 @@ jobs:
               return 1
             fi
 
+            if read_readiness_receipt 10; then return 0; fi
+            # The command can be acknowledged before the bot replaces its receipt.
+            # Re-read a missing or stale file once without resending the command.
+            if [ "$attempt" = 1 ] && [[ "$receipt_status" =~ ^(200|404)$ ]]; then
+              sleep 0.5
+              if read_readiness_receipt 3; then return 0; fi
+            fi
+            echo "Exact readiness receipt not available yet (attempt ${attempt}/30); retrying."
+            return 1
+          }
+
+          read_readiness_receipt() {
+            local now_ms
             receipt_body="$(mktemp)" || return 1
             if ! receipt_status="$(curl --silent --show-error \
               --get \
               --connect-timeout 5 \
-              --max-time 10 \
+              --max-time "$1" \
               "${api_base}/servers/${server_identifier}/files/contents" \
               --header "Authorization: Bearer ${PTERO_CLIENT_API_KEY}" \
               --header "Accept: Application/vnd.pterodactyl.v1+json" \
@@ -321,7 +334,6 @@ jobs:
               return 0
             fi
 
-            echo "Exact readiness receipt not available yet (attempt ${attempt}/30); retrying."
             return 1
           }
 
