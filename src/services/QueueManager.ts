@@ -445,7 +445,7 @@ class QueueManager extends EventEmitter {
             queue.playback === 'paused' &&
             queue.pauseReason === 'empty_channel'
         ) {
-            const resumed = await this.resume(guildId);
+            const resumed = await this.resumePlayback(guildId, voiceChannel);
             if (resumed) {
                 log.info('Membre revenu, reprise automatique');
             }
@@ -773,7 +773,7 @@ class QueueManager extends EventEmitter {
         queue: GuildQueue,
         resumeOffset: number,
         recovery: PlaybackRecoveryContext = this.captureRecoveryContext(queue),
-        resumePaused = false
+        resume?: { automaticChannel?: GuildQueue['voiceChannel'] }
     ): Promise<boolean> {
         const { guildId } = queue;
         const expectedTrack = recovery.track;
@@ -781,7 +781,14 @@ class QueueManager extends EventEmitter {
 
         const settings = await guildSettingsManager.getSettings(guildId);
         const offset = Math.max(0, resumeOffset);
-        while (this.isRecoveryCurrent(queue, recovery)) {
+        // Une reprise automatique peut attendre le verrou ou la préparation du nouveau flux.
+        const channel = resume?.automaticChannel;
+        const stillWanted = () => !channel || (
+            queue.voiceChannel === channel && queue.pauseReason === 'empty_channel' &&
+            settings.stayConnectedAlways && settings.pauseOnEmptyChannelWhenAlwaysConnected &&
+            channel.members.some(member => !member.user.bot)
+        );
+        while (this.isRecoveryCurrent(queue, recovery) && stillWanted()) {
             const volume = queue.volume;
             const resource = await audioWrapper.createResource(
                 guildId, expectedTrack, offset, settings.sponsorBlockEnabled, volume,
@@ -793,8 +800,12 @@ class QueueManager extends EventEmitter {
                 continue;
             }
 
+            if (!stillWanted()) {
+                audioWrapper.teardownResource(resource);
+                return false;
+            }
             // La pause a pu changer pendant la résolution. Un seek ne doit pas la lever.
-            const pauseReason = !resumePaused && queue.playback === 'paused' ? queue.pauseReason ?? 'user' : null;
+            const pauseReason = !resume && queue.playback === 'paused' ? queue.pauseReason ?? 'user' : null;
             resource.volume?.setVolume(volume / 100);
             queue.startedAt = Date.now() - offset * 1000;
             queue.pausedAt = null;
@@ -813,6 +824,11 @@ class QueueManager extends EventEmitter {
             }
             this.runtime(guildId).lastTrackEnd = null;
             this.setPlayback(queue, 'playing');
+            // Le player peut aussi rester en buffering après le dernier contrôle du salon.
+            if (channel && !queue.voiceChannel.members.some(member => !member.user.bot)) {
+                if (this.pause(guildId)) queue.pauseReason = 'empty_channel';
+                return false;
+            }
             if (pauseReason && this.pause(guildId)) queue.pauseReason = pauseReason;
             return true;
         }
@@ -1559,7 +1575,11 @@ class QueueManager extends EventEmitter {
     /**
      * Reprend la lecture
      */
-    async resume(guildId: string): Promise<boolean> {
+    resume(guildId: string): Promise<boolean> {
+        return this.resumePlayback(guildId);
+    }
+
+    private async resumePlayback(guildId: string, automaticChannel?: GuildQueue['voiceChannel']): Promise<boolean> {
         log.debug(`resume() appele pour guild: ${guildId}`);
         const queue = this.queues.get(guildId);
         if (!queue || !queue.player || queue.playback !== 'paused') {
@@ -1573,7 +1593,9 @@ class QueueManager extends EventEmitter {
             const recovery = this.captureRecoveryContext(queue);
             return this.runWithTransitionLock(guildId, async () => {
                 if (!this.isRecoveryCurrent(queue, recovery) || queue.playback !== 'paused') return false;
-                const resumed = await this.resumeCurrentTrack(queue, this.getCurrentTime(guildId), recovery, true);
+                const resumed = await this.resumeCurrentTrack(queue, this.getCurrentTime(guildId), recovery, {
+                    automaticChannel,
+                });
                 if (!resumed && this.isRecoveryCurrent(queue, recovery) && !this.runtime(guildId).activeResource) {
                     this.handleTrackEnd(queue);
                 }
