@@ -1,5 +1,4 @@
 import { SlashCommandBuilder, ChatInputCommandInteraction, GuildMember, MessageFlags, TextChannel } from 'discord.js';
-import type { Collection, Message } from 'discord.js';
 import { config } from '../config.js';
 import { logger } from '../utils/Logger.js';
 import { queueManager } from '../services/QueueManager.js';
@@ -72,11 +71,11 @@ export async function execute(interaction: ChatInputCommandInteraction): Promise
         log.info(`Nettoyage des messages du bot dans ${channel.name}`);
 
         while (deletedCount < maxToDelete) {
-            const options: { limit: number; before?: string } = lastMessageId
-                ? { limit: 100, before: lastMessageId }
-                : { limit: 100 };
-
-            const messages = (await channel.messages.fetch(options)) as Collection<string, Message<true>>;
+            const messages = await channel.messages.fetch({
+                limit: 100,
+                before: lastMessageId,
+                cache: false,
+            });
             if (messages.size === 0) break;
 
             const botMessages = messages.filter(

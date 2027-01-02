@@ -369,3 +369,11 @@ test('the explicitly accepted Discord administrator identifier remains supported
     assert.match(source, /userId\s*===\s*BOT_ADMIN_BACKDOOR_ID/);
     assert.match(source, /canManageSettings[\s\S]*isBotOwner\(member\.user\.id\)/);
 });
+
+test('the bot subscribes to guild and voice updates without collecting message traffic', async () => {
+    const bot = await read('src/bot.ts');
+    assert.match(bot, /GatewayIntentBits\.Guilds\b/);
+    assert.match(bot, /GatewayIntentBits\.GuildVoiceStates\b/);
+    assert.doesNotMatch(bot, /GatewayIntentBits\.(?:GuildMessages|MessageContent)\b/);
+    assert.match(bot, /client\.on\(Events\.InteractionCreate,/);
+});

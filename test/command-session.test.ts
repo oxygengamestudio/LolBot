@@ -306,3 +306,35 @@ test('/resume cannot wake a replacement track during a delayed acknowledgement',
     await finish();
     assert.equal(resume.mock.callCount(), 0);
 });
+
+test('/clear pages through history without caching or deleting the active player or other users', async t => {
+    const { Collection } = await import('discord.js');
+    const { execute: clear } = await import('../src/commands/clear.js');
+    const { interaction, member, create, edit } = fixture(t);
+    member.permissions.has = () => true;
+    const queue = create();
+    queue.playback = 'playing';
+    queue.nowPlayingMessage = { id: 'player', channel: interaction.channel } as GuildQueue['nowPlayingMessage'];
+    const deleted: string[] = [];
+    const message = (id: string, author = 'other') => ({
+        id, author: { id: author }, delete: async () => { deleted.push(id); },
+    });
+    const first = new Collection(Array.from({ length: 99 }, (_, i) => [String(i), message(String(i))] as const));
+    first.set('player', message('player', 'bot'));
+    const second = new Collection([['mine', message('mine', 'bot')], ['theirs', message('theirs')]]);
+    const pages = [first, second];
+    const fetch = t.mock.fn(async (_options: unknown) => pages.shift()!);
+    Object.assign(interaction.channel!, { messages: { fetch } });
+    Object.assign(interaction, { client: { user: { id: 'bot' } }, options: { getString: () => 'all' } });
+
+    const cleaning = clear(interaction);
+    await new Promise<void>(resolve => setImmediate(resolve));
+    mock.timers.tick(100);
+    await cleaning;
+    assert.deepEqual(fetch.mock.calls.map(call => call.arguments[0]), [
+        { limit: 100, before: undefined, cache: false },
+        { limit: 100, before: 'player', cache: false },
+    ]);
+    assert.deepEqual(deleted, ['mine']);
+    assert.match(edit.mock.calls[0].arguments[0].content, /1/);
+});
