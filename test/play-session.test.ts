@@ -129,28 +129,28 @@ const playlistUrl = 'https://www.youtube.com/playlist?list=' + playlist.id;
 
 for (const length of [2_000, 2_001]) {
     test(`/play acknowledges a search rendering to ${length} UTF-16 units before lookup`, async t => {
-        const padding = 'x'.repeat(length - translate('fr', 'play.searching', { query: '@\u200b🎧' }).length);
-        const query = `  @🎧${padding}  `;
-        const content = translate('fr', 'play.searching', { query: `@\u200b🎧${padding}` });
+        const prefix = length === 2_000 ? '🎧' : 'a';
+        const padding = 'x'.repeat(length - translate('fr', 'play.searching', { query: `@\u200b${prefix}` }).length);
+        const query = `  @${prefix}${padding}  `;
+        const content = translate('fr', 'play.searching', { query: `@\u200b${prefix}${padding}` });
         const { command, replies } = request('A', query);
         const reply = t.mock.method(command, 'reply');
         const defer = t.mock.method(command, 'deferReply');
         const edit = t.mock.method(command, 'editReply');
-        const classify = t.mock.method(youtube, 'isYouTubeUrl');
         const lookup = delayed([]);
         const search = t.mock.method(youtube, 'searchWithRanking', lookup.lookup);
         const finish = await lookup.start(command);
         const direct = length === 2_000;
         const flags = MessageFlags.Ephemeral;
         const status = { content, allowedMentions: { parse: [] } };
-        assert.equal(classify.mock.callCount(), 1);
+        assert.equal(content.length, length);
         assert.deepEqual(reply.mock.calls.map(c => c.arguments[0]), direct ? [{ ...status, flags }] : []);
         assert.deepEqual(defer.mock.calls.map(c => c.arguments[0]), direct ? [] : [{ flags }]);
-        assert.deepEqual(edit.mock.calls.map(c => c.arguments[0]), direct ? [] : [status]);
+        assert.equal(edit.mock.callCount(), 0, 'un statut trop long ne tient pas non plus dans une édition');
         assert.deepEqual(search.mock.calls[0].arguments, [query, config.audio.searchResults, { scopeKey: 'A' }]);
         await finish();
-        assert.equal(edit.mock.callCount(), direct ? 1 : 2);
-        assert.deepEqual(replies, [content, translate('fr', 'play.noResults')]);
+        assert.equal(edit.mock.callCount(), 1);
+        assert.deepEqual(replies, [...(direct ? [content] : []), translate('fr', 'play.noResults')]);
     });
 }
 

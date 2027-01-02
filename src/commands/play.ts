@@ -229,7 +229,7 @@ async function play(interaction: ChatInputCommandInteraction, member: GuildMembe
                 break;
             case 'search':
                 log.debug('Detecte comme recherche YouTube (auto)');
-                if (searching && !replyWithSearch) await interaction.editReply(searching);
+                // An oversized status cannot be sent by edit either. Keep the deferred response until the result.
                 await handleSearchAuto(request, query);
                 break;
         }
