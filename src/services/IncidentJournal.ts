@@ -8,6 +8,7 @@ const REASONS = ['resource_failed', 'voice_join_failed', 'start_timeout', 'strea
     'player_unavailable', 'unexpected', 'no_result', 'disconnected'] as const;
 const UUID_V4 = /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
 const MAX_PENDING = 256;
+const SEGMENT_STAT_CONCURRENCY = 2; // Leave room for other I/O in libuv's default pool.
 const SEGMENT_BYTES = 1024 * 1024;
 const MAX_BYTES = 20 * 1024 * 1024;
 const HOUR = 60 * 60 * 1000;
@@ -86,14 +87,21 @@ export class IncidentJournal {
     private async persist(batch: Entry[]): Promise<number | undefined> {
         await mkdir(this.directory, { recursive: true, mode: 0o700 });
         const files = [];
-        let total = 0;
         for (const file of await readdir(this.directory, { withFileTypes: true })) {
             const match = /^(\d{1,13})-(\d{1,6})\.jsonl$/.exec(file.name);
             if (!file.isFile() || !match) continue;
-            const path = join(this.directory, file.name);
-            const { size } = await stat(path);
-            files.push({ path, size, at: Number(match[1]), part: Number(match[2]) });
-            total += size;
+            files.push({ path: join(this.directory, file.name), size: 0, at: Number(match[1]), part: Number(match[2]) });
+        }
+        let total = 0;
+        for (let offset = 0; offset < files.length; offset += SEGMENT_STAT_CONCURRENCY) {
+            const group = files.slice(offset, offset + SEGMENT_STAT_CONCURRENCY);
+            // Drain the group even on failure before the writer can start another scan.
+            const sizes = await Promise.allSettled(group.map(file => stat(file.path)));
+            for (const [index, result] of sizes.entries()) {
+                if (result.status === 'rejected') throw result.reason;
+                group[index].size = result.value.size;
+                total += result.value.size;
+            }
         }
         files.sort((a, b) => a.at - b.at || a.part - b.part);
 

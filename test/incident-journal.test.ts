@@ -1,9 +1,11 @@
 import assert from 'node:assert/strict';
 import { randomUUID } from 'node:crypto';
-import { mkdir, mkdtemp, readFile, readdir, rm, stat, truncate, writeFile } from 'node:fs/promises';
+import fs, { mkdir, mkdtemp, readFile, readdir, rm, stat, truncate, writeFile } from 'node:fs/promises';
+import { syncBuiltinESMExports } from 'node:module';
 import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { join, sep } from 'node:path';
 import { after, test, type TestContext } from 'node:test';
+import { setImmediate } from 'node:timers/promises';
 
 const MiB = 1024 * 1024;
 const WEEK = 7 * 24 * 60 * 60 * 1000;
@@ -147,6 +149,59 @@ test('a synchronous burst is bounded and concurrent flushes wait for the same wr
     assert.equal(saved.length, 257);
     assert.equal(saved.at(-1).outcome, 'cancelled');
     assert.equal(journal.droppedCount, 10_000 - 256);
+});
+
+test('a failed stat drains the current group before a concurrent flush can rescan', async t => {
+    t.mock.method(Date, 'now', () => NOW);
+    const dir = join(root, 'stat-failure');
+    await mkdir(dir);
+    const expired = `${NOW - WEEK}-0.jsonl`;
+    const seeded = [expired, ...[1, 2, 3].map(offset => `${NOW - offset}-0.jsonl`)].sort();
+    for (const name of seeded) await writeFile(join(dir, name), '');
+
+    const started = Promise.withResolvers<void>();
+    const release = Promise.withResolvers<void>();
+    const actualStat = stat;
+    let calls = 0;
+    const mocked = t.mock.method(fs, 'stat', async (path: Parameters<typeof stat>[0]) => {
+        if (typeof path === 'string' && path.startsWith(dir + sep)) {
+            calls++;
+            if (calls === 1) {
+                started.resolve();
+                throw Object.assign(new Error('metadata unavailable'), { code: 'EIO' });
+            }
+            if (calls === 2) await release.promise;
+        }
+        return actualStat(path);
+    });
+    syncBuiltinESMExports();
+    t.after(() => {
+        mocked.mock.restore();
+        syncBuiltinESMExports();
+    });
+
+    const journal = new IncidentJournal(dir);
+    journal.record(randomUUID(), 'search', 'failed', 'no_result');
+    const writing = journal.flush();
+    const id = randomUUID();
+    try {
+        await started.promise;
+        await setImmediate();
+        assert.equal(calls, 2);
+        assert.equal(journal.droppedCount, 0);
+        journal.record(id, 'reconnect', 'recovered', 'disconnected');
+        assert.equal(journal.flush(), writing);
+        assert.deepEqual((await readdir(dir)).sort(), seeded);
+        assert.equal(calls, 2);
+    } finally {
+        release.resolve();
+        await writing;
+    }
+
+    assert.equal(calls, 2 + seeded.length);
+    assert.equal(journal.droppedCount, 1);
+    assert.ok(!(await readdir(dir)).includes(expired));
+    assert.deepEqual((await events(dir)).map(e => e.operationId), [id]);
 });
 
 test('shutdown flush saves arrivals during a failed write and counts only the failed batch', async t => {
