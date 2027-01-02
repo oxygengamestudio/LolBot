@@ -1,6 +1,6 @@
 import { spawn } from 'child_process';
 import type { ChildProcess } from 'child_process';
-import { createWriteStream, existsSync } from 'fs';
+import { createWriteStream, existsSync, type Dirent } from 'fs';
 import { mkdir, stat, rename, unlink, readdir, readFile, writeFile } from 'fs/promises';
 import { basename, extname, join } from 'path';
 import { Transform } from 'stream';
@@ -125,43 +125,56 @@ export class MediaCacheManager {
 
     private async initialize(): Promise<void> {
         await mkdir(this.cacheDir, { recursive: true });
-        await this.cleanupStaleTempFiles();
-        await this.loadManifest();
+        const files = await readdir(this.cacheDir, { withFileTypes: true });
+        await this.cleanupStaleTempFiles(files);
+        await this.loadManifest(files);
+        // Keep a fresh scan for unindexed media that arrived during loading.
         await this.rebuildIndexFromDisk();
         this.enforceCapacityLimits(new Set());
         await this.persistManifestNow();
         log.info(`Cache audio indexé: ${this.entries.size} piste(s), ${Math.round(this.getCacheBytes() / 1024 / 1024)}MB`);
     }
 
-    private async cleanupStaleTempFiles(): Promise<void> {
-        const files = await readdir(this.cacheDir, { withFileTypes: true });
-        await Promise.all(files
-            .filter((file) => file.isFile() && file.name.endsWith('.tmp'))
-            .map((file) => unlink(join(this.cacheDir, file.name)).catch(() => undefined)));
+    private async cleanupStaleTempFiles(files: Dirent[]): Promise<void> {
+        const batchSize = 4;
+        const stale = files.filter(file => file.isFile() && file.name.endsWith('.tmp'));
+        for (let i = 0; i < stale.length; i += batchSize) {
+            const batch = stale.slice(i, i + batchSize);
+            // Best-effort cleanup must not prevent playback on an otherwise usable cache.
+            await Promise.all(batch.map(file => unlink(join(this.cacheDir, file.name)).catch(() => undefined)));
+        }
     }
 
-    private async loadManifest(): Promise<void> {
-        if (!existsSync(this.manifestPath)) {
-            return;
-        }
-
+    private async loadManifest(files: readonly Dirent[]): Promise<void> {
         try {
-            const parsed = JSON.parse(await readFile(this.manifestPath, 'utf8')) as Partial<CacheManifest>;
+            const data = await readFile(this.manifestPath, 'utf8').catch((error: NodeJS.ErrnoException) => {
+                if (error.code !== 'ENOENT') throw error;
+            });
+            if (data === undefined) return;
+            const parsed = JSON.parse(data) as Partial<CacheManifest>;
             if (parsed.version !== MANIFEST_VERSION || !Array.isArray(parsed.entries)) {
                 log.warn('Manifest cache incompatible, reconstruction depuis le disque');
                 return;
             }
 
+            if (!parsed.entries.length) return;
+            const listed = new Set(files.map(file => file.name));
             for (const item of parsed.entries) {
                 if (!item || typeof item.cacheKey !== 'string' || typeof item.file !== 'string') {
                     continue;
                 }
                 const safeFile = basename(item.file);
                 const path = join(this.cacheDir, safeFile);
-                if (!existsSync(path)) {
-                    continue;
+                // A missing name can still resolve after a concurrent addition or on
+                // a case-insensitive volume. Avoid rejected stats for stale names.
+                if (!listed.has(safeFile) && !existsSync(path)) continue;
+                let info;
+                try {
+                    info = await stat(path);
+                } catch (error) {
+                    if (!existsSync(path)) continue;
+                    throw error; // Present again or an I/O failure: rebuild from disk.
                 }
-                const info = await stat(path);
                 if (!info.isFile() || info.size <= 0) {
                     continue;
                 }

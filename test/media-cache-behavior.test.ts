@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict';
 import { after, before, test, type TestContext } from 'node:test';
+import fsSync from 'node:fs';
 import fs, { mkdir, readdir, readFile, rm, writeFile } from 'node:fs/promises';
 import { syncBuiltinESMExports } from 'node:module';
 import { join } from 'node:path';
@@ -122,6 +123,129 @@ test('stale bounded download and manifest temp files are removed on restart', as
 
     await assert.rejects(readFile(mediaTemp));
     await assert.rejects(readFile(manifestTemp));
+});
+
+test('startup cleans temporary files in small batches even when one unlink fails', async t => {
+    const root = join(testDataDir, 'cleanup-batches');
+    const audio = join(root, 'audio');
+    await writeManifest(root, [{ id: 'keep', size: 12, lastUsedAt: Date.now() }]);
+    for (let n = 0; n < 13; n++) await writeFile(join(audio, n + '.tmp'), 'a');
+    const remove = fs.unlink;
+    let active = 0;
+    let peak = 0;
+    const unlinks = t.mock.method(fs, 'unlink', async (path: string) => {
+        if (!path.startsWith(audio)) return remove(path);
+        active++;
+        peak = Math.max(peak, active);
+        try {
+            await setImmediate();
+            if (path === join(audio, '0.tmp')) throw new Error('inaccessible');
+            return await remove(path);
+        } finally {
+            active--;
+        }
+    });
+    syncBuiltinESMExports();
+    try {
+        const cache = await managerFor(root);
+        assert.equal(cache.getCacheSize(), 1);
+        assert.equal(peak, 4);
+        assert.equal(active, 0);
+    } finally {
+        unlinks.mock.restore();
+        syncBuiltinESMExports();
+    }
+    assert.deepEqual((await readdir(audio)).filter(file => file.endsWith('.tmp')), ['0.tmp']);
+});
+
+test('missing files preserve later manifest metadata and allow unindexed and legacy media on restart', async () => {
+    const root = join(testDataDir, 'missing-at-start');
+    const audio = join(root, 'audio');
+    const time = Date.now() - 12_345;
+    await writeManifest(root, [
+        { id: 'gone', size: 12, lastUsedAt: time },
+        { id: 'keep', size: 16, lastUsedAt: time },
+        { id: 'empty', size: 0, lastUsedAt: time },
+    ]);
+    await rm(join(audio, fileName('youtube:gone')));
+    await writeFile(join(audio, fileName('youtube:stray')), 'abc');
+    await writeFile(join(audio, 'legacy.webm'), 'abc');
+    const cache = await managerFor(root);
+    assert.equal(cache.getCacheSize(), 3);
+    const manifest = JSON.parse(await readFile(join(audio, 'manifest.json'), 'utf8'));
+    assert.equal(manifest.entries.find((item: any) => item.sourceId === 'keep')?.lastUsedAt, time);
+    assert.equal(await cache.getTrackPath('gone'), null);
+    assert.equal(await cache.getTrackPath('empty'), null);
+    assert.equal(await cache.getTrackPath('stray'), join(audio, fileName('youtube:stray')));
+    assert.equal(await cache.getTrackPath('legacy'), join(audio, fileName('youtube:legacy', 'webm')));
+    await (cache as any).manifestWrite;
+});
+
+test('startup checks missing names separately and discovers media added after cleanup', async t => {
+    const root = join(testDataDir, 'startup-listing');
+    const audio = join(root, 'audio');
+    const time = Date.now() - 12_345;
+    await writeManifest(root, ['present', 'gone', 'appeared'].map(id => ({ id, size: 12, lastUsedAt: time })));
+    const path = (id: string) => join(audio, fileName('youtube:' + id));
+    await rm(path('gone'));
+    await rm(path('appeared'));
+    const read = fs.readFile;
+    const manifest = join(audio, 'manifest.json');
+    const readSpy = t.mock.method(fs, 'readFile', async (file: string) => {
+        if (file === manifest) {
+            await writeFile(path('appeared'), 'new media');
+            await writeFile(path('unindexed'), 'other');
+        }
+        return read(file, 'utf8');
+    });
+    const exists = t.mock.method(fsSync, 'existsSync');
+    const stats = t.mock.method(fs, 'stat');
+    syncBuiltinESMExports();
+    try {
+        const cache = await managerFor(root);
+        assert.equal(cache.getCacheSize(), 3);
+        assert.ok(!exists.mock.calls.some(call => call.arguments[0] === path('present')));
+        assert.ok(!stats.mock.calls.some(call => call.arguments[0] === path('gone')));
+        const index = JSON.parse(await read(manifest, 'utf8'));
+        assert.equal(index.entries.find((item: any) => item.sourceId === 'appeared')?.lastUsedAt, time);
+        assert.equal(index.entries.find((item: any) => item.sourceId === 'unindexed')?.size, 5);
+    } finally {
+        stats.mock.restore();
+        exists.mock.restore();
+        readSpy.mock.restore();
+        syncBuiltinESMExports();
+    }
+});
+
+test('a file recreated during stat triggers reconstruction from that entry onward', async t => {
+    const root = join(testDataDir, 'recreated');
+    const audio = join(root, 'audio');
+    const time = Date.now() - 60_000;
+    await writeManifest(root, ['first', 'replaced', 'last'].map(id => ({ id, size: 12, lastUsedAt: time })));
+    const replaced = join(audio, fileName('youtube:replaced'));
+    const stat = fs.stat;
+    let failed = false;
+    const spy = t.mock.method(fs, 'stat', async (file: string) => {
+        if (file !== replaced || failed) return stat(file);
+        failed = true;
+        await rm(file);
+        await writeFile(file, 'replaced');
+        throw Object.assign(new Error('removed and recreated'), { code: 'ENOENT' });
+    });
+    syncBuiltinESMExports();
+    try {
+        const cache = await managerFor(root);
+        assert.equal(cache.getCacheSize(), 3);
+        assert.ok(failed);
+        const index = JSON.parse(await readFile(join(audio, 'manifest.json'), 'utf8'));
+        const byId = (id: string) => index.entries.find((item: any) => item.sourceId === id);
+        assert.equal(byId('first').lastUsedAt, time);
+        assert.equal(byId('replaced').size, 8);
+        assert.equal(byId('last').lastUsedAt, (await stat(join(audio, fileName('youtube:last')))).mtimeMs);
+    } finally {
+        spy.mock.restore();
+        syncBuiltinESMExports();
+    }
 });
 
 test('expired entries are rejected by the TTL even when present on disk', async () => {
