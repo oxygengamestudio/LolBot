@@ -1955,6 +1955,74 @@ test('resuming a paused passthrough track after mute never unpauses the original
     assert.equal(manager.runtime(queue.guildId).activeResource, muted);
 });
 
+for (const stage of ['queued', 'preparing', 'confirming', 'moved', 'user pause'] as const) {
+    test('automatic Opus resume rechecks the audience when interrupted: ' + stage, async t => {
+        const { Client, Guild, GuildMember, VoiceState, VoiceChannel, StageChannel, ChannelType } = await import('discord.js');
+        const client = new Client({ intents: [] });
+        t.after(() => client.destroy());
+        const guild = Reflect.construct(Guild, [client, { id: '100000000000000011', unavailable: true }]) as import('discord.js').Guild;
+        const id = '100000000000000012';
+        const isStage = stage === 'preparing' || stage === 'moved';
+        const channel = Reflect.construct(isStage ? StageChannel : VoiceChannel, [guild, {
+            id, name: 'voice', type: isStage ? ChannelType.GuildStageVoice : ChannelType.GuildVoice,
+        }, client]);
+        const listener = '100000000000000013';
+        for (const user of [{ id: listener, bot: false }, { id: '100000000000000014', bot: true }]) {
+            guild.members.cache.set(user.id, Reflect.construct(GuildMember, [client, { user }, guild]));
+            guild.voiceStates.cache.set(user.id, Reflect.construct(VoiceState, [guild, { user_id: user.id, channel_id: id }]));
+        }
+        const manager = modules.queueModule.queueManager as any;
+        const player = new FakeAudioPlayer(true);
+        const queue = createQueue(guild.id, player);
+        t.after(() => manager.deleteQueue(guild.id, true));
+        const pausedAt = Date.now();
+        Object.assign(queue, { voiceChannel: channel, currentTrack: track('opus'), playback: 'paused',
+            pauseReason: 'empty_channel', volume: 50, pausedAt, startedAt: pausedAt - 7000 });
+        const original = { ...resource('opus'), volume: undefined };
+        const replacement = resource('opus');
+        replacement.metadata.startSeconds = 7;
+        manager.runtime(guild.id).activeResource = original;
+        player.state = { status: 'paused', resource: original };
+
+        const settings = await modules.guildSettingsManager.getSettings(guild.id);
+        const options = { ...settings, stayConnectedAlways: true, pauseOnEmptyChannelWhenAlwaysConnected: true };
+        let reads = 0;
+        t.mock.method(modules.guildSettingsManager, 'getSettings', async () => {
+            if (++reads === 2 && stage === 'queued') guild.voiceStates.cache.delete(listener);
+            return options;
+        });
+        const play = t.mock.method(player, 'play');
+        const release = t.mock.method(modules.audioWrapper, 'teardownResource', () => {});
+        const prepare = t.mock.method(modules.audioWrapper, 'createResource', async () => {
+            if (stage === 'preparing') {
+                guild.members.cache.delete(listener);
+                await manager.evaluateVoiceChannel(guild.id);
+            }
+            if (stage === 'moved') queue.voiceChannel = { ...channel, id: 'other' };
+            if (stage === 'user pause') queue.pauseReason = 'user';
+            return replacement;
+        });
+        if (stage === 'confirming') player.once('buffering', () => guild.voiceStates.cache.delete(listener));
+        await manager.evaluateVoiceChannel(guild.id);
+        assert.equal(prepare.mock.callCount(), stage === 'queued' ? 0 : 1);
+        assert.equal(play.mock.callCount(), stage === 'confirming' ? 1 : 0);
+        assert.equal(queue.playback, 'paused');
+        assert.equal(queue.pauseReason, stage === 'user pause' ? 'user' : 'empty_channel');
+        const active = stage === 'confirming' ? replacement : original;
+        assert.equal(manager.runtime(guild.id).activeResource, active);
+        assert.deepEqual(release.mock.calls.map(call => call.arguments[0]),
+            stage === 'queued' ? [] : [stage === 'confirming' ? original : replacement]);
+        if (stage === 'preparing') {
+            assert.equal(manager.getCurrentTime(guild.id), 7);
+            guild.members.cache.set(listener, Reflect.construct(GuildMember, [client, { user: { id: listener, bot: false } }, guild]));
+            prepare.mock.mockImplementation(async () => resource('opus'));
+            await manager.evaluateVoiceChannel(guild.id);
+            assert.equal(queue.playback, 'playing');
+            assert.equal(play.mock.callCount(), 1);
+        }
+    });
+}
+
 test('two deferred relative seeks start from the last confirmed position and clamp at the end', async t => {
     const manager = modules.queueModule.queueManager as any;
     const queue = createQueue('guild-delta-seek', new FakeAudioPlayer(true));
