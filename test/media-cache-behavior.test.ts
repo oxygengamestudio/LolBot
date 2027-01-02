@@ -176,6 +176,27 @@ test('an actively leased cache file is never credited as evicted capacity', asyn
     assert.equal(manager.getCacheSize(), 0);
 });
 
+test('cache transcoding limits the audio filter pool and packet copy stays unfiltered', async () => {
+    const manager = await managerFor(join(testDataDir, 'filter-threads'));
+    const commands: string[][] = [];
+    (manager as any).resolveStream = async (item: Track) => ({
+        url: 'local', codec: item.id, container: item.id === 'opus' ? 'ogg' : null,
+    });
+    (manager as any).runProcessToFile = async (_command: string, args: string[], path: string) => {
+        commands.push(args);
+        await writeFile(path, 'cached');
+        return { success: true };
+    };
+    assert.ok(await manager.ensureCached(track('aac')));
+    assert.ok(await manager.ensureCached(track('opus')));
+    assert.equal(commands.length, 2);
+    const [transcode, copy] = commands;
+    assert.ok(transcode.includes('libopus'));
+    assert.equal(transcode[transcode.indexOf('-filter_threads') + 1], '1');
+    assert.ok(copy.includes('copy'));
+    assert.ok(!copy.includes('-filter_threads'));
+});
+
 test('concurrent requests for one source share a single download', async () => {
     const root = join(testDataDir, 'single-flight');
     const manager = await managerFor(root);

@@ -15,6 +15,10 @@ const log = logger.createModuleLogger('MediaProcess');
 
 export const PROCESS_KILL_GRACE_MS = 2_000;
 
+// Sans cette limite, chaque conversion audio peut créer un pool de filtres
+// dimensionné pour tous les CPU visibles, même pour une simple sortie stéréo.
+export const FFMPEG_AUDIO_FILTER_ARGS = ['-filter_threads', '1'] as const;
+
 /** Seules ces variables atteignent un processus enfant : jamais le token Discord ni les clés d'API. */
 const SAFE_CHILD_ENV_KEYS = [
     'APPDATA',
