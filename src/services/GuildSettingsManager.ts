@@ -134,6 +134,10 @@ export class GuildSettingsManager {
         };
     }
 
+    hasCachedSettings(guildId: string): boolean {
+        return this.cache.has(guildId);
+    }
+
     /** Undefined while loading. Queue events must not assume the default in that case. */
     getCachedQueueRecoveryEnabled(guildId: string): boolean | undefined {
         return this.cache.get(guildId)?.queueRecoveryEnabled;
