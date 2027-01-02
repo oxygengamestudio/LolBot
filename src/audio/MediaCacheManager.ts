@@ -468,10 +468,12 @@ export class MediaCacheManager {
      * Conserve le cache entre les sessions. Les identifiants actifs sont protégés
      * pendant l'éviction TTL/LRU, mais les autres pistes ne sont plus supprimées
      * simplement parce qu'elles ont quitté une queue.
+     * La collecte des identifiants est différée jusqu'à la première éviction possible.
      */
-    clearUnused(keepTrackIds: Set<string>): void {
-        const protectedKeys = new Set(Array.from(keepTrackIds, (id) => this.normalizeIdentity(id).cacheKey));
-        this.enforceCapacityLimits(protectedKeys);
+    clearUnused(getKeepTrackIds: () => Set<string>): void {
+        this.enforceCapacityLimits(() =>
+            new Set(Array.from(getKeepTrackIds(), (id) => this.normalizeIdentity(id).cacheKey))
+        );
     }
 
     clearAll(): void {
@@ -884,15 +886,17 @@ export class MediaCacheManager {
         return true;
     }
 
-    private enforceCapacityLimits(protectedKeys: Set<string>): void {
+    private enforceCapacityLimits(protectedKeys: Set<string> | (() => Set<string>)): void {
         const now = Date.now();
         for (const [key, entry] of this.entries) {
-            if (!protectedKeys.has(key) && now - entry.lastUsedAt > this.maxAgeMs) {
-                this.removeEntry(key);
+            if (now - entry.lastUsedAt > this.maxAgeMs) {
+                if (typeof protectedKeys === 'function') protectedKeys = protectedKeys();
+                if (!protectedKeys.has(key)) this.removeEntry(key);
             }
         }
         let total = this.getCacheBytes();
         if (total <= this.maxBytes) return;
+        if (typeof protectedKeys === 'function') protectedKeys = protectedKeys();
         const candidates = Array.from(this.entries.values())
             .filter((entry) => !protectedKeys.has(entry.cacheKey))
             .sort((a, b) => a.lastUsedAt - b.lastUsedAt);
