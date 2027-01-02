@@ -47,6 +47,27 @@ async function waitFor(predicate: () => boolean, timeoutMs = 1_000): Promise<voi
     }
 }
 
+test('ranking preserves accents, repeated words, channel matches, version penalties and ties', async () => {
+    const service = new YouTubeService();
+    const results = [
+        ['Étoiles — été', 'Clip officiel'], ['Étoiles été', ''], ['Étoiles été', ''],
+        ['Etoile', 'Été'], ['Étoiles été live', ''], ['Étoiles été cover', ''],
+        ['ÉtoilesÉté', ''], ['Jours', 'Inconnu'], ['ÉTÉ étoile', ''], ['ÉTÉ ÉTÉ', ''],
+        ['Etoiles', 'Été officiel'], ['', ''],
+    ].map(([title, channelTitle], i) => ({ id: String(i), title, channelTitle, duration: '3:01', thumbnail: '' }));
+    service.searchIndependent = async () => results;
+    const scores = async (query: string, limit = 20) =>
+        (await service.searchWithRanking(query, limit)).map((r: { id: string; score: number }) => [Number(r.id), r.score]);
+
+    assert.deepEqual(await scores('étoiles été'), [
+        [0, 2106], [1, 2106], [2, 2106], [4, 1336], [5, 1166], [8, 316], [10, 22],
+    ]);
+    assert.deepEqual(await scores('été été', 3), [[9, 2106], [0, 316], [1, 316]]);
+    assert.deepEqual(await scores('étoiles été live', 2), [[4, 2106], [0, 906]]);
+    assert.deepEqual(await scores('etoilesete', 2), [[6, 1698], [0, 970]]);
+    assert.ok(results.every(result => !('score' in result)), 'cached raw results must remain reusable');
+});
+
 test('metadata cache misses share the global limit and keep one active operation per guild', async () => {
     const service = new YouTubeService();
     let releaseFetches!: () => void;
