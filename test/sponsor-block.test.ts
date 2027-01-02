@@ -19,11 +19,13 @@ test('eight abandoned videos release their HTTP requests and leave capacity for 
         const request = Object.assign(new EventEmitter(), {
             setTimeout: (ms: number) => assert.equal(ms, 10_000),
             end: () => active.add(request),
-            destroy: (error: Error) => {
-                assert.equal(error.name, 'AbortError');
+            destroy: (error?: Error) => {
                 assert.ok(active.delete(request));
                 aborted++;
-                request.emit('error', error);
+                if (error) {
+                    assert.equal(error.name, 'AbortError');
+                    request.emit('error', error);
+                }
             },
         });
         replies.push(() => {
@@ -37,9 +39,14 @@ test('eight abandoned videos release their HTTP requests and leave capacity for 
 
     for (let i = 0; i < 8; i++) {
         const session = new AbortController();
-        const wait = service.getSegments('skipped000' + i, true, { signal: session.signal });
+        const key = 'skipped000' + i;
+        const wait = service.getSegments(key, true, { signal: session.signal });
+        const transport = service['pending'].get(key)!.controller.signal;
+        assert.equal(transport.aborted, false);
         session.abort();
         await tick();
+        assert.equal(transport.aborted, true);
+        assert.equal(transport.reason.name, 'AbortError');
         assert.equal(active.size, 0);
         assert.deepEqual(await wait, []);
         assert.equal(getEventListeners(session.signal, 'abort').length, 0);
