@@ -207,12 +207,11 @@ try {
 // Purger les anciens incidents seulement après acquisition du verrou de cette instance.
 void incidentJournal.flush();
 
-// Créer le client Discord avec tous les intents nécessaires
+// Les commandes et boutons arrivent via InteractionCreate. /clear lit son historique via REST.
 const client = new Client({
     intents: [
         GatewayIntentBits.Guilds,
         GatewayIntentBits.GuildVoiceStates,
-        GatewayIntentBits.GuildMessages,
     ],
 });
 let initialDiscordReadyObserved = false;
