@@ -125,7 +125,9 @@ The egg intentionally exposes only runtime-safe variables. `YTDLP_EXTRA_ARGS` st
 
 ## Stress Test (Single Instance, Multi Guild)
 
-Use this to estimate how many concurrent guild voice sessions one bot process can sustain.
+Use a dedicated bot and test channels to estimate concurrent voice sessions. Each run starts with empty temporary settings and media cache, volume 100 and no crossfade. Only reports are kept after normal shutdown. The bot's existing local yt-dlp path is still available.
+
+The duration starts after channel and track preparation. Only targets reachable at the configured ramp step are prepared. The final wait uses the remaining budget. A slow activation already in progress can finish after the deadline. The summary records the observed ramp duration. Active targets count guilds that started playback and still have a queue. A failed start or refill without a replacement stops that target. CPU and memory figures cover the Node process only.
 
 1. Copy `scripts/stress-single-instance.example.env` and fill values.
 2. Export env vars in your shell.

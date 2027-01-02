@@ -1,11 +1,11 @@
-import { appendFileSync, existsSync, mkdirSync, writeFileSync } from 'fs';
+import { appendFileSync, existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'fs';
+import { tmpdir } from 'node:os';
 import { join } from 'path';
 import { monitorEventLoopDelay } from 'perf_hooks';
 import { Client, GatewayIntentBits } from 'discord.js';
 import { config } from '../src/config.ts';
-import { queueManager } from '../src/services/QueueManager.ts';
-import { youtubeService } from '../src/services/YouTubeService.ts';
-import { guildSettingsManager } from '../src/services/GuildSettingsManager.ts';
+import { resolveYtdlpPath } from '../src/utils/mediaProcess.ts';
+import { reachableTargets, runRamp } from './stress-ramp.ts';
 
 const DEFAULT_DURATION_SECONDS = 600;
 const DEFAULT_RAMP_STEP_SECONDS = 45;
@@ -62,10 +62,6 @@ function percentile(values, p) {
     return sorted[index];
 }
 
-function sleep(ms) {
-    return new Promise((resolve) => setTimeout(resolve, ms));
-}
-
 const rawTargets = process.env.STRESS_TARGETS ?? '';
 const rawUrls = process.env.STRESS_URLS ?? '';
 const runDurationSeconds = getEnvInt('STRESS_DURATION_SEC', DEFAULT_DURATION_SECONDS);
@@ -81,7 +77,24 @@ if (!existsSync(outputDir)) {
     mkdirSync(outputDir, { recursive: true });
 }
 
+// Resolve an existing local binary before redirecting the service singletons.
+// Never migrate settings or evict cached audio from the bot during a stress run.
+process.env.YTDLP_PATH = resolveYtdlpPath();
+const scratch = mkdtempSync(join(tmpdir(), 'lolbot-stress-'));
+process.once('exit', () => {
+    try {
+        rmSync(scratch, { recursive: true, force: true, maxRetries: 2 });
+    } catch (error) {
+        console.warn('[stress] temporary directory cleanup failed', error);
+    }
+});
+Object.assign(config.paths, { data: scratch, cache: join(scratch, 'cache'), guilds: join(scratch, 'guild') });
+const { queueManager } = await import('../src/services/QueueManager.ts');
+const { youtubeService } = await import('../src/services/YouTubeService.ts');
+const { guildSettingsManager } = await import('../src/services/GuildSettingsManager.ts');
+
 const startedAt = new Date();
+let rampStartedAt;
 const timestamp = startedAt.toISOString().replace(/[:.]/g, '-');
 const csvPath = join(outputDir, `stress-single-instance-${timestamp}.csv`);
 const summaryPath = join(outputDir, `stress-single-instance-${timestamp}.summary.txt`);
@@ -96,7 +109,6 @@ const client = new Client({
     intents: [
         GatewayIntentBits.Guilds,
         GatewayIntentBits.GuildVoiceStates,
-        GatewayIntentBits.GuildMessages,
     ],
 });
 
@@ -179,38 +191,48 @@ async function fillQueue(guildId) {
     }
 }
 
-async function activateTarget(target) {
-    const existingQueue = queueManager.getQueue(target.guildId);
-    const queue = existingQueue ?? queueManager.createQueue(target.guildId, target.textChannel, target.voiceChannel);
+function dropTarget(guildId) {
+    pendingStartByGuild.delete(guildId);
+    activeGuildIds.delete(guildId);
+    if (queueManager.getQueue(guildId)) queueManager.deleteQueue(guildId);
+}
 
-    await guildSettingsManager.updateSettings(target.guildId, {
+async function startNext(guildId) {
+    await fillQueue(guildId);
+    if (shuttingDown || !queueManager.getQueue(guildId)) return;
+    if (!activeGuildIds.has(guildId)) pendingStartByGuild.set(guildId, Date.now());
+    const result = await queueManager.playNext(guildId);
+    if (result.status !== 'started') {
+        errors += 1;
+        if (!result.continuedWith) dropTarget(guildId);
+    }
+}
+
+async function activateTarget(target) {
+    const { guildId } = target;
+    if (queueManager.getQueue(guildId)) {
+        errors += 1;
+        console.warn(`[stress] skipping duplicate guild ${guildId}`);
+        return;
+    }
+    await guildSettingsManager.updateSettings(guildId, {
         stayConnected: true,
         stayConnectedAlways: true,
         pauseOnEmptyChannelWhenAlwaysConnected: false,
-        crossfadeEnabled: false,
+        crossfadeSeconds: 0,
     });
-
-    await fillQueue(target.guildId);
-
-    pendingStartByGuild.set(target.guildId, Date.now());
-    const started = await queueManager.playNext(target.guildId);
-    if (!started) {
-        errors += 1;
-        pendingStartByGuild.delete(target.guildId);
-    }
-
-    activeGuildIds.add(target.guildId);
-    maxActiveTargets = Math.max(maxActiveTargets, activeGuildIds.size);
-
-    if (!existingQueue && queue.connection) {
+    if (shuttingDown) return;
+    const queue = queueManager.createQueue(guildId, target.textChannel, target.voiceChannel);
+    await startNext(guildId);
+    if (queue.connection) {
         queue.connection.on('error', () => {
-            errors += 1;
+            if (!shuttingDown) errors += 1;
         });
     }
 }
 
 async function resolveTargets() {
-    for (const target of targets) {
+    for (const target of reachableTargets(targets, runDurationSeconds * 1000, rampStepSeconds * 1000)) {
         const guild = await client.guilds.fetch(target.guildId);
         const voiceChannel = await guild.channels.fetch(target.voiceChannelId);
         const textChannel = await guild.channels.fetch(target.textChannelId);
@@ -250,6 +272,9 @@ async function loadTrackTemplates() {
 }
 
 queueManager.on('trackStart', (queue) => {
+    if (shuttingDown) return;
+    activeGuildIds.add(queue.guildId);
+    maxActiveTargets = Math.max(maxActiveTargets, activeGuildIds.size);
     const pending = pendingStartByGuild.get(queue.guildId);
     if (pending) {
         startLatencies.push(Date.now() - pending);
@@ -259,19 +284,21 @@ queueManager.on('trackStart', (queue) => {
     void fillQueue(queue.guildId);
 });
 
-queueManager.on('queueEmpty', (queue) => {
-    if (!activeGuildIds.has(queue.guildId)) {
-        return;
-    }
-
-    void (async () => {
-        await fillQueue(queue.guildId);
-        await queueManager.playNext(queue.guildId);
-    })();
+// A failed playNext can synchronously empty the replacement queue again.
+const refilling = new Set();
+queueManager.on('queueEmpty', ({ guildId }) => {
+    if (shuttingDown || !activeGuildIds.has(guildId) || refilling.has(guildId)) return;
+    refilling.add(guildId);
+    void startNext(guildId).catch((error) => {
+        errors += 1;
+        dropTarget(guildId);
+        console.error(`[stress] refill failed for ${guildId}`, error);
+    }).finally(() => refilling.delete(guildId));
 });
 
 queueManager.on('queueDeleted', (guildId) => {
-    if (activeGuildIds.has(guildId)) {
+    pendingStartByGuild.delete(guildId);
+    if (activeGuildIds.delete(guildId) && !shuttingDown) {
         errors += 1;
     }
 });
@@ -291,7 +318,8 @@ async function shutdown(code = 0) {
         // Ignore
     }
 
-    for (const guildId of activeGuildIds) {
+    const measuredMs = rampStartedAt === undefined ? 0 : performance.now() - rampStartedAt;
+    for (const guildId of [...queueManager.getAllQueues().keys()]) {
         try {
             queueManager.deleteQueue(guildId);
         } catch {
@@ -308,8 +336,10 @@ async function shutdown(code = 0) {
     const summaryLines = [
         `Started: ${startedAt.toISOString()}`,
         `Duration seconds: ${runDurationSeconds}`,
+        `Measured ramp seconds: ${(measuredMs / 1000).toFixed(3)}`,
         `Ramp step seconds: ${rampStepSeconds}`,
         `Targets configured: ${targets.length}`,
+        `Targets prepared: ${preparedTargets.length}`,
         `Max active targets reached: ${maxActiveTargets}`,
         `Final active queues: ${queueManager.getAllQueues().size}`,
         `Track start latency p95 (ms): ${percentile(startLatencies, 95).toFixed(2)}`,
@@ -352,32 +382,17 @@ async function main() {
 
     intervalId = setInterval(appendMetricRow, metricsIntervalSeconds * 1000);
 
-    const started = Date.now();
-    for (let i = 0; i < preparedTargets.length; i += 1) {
-        const elapsed = (Date.now() - started) / 1000;
-        if (elapsed >= runDurationSeconds) {
-            break;
-        }
-
-        const target = preparedTargets[i];
+    rampStartedAt = performance.now();
+    await runRamp(preparedTargets, async (target, i) => {
         console.log(`[stress] activate ${i + 1}/${preparedTargets.length}: ${target.guildId}`);
         try {
             await activateTarget(target);
         } catch (error) {
             errors += 1;
+            dropTarget(target.guildId);
             console.error(`[stress] activation failed for ${target.guildId}`, error);
         }
-
-        if (i < preparedTargets.length - 1) {
-            await sleep(rampStepSeconds * 1000);
-        }
-    }
-
-    const elapsedAfterRamp = Date.now() - started;
-    const remainingMs = Math.max(0, runDurationSeconds * 1000 - elapsedAfterRamp);
-    if (remainingMs > 0) {
-        await sleep(remainingMs);
-    }
+    }, runDurationSeconds * 1000, rampStepSeconds * 1000);
 
     await shutdown(0);
 }
