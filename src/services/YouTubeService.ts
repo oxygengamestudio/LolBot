@@ -274,7 +274,7 @@ export class YouTubeService implements MediaProvider {
         const signal = context?.signal;
         const webResults = await this.searchWithYouTubeWeb(query, webLimit, signal).catch((error) => {
             if (!isSearchCancellation(error, signal)) {
-                console.warn('YouTube web search failed, falling back to yt-dlp:', this.formatError(error));
+                console.warn('YouTube web search failed, falling back to yt-dlp:', this.formatHttpErrorForLog(error));
             }
             return [] as SearchResult[];
         });
@@ -661,7 +661,7 @@ export class YouTubeService implements MediaProvider {
         } catch (error) {
             this.throwIfAborted(signal);
             this.noteDataApiFailure(error);
-            console.warn('YouTube Data API video lookup failed, falling back to yt-dlp:', this.formatError(error));
+            console.warn('YouTube Data API video lookup failed, falling back to yt-dlp:', this.formatHttpErrorForLog(error));
             return this.getVideoInfoWithYtdlp(videoId, signal);
         }
     }
@@ -737,7 +737,7 @@ export class YouTubeService implements MediaProvider {
         } catch (error) {
             this.throwIfAborted(signal);
             this.noteDataApiFailure(error);
-            console.warn('YouTube Data API playlist lookup failed, falling back to yt-dlp:', this.formatError(error));
+            console.warn('YouTube Data API playlist lookup failed, falling back to yt-dlp:', this.formatHttpErrorForLog(error));
             return this.getPlaylistTracksWithYtdlp(playlistId, cacheRequester, cacheRequesterId, signal);
         }
     }
@@ -827,6 +827,7 @@ export class YouTubeService implements MediaProvider {
     ): Promise<PlaylistInfo | null> {
         const playlistParams = new URLSearchParams({
             part: 'snippet',
+            fields: 'items/snippet/title',
             id: playlistId,
             key: this.apiKey!,
         });
@@ -839,6 +840,7 @@ export class YouTubeService implements MediaProvider {
 
         const itemsParams = new URLSearchParams({
             part: 'snippet',
+            fields: 'items(snippet(title,resourceId/videoId,thumbnails(high/url,default/url)))',
             playlistId,
             maxResults: config.audio.maxPlaylistTracks.toString(),
             key: this.apiKey!,
@@ -859,6 +861,7 @@ export class YouTubeService implements MediaProvider {
 
         const detailsParams = new URLSearchParams({
             part: 'contentDetails',
+            fields: 'items(id,contentDetails/duration)',
             id: videoIds.join(','),
             key: this.apiKey!,
         });
@@ -1475,6 +1478,13 @@ export class YouTubeService implements MediaProvider {
         }
 
         return JSON.parse(response.body as string) as T;
+    }
+
+    private formatHttpErrorForLog(error: unknown): string {
+        // Keep the original error for cooldown decisions. Only trim URLs issued by httpRequest.
+        const message = this.formatError(error);
+        const httpFailure = /^(?:HTTP \d+ from |Request timeout after \d+ms for |Response too large for |Too many redirects for )https?:\/\//;
+        return httpFailure.test(message) ? message.split(/[?#]/, 1)[0] : message;
     }
 
     private formatError(error: unknown): string {
