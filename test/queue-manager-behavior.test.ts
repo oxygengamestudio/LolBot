@@ -4,8 +4,8 @@ import { after, before, test } from 'node:test';
 import { mkdir, readFile, rm, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { tmpdir } from 'node:os';
-import type { CachedTrackLease } from '../src/audio/MediaCacheManager.js';
 import type { Track } from '../src/types/index.js';
+import type { CachedTrackLease } from '../src/audio/MediaCacheManager.js';
 
 const testDataDir = join(tmpdir(), `lolbot-queue-${process.pid}`);
 process.env.NODE_ENV = 'test';
