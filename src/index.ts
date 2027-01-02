@@ -28,7 +28,7 @@ function formatBuildSuffix(): string {
     return ` (build ${buildSha})`;
 }
 
-function registerConsoleControlCommands(): void {
+function registerConsoleControlCommands() {
     const clearCommand = 'lolbot:clear-console';
     const input = createInterface({ input: process.stdin, crlfDelay: Infinity, terminal: false });
 
@@ -39,13 +39,14 @@ function registerConsoleControlCommands(): void {
         }
         runtimeReadiness.handleControlCommand(line.trim());
     });
+    return input;
 }
 
 const packageMetadata = readPackageMetadata();
 const botName = packageMetadata.name === 'lolbot' ? 'LolBot' : packageMetadata.name ?? 'LolBot';
 const botVersion = packageMetadata.version ?? 'unknown';
 
-registerConsoleControlCommands();
+const consoleInput = registerConsoleControlCommands();
 
 console.log(`${formatTimestamp()} INFO  [Bootstrap] ${botName} v${botVersion}${formatBuildSuffix()}`);
 
@@ -54,4 +55,6 @@ try {
 } catch (error) {
     console.error(`${formatTimestamp()} ERROR [Bootstrap] Bot startup failed`, error);
     process.exitCode = 1;
+    // Un superviseur peut garder le tube ouvert même quand le bot n’a pas démarré.
+    consoleInput.close();
 }
