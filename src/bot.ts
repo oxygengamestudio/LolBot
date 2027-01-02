@@ -261,6 +261,7 @@ log.info(`${commandsMap.size} commandes chargées`);
 
 // Événement: Bot prêt
 client.once(Events.ClientReady, async (readyClient) => {
+    if (isShuttingDown) return;
     initialDiscordReadyObserved = true;
     refreshDiscordRuntimeReady();
     log.info(`Bot connecté en tant que ${readyClient.user.tag}`);
@@ -275,8 +276,9 @@ client.once(Events.ClientReady, async (readyClient) => {
     });
 
     // Enregistrer les commandes au démarrage
-    await registerCommands();
-    await queueRecoveryManager.start(client);
+    const registration = await registerCommands();
+    if (isShuttingDown) return;
+    await queueRecoveryManager.start(client, registration?.cleanup);
 
     if (!isShuttingDown) {
         stopPresence = startPresence(queueManager, activity => readyClient.user.setActivity(activity));
@@ -995,10 +997,11 @@ async function updateSettingsMessage(
 }
 
 // Fonction pour enregistrer les commandes
-async function registerCommands(): Promise<void> {
+async function registerCommands(): Promise<{ cleanup: Promise<void> } | undefined> {
     try {
-        const { REST, Routes } = await import('discord.js');
-        const rest = new REST({ version: '10' }).setToken(config.discord.token);
+        if (isShuttingDown) return;
+        // Partager la temporisation globale du jeton avec les offres de reprise.
+        const rest = client.rest;
 
         log.info('Actualisation des commandes slash...');
 
@@ -1022,6 +1025,7 @@ async function registerCommands(): Promise<void> {
                 Routes.applicationGuildCommands(config.discord.clientId, config.discord.guildId),
                 { body: commandsData }
             );
+            if (isShuttingDown) return;
 
             log.debug('Nettoyage des commandes globales (évite les doublons)...');
             await rest.put(
@@ -1042,6 +1046,7 @@ async function registerCommands(): Promise<void> {
             Routes.applicationCommands(config.discord.clientId),
             { body: commandsData }
         );
+        if (isShuttingDown) return;
 
         // D'anciennes commandes de serveur (enregistrées quand DISCORD_GUILD_ID était défini)
         // restent sinon affichées en double à côté des commandes globales.
@@ -1049,21 +1054,25 @@ async function registerCommands(): Promise<void> {
         if (config.discord.guildId) {
             guildIds.add(config.discord.guildId);
         }
-        const cleanup = await clearStaleGuildCommands(
+        // Une fois le PUT global acquitté, la passe séquentielle peut coexister avec les reprises.
+        const cleanup = clearStaleGuildCommands(
             rest,
             (guildId) => Routes.applicationGuildCommands(config.discord.clientId, guildId),
-            guildIds
-        );
-        if (cleanup.cleaned.length > 0) {
-            log.info(`Commandes de serveur périmées supprimées sur ${cleanup.cleaned.length} serveur(s)`);
-        }
-        if (cleanup.failed.length > 0) {
-            log.warn(`Commandes de serveur non vérifiables sur ${cleanup.failed.length} serveur(s)`);
-        }
+            guildIds,
+            () => isShuttingDown
+        ).then(({ cleaned, failed }) => {
+            if (cleaned.length > 0) {
+                log.info(`Commandes de serveur périmées supprimées sur ${cleaned.length} serveur(s)`);
+            }
+            if (failed.length > 0) {
+                log.warn(`Commandes de serveur non vérifiables sur ${failed.length} serveur(s)`);
+            }
+        }).catch(error => log.error('Erreur lors du nettoyage des commandes de serveur :', error));
 
         log.info(
             `${commandsData.length} commande(s) actualisée(s) (configured: ${configuredScope}, effective: global)`
         );
+        return { cleanup };
     } catch (error) {
         log.error('Erreur lors de l\'actualisation des commandes:', error);
     }
@@ -1103,10 +1112,13 @@ async function gracefulShutdown(reason: NodeJS.Signals | 'unhandledRejection' | 
     settingsPromptStates.clear();
     settingsPromptByUser.clear();
 
-    await queueRecoveryManager.shutdown().catch(error => {
+    const recoveryFlush = queueRecoveryManager.shutdown().catch(error => {
         log.error('Queue recovery flush failed:', error);
         exitCode = exitCode || 1;
     });
+    // Laisser les envois déjà engagés retirer leur carte en parallèle des écritures.
+    const offerDrain = queueRecoveryManager.drainOfferSends(1_000);
+    await recoveryFlush;
 
     const guildIds = Array.from(queueManager.getAllQueues().keys());
     for (const guildId of guildIds) {
@@ -1119,6 +1131,7 @@ async function gracefulShutdown(reason: NodeJS.Signals | 'unhandledRejection' | 
     });
     await incidentJournal.flush();
 
+    await offerDrain;
     try {
         processLock?.release();
         processLock = null;

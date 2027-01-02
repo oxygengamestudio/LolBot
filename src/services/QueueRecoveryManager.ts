@@ -35,6 +35,7 @@ export class QueueRecoveryManager {
     private restoring = new Map<string, Restore>();
     private disabled = new Set<string>();
     private offering = new Map<string, { snapshot: QueueSnapshot; revision: number }>();
+    private readonly pendingOfferSends = new Set<Promise<void>>();
     private revisions = new Map<string, number>();
     private closed = false;
     private client: Client | null = null;
@@ -198,10 +199,15 @@ export class QueueRecoveryManager {
         finally { if (this.writes.get(guildId) === work) this.writes.delete(guildId); }
     }
 
-    async start(client: Client): Promise<void> {
+    async start(client: Client, commandCleanup?: Promise<void>): Promise<void> {
         this.client = client;
         const guilds = client.guilds.cache.keys();
-        await Promise.all(Array.from({ length: STARTUP_CONCURRENCY }, () => this.startGuilds(guilds)));
+        const workers = Array.from({ length: STARTUP_CONCURRENCY - 1 }, () => this.startGuilds(guilds));
+        // Réserver une place au nettoyage tant qu'il reste des serveurs à attribuer.
+        // Le premier parcours terminé signale un itérateur épuisé ou un arrêt du bot.
+        if (commandCleanup) await Promise.race([commandCleanup, ...workers]);
+        if (!this.closed) workers.push(this.startGuilds(guilds));
+        await Promise.all(workers);
     }
 
     private async startGuilds(guilds: IterableIterator<string>): Promise<void> {
@@ -263,25 +269,41 @@ export class QueueRecoveryManager {
         if (!channel || channel.type !== ChannelType.GuildText || !current()) return;
         const nonce = randomUUID();
         const fr = settings.locale === 'fr';
-        const message = await channel.send({
+        const sending = channel.send({
             content: fr ? `Lecture interrompue. Reprendre les ${snapshot.tracks.length} pistes sauvegardees ? (24 h maximum)`
                 : `Playback interrupted. Resume ${snapshot.tracks.length} saved tracks? (up to 24 hours)`,
             components: [new ActionRowBuilder<ButtonBuilder>().addComponents(
                 new ButtonBuilder().setCustomId(`recovery:resume:${nonce}`).setLabel(fr ? 'Reprendre' : 'Resume').setStyle(ButtonStyle.Primary),
                 new ButtonBuilder().setCustomId(`recovery:discard:${nonce}`).setLabel(fr ? 'Ignorer' : 'Discard').setStyle(ButtonStyle.Secondary))],
             allowedMentions: { parse: [] },
+        }).then(async message => {
+            if (!current()) {
+                await message.delete().catch(() => undefined);
+                return;
+            }
+            const timer = setTimeout(() => {
+                const restore = this.restoring.get(snapshot.guildId);
+                if (restore?.snapshot === snapshot && restore.tracks) this.release(restore);
+                void this.dismiss(snapshot.guildId);
+            }, Math.max(1, RECOVERY_TTL - (Date.now() - snapshot.updatedAt)));
+            timer.unref();
+            this.offers.set(snapshot.guildId, { snapshot, nonce, message, timer });
         });
-        if (!current()) {
-            await message.delete().catch(() => undefined);
-            return;
-        }
-        const timer = setTimeout(() => {
-            const restore = this.restoring.get(snapshot.guildId);
-            if (restore?.snapshot === snapshot && restore.tracks) this.release(restore);
-            void this.dismiss(snapshot.guildId);
-        }, Math.max(1, RECOVERY_TTL - (Date.now() - snapshot.updatedAt)));
-        timer.unref();
-        this.offers.set(snapshot.guildId, { snapshot, nonce, message, timer });
+        this.pendingOfferSends.add(sending);
+        try { await sending; }
+        finally { this.pendingOfferSends.delete(sending); }
+    }
+
+    // Appelé après la fermeture des admissions. Un fetch en attente ne peut plus publier.
+    async drainOfferSends(timeoutMs: number): Promise<void> {
+        if (!this.pendingOfferSends.size) return;
+        let timer: NodeJS.Timeout | undefined;
+        try {
+            await Promise.race([
+                Promise.allSettled(this.pendingOfferSends),
+                new Promise<void>(resolve => { timer = setTimeout(resolve, timeoutMs); }),
+            ]);
+        } finally { clearTimeout(timer); }
     }
 
     private async dismiss(guildId: string): Promise<void> {

@@ -184,6 +184,41 @@ test('startup checks guilds concurrently within a limit before a slow send expir
     assert.ok(peak > 1 && peak < cache.size, `peak concurrent loads: ${peak}`);
 });
 
+for (const phase of ['pending', 'finishing', 'finished', 'absent']) {
+    test(`startup reserves one slot only while command cleanup is active (${phase})`, async t => {
+        const cleanup = Promise.withResolvers<void>();
+        const release = Promise.withResolvers<void>();
+        const snapshots = new Map<string, QueueSnapshot>();
+        const cache = new Map<string, unknown>();
+        const sends: string[] = [];
+        for (let i = 0; i < 5; i++) {
+            const { id, guild, send, message } = await fixture(t, true);
+            cache.set(id, guild);
+            snapshots.set(id, (await store.load(id))!);
+            send.mock.mockImplementation(async () => {
+                sends.push(id);
+                await release.promise;
+                return message;
+            });
+        }
+        t.mock.method(store, 'load', async (id: string) => snapshots.get(id));
+        if (phase === 'finished') cleanup.resolve();
+        const client = { guilds: { cache } } as unknown as Client;
+        const startup = recovery.start(client, phase === 'absent' ? undefined : cleanup.promise);
+        await new Promise(resolve => setImmediate(resolve));
+        assert.equal(sends.length, phase === 'finished' || phase === 'absent' ? 4 : 3);
+        if (phase === 'finishing') {
+            cleanup.resolve();
+            await new Promise(resolve => setImmediate(resolve));
+            assert.equal(sends.length, 4);
+        }
+        release.resolve();
+        await startup; // A pending cleanup must not delay presence once all offers are sent.
+        cleanup.resolve();
+        assert.deepEqual(sends.sort(), [...cache.keys()].sort());
+    });
+}
+
 test('a failed /join releases its empty queue without changing the saved queue or offer', async t => {
     const { id, client, member, text, deferReply, editReply, flush, message } = await fixture(t, true);
     await recovery.start(client);
@@ -847,6 +882,61 @@ test('a session replaced during tracksAdded cannot be started by the old button'
     assert.equal(play.mock.callCount(), 0);
     assert.deepEqual((await store.load(id))?.tracks.map(item => item.id), ['replacement']);
 });
+
+for (const pending of ['fetch', 'send', 'delete', 'timeout'] as const) {
+    test(`shutdown drains only in-flight offer sends and their deletion (pending ${pending})`, async t => {
+        const { QueueRecoveryManager } = await import('../src/services/QueueRecoveryManager.js');
+        const manager = new QueueRecoveryManager(false);
+        const { id, client, guild, text, send, message } = await fixture(t, true);
+        const started = Promise.withResolvers<void>();
+        const posted = Promise.withResolvers<void>();
+        const deleting = Promise.withResolvers<void>();
+        const removed = Promise.withResolvers<void>();
+        if (pending === 'fetch') {
+            t.mock.method(guild.channels, 'fetch', async () => {
+                started.resolve();
+                await posted.promise;
+                return text;
+            });
+        }
+        send.mock.mockImplementationOnce(async () => {
+            started.resolve();
+            await posted.promise;
+            return message;
+        });
+        message.delete.mock.mockImplementationOnce(async () => {
+            deleting.resolve();
+            await removed.promise;
+        });
+        const startup = manager.start(client);
+        await started.promise;
+        await manager.shutdown();
+        let drained = false;
+        const drain = manager.drainOfferSends(1_000).then(() => { drained = true; });
+        mock.timers.tick(999);
+        await new Promise(resolve => setImmediate(resolve));
+        assert.equal(drained, pending === 'fetch');
+        if (pending === 'timeout') {
+            mock.timers.tick(1);
+            await drain;
+        }
+        posted.resolve();
+        if (pending !== 'fetch') {
+            await deleting.promise;
+            await new Promise(resolve => setImmediate(resolve));
+            assert.equal(drained, pending === 'timeout');
+            if (pending === 'delete') {
+                mock.timers.tick(1);
+                await drain;
+            }
+        }
+        removed.resolve();
+        await Promise.all([startup, drain]);
+        assert.equal(send.mock.callCount(), pending === 'fetch' ? 0 : 1);
+        assert.equal(message.delete.mock.callCount(), send.mock.callCount());
+        assert.equal(manager.hasOffer(id), false);
+    });
+}
 
 // Last: shutdown closes the subscribed singleton.
 test('shutdown flushes active changes before debounce, preserves a pending resume and skips disabled queues', async t => {
