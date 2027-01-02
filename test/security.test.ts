@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { after, before, beforeEach, mock, test } from 'node:test';
+import { after, before, beforeEach, mock, test, type TestContext } from 'node:test';
 import childProcess from 'node:child_process';
 import { syncBuiltinESMExports } from 'node:module';
 import { EventEmitter } from 'node:events';
@@ -301,6 +301,90 @@ test('lyrics publish for authorized members, but not after a mid-lookup revocati
     await lyrics.sendLyrics(interaction(), 'song');
     assert.equal(send.mock.callCount(), 1);
     assert.equal(clear.mock.callCount(), 1);
+});
+
+const fixtureUrl = 'https://example.invalid/s';
+const fixturePrefix = `## 🎤 T - A\n\nSource: ${fixtureUrl}\n\n`;
+
+function lyricsPublisher(t: TestContext) {
+    queue.currentTrack = null;
+    let result: { title: string; artist: string; url: string; lyrics: string };
+    t.mock.method(genius, 'getLyrics', async () => result);
+    t.mock.method(queues, 'clearLyrics', () => { queue.lyricsMessages = []; });
+
+    return async (text: string, fields = {}, request = interaction()) => {
+        result = { title: 'T', artist: 'A', url: fixtureUrl, lyrics: text, ...fields };
+        const sent: any[] = [];
+        queue.textChannel.send = async (payload: any) => ({ id: String(sent.push(payload)) });
+        await lyrics.sendLyrics(request, 'fixture');
+        assert.deepEqual(queue.lyricsMessages, sent.map((_, i) => ({ id: String(i + 1) })));
+        return sent.map(({ content, allowedMentions, components }, i): string => {
+            assert.ok(content.length > 0 && content.length <= 2000 && content.isWellFormed());
+            assert.deepEqual(allowedMentions, { parse: [] });
+            if (i === sent.length - 1) assert.equal(components[0].toJSON().components[0].custom_id, 'lyrics_delete');
+            else assert.equal(components, undefined);
+            return content;
+        });
+    };
+}
+
+test('lyrics count the formatted prefix and neutralized mentions in the Discord limit', async t => {
+    const publish = lyricsPublisher(t);
+    for (const total of [1971, 1999, 2000, 2001]) {
+        const text = 'x'.repeat(total - fixturePrefix.length - 2);
+        const messages = await publish(text);
+        assert.equal(messages.length, total <= 2000 ? 1 : 2);
+        assert.equal(messages.join('\n\n'), fixturePrefix + '> ' + text);
+    }
+    const first = 'a'.repeat(1950);
+    const second = 'b'.repeat(1868);
+    assert.deepEqual(await publish(first + '\n' + second), [fixturePrefix + '> ' + first, '> ' + second]); // 3871
+    assert.deepEqual(await publish(' [A]\r\n@here\r\n\r\n\r\n[B]\r\nZ ', { title: '@T', url: '' }),
+        ['## 🎤 @\u200bT - A\n\n**[A]**\n> @\u200bhere\n\n**[B]**\n> Z']);
+    const mentions = await publish('@'.repeat(973), { title: 'T@', artist: '@A' });
+    assert.deepEqual(mentions.map(message => message.length), [2000]);
+    const lines = Array.from({ length: 10 }, () => 'a'.repeat(197));
+    const parts = await publish(lines.join('\n'));
+    assert.equal(parts.length, 2);
+    assert.equal(parts[0], fixturePrefix + lines.slice(0, 9).map(line => '> ' + line).join('\n'));
+    assert.deepEqual(await publish(' \r\n \n'), []);
+});
+
+test('lyrics keep paragraphs and split oversized quotes at grapheme boundaries where possible', async t => {
+    const publish = lyricsPublisher(t);
+    const a = 'x'.repeat(1400);
+    const b = 'z'.repeat(800);
+    assert.deepEqual(await publish(`${a}\n\n[B]\n${b}`), [fixturePrefix + '> ' + a, '**[B]**\n> ' + b]);
+    const line = 'p'.repeat(498);
+    const paragraph = line + '\n' + line;
+    const packed = await publish([paragraph, paragraph, paragraph].join('\n\n'));
+    assert.deepEqual(packed, [fixturePrefix + `> ${line}\n> ${line}\n\n> ${line}`, `> ${line}\n\n> ${line}\n> ${line}`]);
+    const before = 'x'.repeat(1949);
+    const after = '🧑🏽‍🚀' + 'e\u0301'.repeat(200);
+    assert.deepEqual(await publish(before + after), [fixturePrefix + '> ' + before, '> ' + after]);
+    const giant = 'a' + '\u{E0100}'.repeat(2500);
+    const chunks = await publish(giant);
+    assert.equal(chunks.length, 3);
+    chunks[0] = chunks[0].slice(fixturePrefix.length);
+    assert.ok(chunks.every(chunk => chunk.startsWith('> ')));
+    assert.equal(chunks.map(chunk => chunk.slice(2)).join(''), giant);
+    const atLimit = 'z'.repeat(2000 - fixturePrefix.length - 3);
+    assert.deepEqual(await publish(atLimit + '@' + b), [fixturePrefix + '> ' + atLimit, '> @\u200b' + b]);
+    const huge = '\u0600'.repeat(1997) + '@' + 'x'.repeat(80);
+    const continued = await publish(huge);
+    assert.ok(continued.every(value => !value.endsWith('@')));
+    assert.equal(continued.join('').slice(fixturePrefix.length).replaceAll('> ', ''), huge.replace('@', '@\u200b'));
+});
+
+test('lyrics keep the source whole or fail before sending any message', async t => {
+    const publish = lyricsPublisher(t);
+    const title = 't'.repeat(1992) + '🙂'.repeat(5);
+    const url = fixtureUrl.padEnd(1992, 's');
+    assert.deepEqual(await publish('x', { title, url }),
+        ['## 🎤 ' + 't'.repeat(1992) + '…', 'Source: ' + url, '> x']);
+    const request = interaction({ deferred: true });
+    assert.deepEqual(await publish('x', { url: url + 's' }, request), []);
+    assert.equal(request.editReply.mock.calls.at(-1).arguments[0].content, 'Something went wrong.');
 });
 
 test('lyrics deletion authorizes the caller and binds the current batch', async t => {

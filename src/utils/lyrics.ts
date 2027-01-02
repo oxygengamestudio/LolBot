@@ -148,13 +148,7 @@ async function sendLyricsMessages(
         : safeContent(result.fullTitle || result.title);
     const header = `## 🎤 ${headerTitle}`.trim();
     const source = result.url ? `Source: ${result.url}` : '';
-    const formattedLyrics = formatLyricsForDiscord(result.lyrics);
-    const chunks = splitLyrics(formattedLyrics, 1800);
-    if (chunks.length === 0) {
-        return [];
-    }
-
-    chunks[0] = [header, source, chunks[0]].filter(Boolean).join('\n\n');
+    const chunks = splitLyrics(formatLyricsForDiscord(result.lyrics), header, source);
 
     const messages: Message[] = [];
     for (let i = 0; i < chunks.length; i++) {
@@ -169,6 +163,9 @@ async function sendLyricsMessages(
 
     return messages;
 }
+
+const MESSAGE_LIMIT = 2_000;
+const QUOTE = '> ';
 
 function formatLyricsForDiscord(text: string): string {
     const lines = text
@@ -187,44 +184,104 @@ function formatLyricsForDiscord(text: string): string {
                 return `**${safeContent(trimmed)}**`;
             }
 
-            return `> ${safeContent(trimmed)}`;
+            return QUOTE + safeContent(trimmed);
         })
         .join('\n')
         .replace(/\n{3,}/g, '\n\n')
         .trim();
 }
 
-function splitLyrics(text: string, maxLength: number): string[] {
-    const lines = text.split(/\r?\n/);
-    const chunks: string[] = [];
-    let current = '';
+function splitLyrics(text: string, header: string, source: string): string[] {
+    if (!text) return [];
+    if (source.length > MESSAGE_LIMIT) {
+        throw new RangeError('Lyrics source exceeds the Discord message limit');
+    }
 
-    for (const line of lines) {
-        const safeLine = line.trimEnd();
-        const candidate = current ? `${current}\n${safeLine}` : safeLine;
-        if (candidate.length > maxLength) {
-            if (current) {
-                chunks.push(current);
-                current = '';
-            }
-            if (safeLine.length > maxLength) {
-                const parts = safeLine.match(new RegExp(`.{1,${maxLength}}`, 'g')) || [];
-                for (const part of parts) {
-                    chunks.push(part);
-                }
-            } else {
-                current = safeLine;
-            }
+    if (header.length > MESSAGE_LIMIT) {
+        const cut = new Intl.Segmenter().segment(header).containing(safeLimit(header, MESSAGE_LIMIT - 1))!.index;
+        header = header.slice(0, cut) + '…';
+    }
+
+    const paragraphs = text.split('\n\n');
+    const chunks = packLyrics(header, source, paragraphs, true);
+    if (chunks.length <= 2 || paragraphs.length === 1) return chunks;
+
+    // Keep paragraphs together unless breaking at line boundaries saves a send.
+    const compact = packLyrics(header, source, paragraphs, false);
+    return compact.length < chunks.length ? compact : chunks;
+}
+
+function packLyrics(header: string, source: string, paragraphs: string[], keepParagraphs: boolean): string[] {
+    const chunks: string[] = [];
+    let current = header;
+
+    function append(block: string, separator: string): void {
+        if (current.length + separator.length + block.length <= MESSAGE_LIMIT) {
+            current += separator + block;
         } else {
-            current = candidate;
+            chunks.push(current);
+            current = block;
         }
     }
 
-    if (current) {
-        chunks.push(current);
+    if (source) append(source, '\n\n');
+    for (const [index, paragraph] of paragraphs.entries()) {
+        // Show the first lines with the heading even when the first paragraph cannot fit.
+        const whole = keepParagraphs && index > 0 && paragraph.length <= MESSAGE_LIMIT;
+        const lines = whole ? [paragraph] : paragraph.split('\n');
+        let separator = '\n\n';
+        for (const line of lines) {
+            if (line.length <= MESSAGE_LIMIT) {
+                append(line, separator);
+            } else {
+                const remaining = MESSAGE_LIMIT - current.length - separator.length;
+                for (const part of splitLongQuote(line, remaining)) append(part, separator);
+            }
+            separator = '\n';
+        }
+    }
+    chunks.push(current);
+    return chunks;
+}
+
+function safeLimit(text: string, limit: number): number {
+    // Keep surrogate pairs and the mention neutralizer together at a hard boundary.
+    return /[\uDC00-\uDFFF]/.test(text[limit]) || (text[limit] === '\u200b' && text[limit - 1] === '@')
+        ? limit - 1 : limit;
+}
+
+// Section headings are bounded by the formatter. Only quoted lines can overflow.
+function splitLongQuote(line: string, remaining: number): string[] {
+    const text = line.slice(QUOTE.length);
+    const segments = new Intl.Segmenter().segment(text);
+    const capacity = MESSAGE_LIMIT - QUOTE.length;
+
+    let oversizedUntil = 0;
+    function cut(start: number, room: number): number {
+        if (start + room >= text.length) return text.length;
+        if (!room) return start;
+        const limit = safeLimit(text, start + room);
+        if (limit <= oversizedUntil) return limit;
+        const boundary = segments.containing(limit)!;
+        if (boundary.index > start) return boundary.index;
+        const end = boundary.index + boundary.segment.length;
+        const blockEnd = end + (text[end - 1] === '@' && text[end] === '\u200b' ? 1 : 0);
+        if (blockEnd - start <= capacity) return start;
+        // An oversized grapheme needs multiple hard cuts. Locate its end only once.
+        oversizedUntil = blockEnd;
+        return limit;
     }
 
-    return chunks.filter(chunk => chunk.trim().length > 0);
+    const parts: string[] = [];
+    let start = cut(0, Math.max(0, remaining - QUOTE.length));
+    if (start > 0) parts.push(QUOTE + text.slice(0, start));
+
+    while (start < text.length) {
+        const end = cut(start, capacity);
+        parts.push(QUOTE + text.slice(start, end));
+        start = end;
+    }
+    return parts;
 }
 
 function createDeleteButton(): ActionRowBuilder<ButtonBuilder> {
