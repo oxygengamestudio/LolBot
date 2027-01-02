@@ -80,6 +80,7 @@ test('an aborted waiter never starts after the four-process global limit is occu
         runner.runText(['-e', 'process.stdout.write("should-not-run")'], controller.signal),
         { name: 'AbortError' }
     );
+    const next = runner.runText(['-e', 'process.stdout.write("resumed")']);
     try {
         await new Promise(resolve => setImmediate(resolve));
         assert.equal(launches.mock.callCount(), 4);
@@ -88,5 +89,6 @@ test('an aborted waiter never starts after the four-process global limit is occu
         active.abort();
         await Promise.all([...processes, waiting]);
     }
-    assert.equal(launches.mock.callCount(), 4);
+    assert.equal(await next, 'resumed');
+    assert.equal(launches.mock.callCount(), 5);
 });

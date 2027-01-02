@@ -109,6 +109,7 @@ test('warmups are globally bounded and stale guild work is cancelled before publ
     await Promise.all([oldWarmup, newWarmup]);
     assert.equal(wrapper.isTrackWarm('guild-race', 'old'), false);
     assert.equal(wrapper.isTrackWarm('guild-race', 'new'), true);
+    assert.equal(wrapper.cache.get('guild-race:new')?.streamUrl, track('new').url + '&direct=1');
 });
 
 test('an immediate retry of a cancelled warmup for the same track starts once and publishes fresh data', async (t) => {
@@ -269,7 +270,9 @@ test('media failure diagnostics classify errors without publishing signed URLs o
     assert.match(safeArgs, /url redacted/);
 });
 
-test('direct FFmpeg failure is visible without leaking its signed input URL', { skip: process.platform === 'win32' }, async () => {
+test('direct FFmpeg failure is visible without leaking its signed input URL', { skip: process.platform === 'win32', timeout: 10_000 }, async t => {
+    // These tests wait for a real child. Its startup time is not the audio readiness budget.
+    t.mock.timers.enable({ apis: ['setTimeout'] });
     const executablePath = join(testDataDir, 'failing-ffmpeg');
     const signedUrl = 'https://media.invalid/audio?sig=private-signature&token=private-token';
     await writeFile(executablePath, [
@@ -465,7 +468,9 @@ test('native explicit teardown consumes abort errors from the upstream response'
     }
 });
 
-test('an explicitly stopped FFmpeg is not reported as a failed media pipeline', { skip: process.platform === 'win32' }, async () => {
+test('an explicitly stopped FFmpeg is not reported as a failed media pipeline', { skip: process.platform === 'win32', timeout: 10_000 }, async t => {
+    // These tests wait for a real child. Its startup time is not the audio readiness budget.
+    t.mock.timers.enable({ apis: ['setTimeout'] });
     const executablePath = join(testDataDir, 'stoppable-ffmpeg');
     await writeFile(executablePath, [
         `#!${process.execPath}`,
@@ -482,7 +487,8 @@ test('an explicitly stopped FFmpeg is not reported as a failed media pipeline', 
     wrapper.ffmpegPath = executablePath;
     try {
         const created = await wrapper.createResourceWithDirectUrl('guild-stop', track('direct-stop'), 'https://media.invalid/audio', 0);
-        assert.ok(created);
+        assert.ok(created?.playStream.readableLength, 'le fils a installé SIGTERM avant sa première trame');
+        t.mock.timers.reset();
         created.metadata.teardown();
         await created.metadata.fullyClosed;
         assert.equal(created.metadata.processExitCode, 255);

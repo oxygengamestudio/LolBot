@@ -190,7 +190,7 @@ test('playlist cache misses use the same scoped admission and remain single-flig
         maxActive = Math.max(maxActive, active);
         await fetchGate;
         active -= 1;
-        return { id, title: id, itemCount: 0, tracks: [] };
+        return { id, title: id, itemCount: 1, tracks: [{ id: 'item', requestedBy: 'cache', requestedById: '0' }] };
     };
 
     const first = service.getPlaylistTracks('same-playlist', 'A', '1', { scopeKey: 'guild' });
@@ -205,6 +205,14 @@ test('playlist cache misses use the same scoped admission and remain single-flig
     assert.equal(fetchCount, 2);
     assert.equal(maxActive, 1, 'une guilde ne doit pas résoudre deux playlists simultanément');
     assert.deepEqual(results.map(item => item?.id), ['same-playlist', 'same-playlist', 'next-playlist']);
+    assert.deepEqual(results.map(item => [item.tracks[0].requestedBy, item.tracks[0].requestedById]),
+        [['A', '1'], ['B', '2'], ['A', '1']]);
+    results[0].tracks[0].id = 'edited';
+    assert.equal(results[1].tracks[0].id, 'item');
+    const again = await service.getPlaylistTracks('same-playlist', 'C', '3');
+    assert.equal(again?.tracks[0].id, 'item');
+    assert.equal(again?.tracks[0].requestedBy, 'C');
+    assert.equal(fetchCount, 2);
 });
 
 test('createTrackFromUrl delegates admission once and propagates the abort signal without nested deadlock', { timeout: 5_000 }, async () => {
@@ -388,6 +396,9 @@ test('Data API field masks preserve playlist metadata and match durations by id'
             ['playlistItems', 'snippet', 'items(snippet(title,resourceId/videoId,thumbnails(high/url,default/url)))'],
             ['videos', 'contentDetails', 'items(id,contentDetails/duration)'],
         ]);
+        assert.equal(requests[0].searchParams.get('id'), 'list');
+        assert.equal(requests[1].searchParams.get('playlistId'), 'list');
+        assert.equal(requests[1].searchParams.get('maxResults'), '50');
         assert.equal(requests[2].searchParams.get('id'), 'a,b,c');
         results.push(playlist);
     }
@@ -406,11 +417,18 @@ test('an empty playlist returns null but failed duration lookup still falls back
     t.mock.method(console, 'warn', () => {});
     const fallback = t.mock.fn(async () => ({ title: 'Backup', entries: [{ id: 'abcdefghijk' }] }));
     service.runYtdlpJson = fallback;
-    service.fetchJson = async (url: string) => new URL(url).pathname.endsWith('/playlists')
-        ? { items: [{ snippet: { title: 'Empty' } }] }
-        : { items: [] };
-    assert.equal(await service.getPlaylistTracks('empty', 'A', '1'), null);
-    assert.equal(fallback.mock.callCount(), 0);
+    for (const [id, items] of [['missing', null], ['empty', []], ['no-id', [{ snippet: {} }]]] as const) {
+        const endpoints: string[] = [];
+        service.fetchJson = async (url: string) => {
+            const endpoint = new URL(url).pathname.split('/').pop()!;
+            endpoints.push(endpoint);
+            if (endpoint === 'playlists') return { items: items ? [{ snippet: { title: id } }] : [] };
+            return { items };
+        };
+        assert.equal(await service.getPlaylistTracks(id, 'A', '1'), null);
+        assert.deepEqual(endpoints, items ? ['playlists', 'playlistItems'] : ['playlists']);
+        assert.equal(fallback.mock.callCount(), 0);
+    }
 
     service.fetchJson = async (url: string) => {
         if (new URL(url).pathname.endsWith('/videos')) throw new Error('test failure');

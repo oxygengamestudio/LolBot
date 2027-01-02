@@ -499,9 +499,13 @@ for (const failure of ['role', 'voice', 'disabled', 'policy', 'expired', 'nonce'
         if (failure === 'channel') i.channelId = 'foreign';
         // An already playing queue would reject every resume, even without the guard.
         const create = mockNewRecoveryQueue(t);
-        t.mock.method(queues, 'joinChannel', async () => null);
+        const join = t.mock.method(queues, 'joinChannel', async () => null);
         await manager.handleButton(i);
+        const invalidOffer = ['expired', 'nonce', 'message', 'channel'].includes(failure);
+        assert.equal(i.reply.mock.callCount(), invalidOffer ? 1 : 0);
+        assert.equal(i.editReply.mock.callCount(), invalidOffer ? 0 : 1);
         assert.equal(create.mock.callCount(), 0);
+        assert.equal(join.mock.callCount(), 0);
         assert.equal(manager.busy.size, 0);
     });
 }
@@ -529,12 +533,14 @@ function mockNewRecoveryQueue(t: import('node:test').TestContext) {
 for (const revoked of [false, true]) {
     test(`recovery rechecks authorization after voice join (revoked=${revoked})`, async t => {
         const { manager, i } = await recoveryFixture();
-        mockNewRecoveryQueue(t);
-        t.mock.method(queues, 'joinChannel', async () => { if (revoked) blockMember(); return {}; });
+        const create = mockNewRecoveryQueue(t);
+        const join = t.mock.method(queues, 'joinChannel', async () => { if (revoked) blockMember(); return {}; });
         const remove = t.mock.method(queues, 'deleteQueue', () => {});
         t.mock.method(queues, 'emit', () => true);
         const play = t.mock.method(queues, 'playNext', async () => ({ status: 'started' }));
         await manager.handleButton(i);
+        assert.equal(create.mock.callCount(), 1);
+        assert.equal(join.mock.callCount(), 1);
         assert.equal(play.mock.callCount(), revoked ? 0 : 1);
         assert.equal(remove.mock.callCount(), revoked ? 1 : 0);
         assert.equal(manager.busy.size, 0);

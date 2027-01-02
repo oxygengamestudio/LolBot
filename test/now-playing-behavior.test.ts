@@ -719,13 +719,9 @@ async function verifyStopButtonOrder(stayConnected: boolean): Promise<void> {
         await handling;
 
         const action = stayConnected ? 'stop' : 'deleteQueue';
-        assert.ok(events.indexOf('defer') < events.indexOf(action));
-        assert.ok(events.indexOf(action) < events.indexOf('cleanup-start'));
-        assert.ok(events.indexOf('cleanup-end') < events.indexOf('edit'));
+        assert.deepEqual(events.filter(event => event !== 'settings'),
+            ['defer', action, 'cleanup-start', 'cleanup-end', 'edit']);
         assert.equal(deleteCalls, 1);
-        assert.equal(events.includes(stayConnected ? 'deleteQueue' : 'stop'), false);
-        assert.equal(events.includes('reply'), false);
-        assert.equal(events.includes('followUp'), false);
         assert.equal(queue.nowPlayingMessage, null);
     } finally {
         guildSettingsManager.getSettings = originalGetSettings;
@@ -767,7 +763,7 @@ test('/stop defers before locale/settings work and waits for slow Now Playing cl
     const events: string[] = [];
     let releaseDelete!: () => void;
     const deleteGate = new Promise<void>((resolve) => { releaseDelete = resolve; });
-    createQueue(
+    const queue = createQueue(
         guildId,
         async () => undefined,
         async () => {
@@ -816,11 +812,10 @@ test('/stop defers before locale/settings work and waits for slow Now Playing cl
         assert.equal(events.includes('edit'), false);
         releaseDelete();
         await handling;
-        assert.ok(events.indexOf('defer') < events.indexOf('settings'));
-        assert.ok(events.indexOf('stop') < events.indexOf('cleanup-start'));
-        assert.ok(events.indexOf('cleanup-end') < events.indexOf('edit'));
-        assert.equal(events.includes('reply'), false);
-        assert.equal(events.includes('followUp'), false);
+        assert.ok(events.indexOf('settings') > 0);
+        assert.deepEqual(events.filter(event => event !== 'settings'),
+            ['defer', 'stop', 'cleanup-start', 'cleanup-end', 'edit']);
+        assert.equal(queue.currentTrack, null);
     } finally {
         guildSettingsManager.getSettings = originalGetSettings;
         queueManager.stop = originalStop;

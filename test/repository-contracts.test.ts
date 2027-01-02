@@ -31,7 +31,7 @@ function assertRuntimeImageContract(source: string): void {
         + '    && echo "${checksum}  /usr/local/bin/yt-dlp" | sha256sum -c - \\\n'
         + '    && chmod 0755 /usr/local/bin/yt-dlp'
     ), 'le binaire téléchargé doit être vérifié avec le checksum sélectionné avant chmod');
-    assert.doesNotMatch(runtimeStage, /(?:^|\n)\s*&&\s*(?::|true)\b|\|\|\s*(?::|true)\b/);
+    assert.doesNotMatch(runtimeStage, /(?:&&|\|\|)\s*(?::|true)(?=\s|$|[;&|])/);
     assert.match(runtimeStage, /rm -rf \/usr\/local\/lib\/node_modules\/npm \/usr\/local\/lib\/node_modules\/corepack/);
     assert.match(runtimeStage, /\/opt\/yarn-v\*/);
     assert.doesNotMatch(runtimeStage, /apt-get|DEBIAN_FRONTEND|python3|pip install/);
@@ -141,6 +141,10 @@ test('the runtime image contract rejects a disabled yt-dlp checksum pipeline', a
 
     assert.notEqual(disabledVerification, source, 'la mutation de contrôle doit être appliquée');
     assert.throws(() => assertRuntimeImageContract(disabledVerification));
+    for (const bypass of ['|| :', '|| true']) {
+        const ignoredFailure = source.replace('&& chmod 0755 /usr/local/bin/yt-dlp', '$& ' + bypass);
+        assert.throws(() => assertRuntimeImageContract(ignoredFailure));
+    }
 });
 
 test('voice encryption uses the portable pinned noble backend on Alpine', async () => {
