@@ -276,6 +276,78 @@ test('video and playlist metadata caches are LRU-bounded and eagerly remove expi
     assert.equal(service.playlistCache.has('playlist-2'), false);
 });
 
+test('YouTube web warnings retain redirect paths and leave non-HTTP errors intact', async (t) => {
+    const redirect = 'Too many redirects for https://m.youtube.com/results/loop%3Fpart%23hash';
+    const oversized = 'Response too large for https://www.youtube.com/results';
+    const jsonError = 'Unexpected token in JSON at https://www.youtube.com/results?fixture=1#trace';
+    const cases = [
+        [new Error(redirect + '?search_query=fixture#trace'), redirect],
+        [new Error(oversized + '#trace'), oversized],
+        [new SyntaxError(jsonError), jsonError],
+    ] as const;
+
+    for (const [error, detail] of cases) {
+        await t.test(error.name + ': ' + detail, async (t) => {
+            const service = new YouTubeService();
+            const warn = t.mock.method(console, 'warn', () => {});
+            t.mock.method(service, 'searchWithYouTubeWeb', async () => { throw error; });
+            const fallback = t.mock.method(service, 'runYtdlpJson', async () => ({
+                entries: [{ id: 'abcdefghijk', title: 'Fixture' }],
+            }));
+
+            assert.equal((await service.search('fixture', 1))[0]?.id, 'abcdefghijk');
+            assert.equal(fallback.mock.callCount(), 1);
+            assert.deepEqual(warn.mock.calls.map(call => call.arguments), [
+                ['YouTube web search failed, falling back to yt-dlp:', detail],
+            ]);
+        });
+    }
+});
+
+test('YouTube Data API warnings omit URL parameters while cooldowns use the raw failures', async (t) => {
+    const cases = [
+        ['video', 'HTTP 429 from https://www.googleapis.com/youtube/v3/videos', '?id=fixture#trace', 1, 15],
+        ['playlist', 'HTTP 500 from https://www.googleapis.com/youtube/v3/playlists', '?id=fixture-quota', 1, 15],
+        ['video', 'Request timeout after 15000ms for https://www.googleapis.com/youtube/v3/videos', '?id=fixture', 3, 5],
+    ] as const;
+
+    for (const [kind, detail, urlSuffix, failures, cooldownMinutes] of cases) {
+        await t.test(detail, async (t) => {
+            const service = new YouTubeService();
+            service.apiKey = 'fixture';
+            const now = 30_000;
+            t.mock.method(Date, 'now', () => now);
+            const error = new Error(detail + urlSuffix);
+            const warn = t.mock.method(console, 'warn', () => {});
+            const decision = t.mock.method(service, 'noteDataApiFailure');
+            const upstream = t.mock.method(
+                service, kind === 'video' ? 'getVideoInfoWithGoogle' : 'getPlaylistTracksWithGoogle',
+                async () => { throw error; }
+            );
+            const fallback = t.mock.method(
+                service, kind === 'video' ? 'getVideoInfoWithYtdlp' : 'getPlaylistTracksWithYtdlp',
+                async () => null
+            );
+            const lookup = (id: string) => kind === 'video'
+                ? service.getVideoInfo(id)
+                : service.getPlaylistTracks(id, 'Fixture', '1');
+
+            for (let index = 0; index < failures; index++) {
+                assert.equal(await lookup(`fixture-${index}`), null);
+                assert.equal(decision.mock.calls[index]?.arguments[0], error);
+                assert.equal(service.dataApiUnavailableUntil, index + 1 === failures ? now + cooldownMinutes * 60_000 : 0);
+            }
+            assert.equal(error.message, detail + urlSuffix);
+            assert.equal(await lookup('during-cooldown'), null);
+            assert.equal(upstream.mock.callCount(), failures);
+            assert.equal(fallback.mock.callCount(), failures + 1);
+            assert.deepEqual(warn.mock.calls.map(call => call.arguments), Array.from({ length: failures }, () => [
+                `YouTube Data API ${kind} lookup failed, falling back to yt-dlp:`, detail,
+            ]));
+        });
+    }
+});
+
 test('negative metadata results use the short TTL and are fetched again after expiry', async () => {
     const service = new YouTubeService();
     let fetchCount = 0;
