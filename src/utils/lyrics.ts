@@ -17,6 +17,7 @@ import { logger } from './Logger.js';
 import { safeContent } from './text.js';
 import type { Track } from '../types/index.js';
 import { ensureCanUseBot, getFreshInteractionMember, replyEphemeral } from './commandHelpers.js';
+import { getDiscordErrorCode } from './discordApiErrors.js';
 import { canUseBot, isBotOwner } from './permissions.js';
 
 const log = logger.createModuleLogger('Lyrics');
@@ -179,10 +180,11 @@ async function sendLyricsMessages(
     if (!current() || (previous && publishing.has(previous))) return 'lyrics.changed';
     const payloads = prepareLyricsMessages(result);
     if (!payloads.length) return 'lyrics.notFound';
+    const messages: Message[] = [];
+    let committed = false;
     // Two lookups may share their result. Only one can replace this exact batch.
     if (previous) publishing.add(previous);
     try {
-        const messages: Message[] = [];
         for (const payload of payloads) {
             messages.push(await channel.send(payload));
             // Reuse the refreshed member. Recheck local access before sending more or committing.
@@ -196,10 +198,31 @@ async function sendLyricsMessages(
             queue.lyricsMessages = messages;
             queue.lyricsTrackId = track?.id ?? null;
         }
+        committed = true;
         return messages;
     } finally {
         if (previous) publishing.delete(previous);
+        // Only this attempt's acknowledged sends are ours to undo. The queue may already have changed.
+        if (!committed && messages.length) void discardLyricsFragments(messages);
     }
+}
+
+async function discardLyricsFragments(messages: readonly Message[]): Promise<void> {
+    const pending = messages.values();
+    let failures = 0;
+    async function drain(): Promise<void> {
+        for (const message of pending) {
+            try {
+                await message.delete();
+            } catch (error) {
+                if (getDiscordErrorCode(error) !== 10008) failures++;
+            }
+        }
+    }
+
+    // Bound the burst for long batches while allowing one slow deletion to make way for others.
+    await Promise.all([drain(), drain()]);
+    if (failures) log.warn(`Nettoyage incomplet des paroles (${failures}/${messages.length} en échec)`);
 }
 
 const MESSAGE_LIMIT = 2_000;
