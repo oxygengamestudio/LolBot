@@ -282,6 +282,145 @@ test('the 15 second start watchdog is retryable and retries the source exactly o
     }
 });
 
+test('only the first failure wraps the confirmed track after mixed playback failures', async t => {
+    const { incidentJournal } = await import('../src/services/IncidentJournal.js');
+    const { runtimeTelemetry } = await import('../src/services/RuntimeTelemetry.js');
+    const manager = modules.queueModule.queueManager as any;
+    const player = new FakeAudioPlayer(false);
+    const queue = createQueue('guild-mixed-failures', player);
+    const first = track('unavailable'), second = track('same'), third = track('same'), last = track('last');
+    queue.tracks.push(first, second, third, last);
+    const failures: [Track, string][] = [];
+    const targets: Track[] = [];
+    const onFailed = (_queue: unknown, item: Track, code: string) => {
+        failures.push([item, code]);
+        queueMicrotask(() => targets.push(manager.getPlaybackTarget(queue.guildId)));
+    };
+    manager.on('trackFailed', onFailed);
+    t.after(() => {
+        manager.off('trackFailed', onFailed);
+        manager.deleteQueue(queue.guildId, true);
+    });
+
+    const steps = t.mock.method(manager, 'playNextInternal');
+    const journal = t.mock.method(incidentJournal, 'record', () => {});
+    const metrics = t.mock.method(runtimeTelemetry, 'recordPlaybackStart');
+    const attempts: Track[] = [];
+    t.mock.method(modules.audioWrapper, 'createResource', async (_id: string, item: Track) => {
+        attempts.push(item);
+        return item === first ? null : resource(item.id);
+    });
+    player.on('buffering', () => {
+        if (queue.tracks[0] === second) manager.failUnconfirmedResource(queue, player.state.resource);
+    });
+
+    const start = manager.playNext(queue.guildId);
+    await new Promise(resolve => setImmediate(resolve));
+    assert.equal(steps.mock.callCount(), 3);
+    assert.deepEqual(attempts, [first, first, second, second, third]);
+    assert.deepEqual(failures, [[first, 'resource_failed'], [second, 'start_timeout']]);
+    assert.equal(targets[0], second);
+    assert.equal(targets[1], third);
+    assert.equal(queue.currentTrack, null);
+    assert.deepEqual(metrics.mock.calls.map(call => call.arguments[0]), [null, null]);
+    const sourceId = journal.mock.calls[0].arguments[0], playbackId = journal.mock.calls[2].arguments[0];
+    assert.notEqual(sourceId, playbackId);
+    assert.deepEqual(journal.mock.calls.map(call => call.arguments), [
+        [sourceId, 'source', 'retry', 'resource_failed'], [sourceId, 'source', 'failed', 'resource_failed'],
+        [playbackId, 'playback', 'retry', 'start_timeout'], [playbackId, 'playback', 'failed', 'start_timeout'],
+    ]);
+
+    player.transition('playing');
+    const result = await start;
+    const confirmed = await steps.mock.calls[2].result;
+    assert.deepEqual(confirmed, { status: 'started', track: third });
+    assert.equal(await steps.mock.calls[1].result, confirmed, 'la piste intermédiaire transmet directement le résultat');
+    assert.deepEqual(result, { status: 'failed', code: 'resource_failed', retryable: true, track: first, continuedWith: third });
+    assert.equal(result.continuedWith, third);
+    assert.equal(queue.currentTrack, third);
+    assert.deepEqual(queue.tracks, [last]);
+    assert.equal(metrics.mock.callCount(), 3);
+    assert.equal(typeof metrics.mock.calls[2].arguments[0], 'number');
+});
+
+test('an intermediate failure observes an immediate queueEmpty rejection before later handlers', async t => {
+    const manager = modules.queueModule.queueManager as any;
+    const queue = createQueue('guild-throw-empty', new FakeAudioPlayer(true));
+    const last = track('unavailable');
+    queue.tracks.push(last);
+    const error = new Error('queueEmpty');
+    const onEmpty = () => { throw error; };
+    manager.once('queueEmpty', onEmpty);
+    t.after(() => {
+        manager.off('queueEmpty', onEmpty);
+        manager.deleteQueue(queue.guildId, true);
+    });
+
+    const steps = t.mock.method(manager, 'playNextInternal');
+    const advance = manager.advanceAfterFailure(queue, last, 'resource_failed', () => true, false);
+    // Un simple retour de promesse depuis une méthode async rattacherait le rejet trop tard.
+    const later = steps.mock.calls[0].result.catch(() => 'late');
+    await assert.rejects(Promise.race([advance, later]), caught => caught === error);
+});
+
+test('stop during a later retry cancels the old transition without consuming the new session', async t => {
+    const manager = modules.queueModule.queueManager as any;
+    const queue = createQueue('guild-stop-after-failure', new FakeAudioPlayer(true));
+    t.after(() => manager.deleteQueue(queue.guildId, true));
+    const first = track('failed'), second = track('retry'), next = track('next');
+    queue.tracks.push(first, second);
+    const retry = Promise.withResolvers<unknown>();
+    let attempts = 0;
+    t.mock.method(modules.audioWrapper, 'createResource', async (_id: string, item: Track) => {
+        if (item === next) return resource(item.id);
+        return ++attempts === 4 ? retry.promise : null;
+    });
+    const release = t.mock.method(modules.audioWrapper, 'teardownResource', () => {});
+    const start = manager.playNext(queue.guildId);
+    await new Promise(resolve => setImmediate(resolve));
+    assert.equal(attempts, 4);
+    manager.stop(queue.guildId);
+    queue.tracks.push(next);
+    const restart = manager.playNext(queue.guildId);
+    const late = resource(second.id);
+    retry.resolve(late);
+    assert.deepEqual(await start, { status: 'failed', code: 'cancelled', retryable: true, track: second });
+    assert.deepEqual(await restart, { status: 'started', track: next });
+    assert.deepEqual(release.mock.calls.map(call => call.arguments[0]), [late]);
+    assert.equal(queue.currentTrack, next);
+});
+
+for (const fault of ['createResource', 'trackFailed']) {
+    test(`a later ${fault} exception propagates once and releases the transition lock`, async t => {
+        const { incidentJournal } = await import('../src/services/IncidentJournal.js');
+        const journal = t.mock.method(incidentJournal, 'record', () => {});
+        const manager = modules.queueModule.queueManager as any;
+        const queue = createQueue('guild-throw-' + fault, new FakeAudioPlayer(true));
+        const first = track('failed'), second = track('throws');
+        queue.tracks.push(first, second);
+        const error = new Error(fault);
+        const onFailed = (_queue: unknown, item: Track) => {
+            if (item === second) throw error;
+        };
+        manager.on('trackFailed', onFailed);
+        t.after(() => {
+            manager.off('trackFailed', onFailed);
+            manager.deleteQueue(queue.guildId, true);
+        });
+        t.mock.method(modules.audioWrapper, 'createResource', async (_id: string, item: Track) => {
+            if (item === second && fault === 'createResource') throw error;
+            return null;
+        });
+        await assert.rejects(manager.playNext(queue.guildId), caught => caught === error);
+        assert.equal(queue.playback, 'idle');
+        assert.deepEqual(queue.tracks, fault === 'createResource' ? [second] : []);
+        assert.equal(manager.runtime(queue.guildId).transitionLock, null);
+        const terminal = journal.mock.calls.filter(call => call.arguments[2] === 'failed');
+        assert.deepEqual(terminal.map(call => call.arguments[3]),
+            ['resource_failed', fault === 'createResource' ? 'unexpected' : 'resource_failed']);
+    });
+}
+
 test('deleting a queue invalidates an in-flight source resolution without stale state', async () => {
     const manager = modules.queueModule.queueManager as any;
     const player = new FakeAudioPlayer(true);

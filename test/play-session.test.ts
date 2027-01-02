@@ -22,6 +22,7 @@ const { MessageFlags } = await import('discord.js');
 const { execute: joinVoice } = await import('../src/commands/join.js');
 const { execute: play, handlePlaylistChoice } = await import('../src/commands/play.js');
 const { execute: stop } = await import('../src/commands/stop.js');
+const { execute: skip } = await import('../src/commands/skip.js');
 const { execute: leave } = await import('../src/commands/leave.js');
 const { queueManager: queues } = await import('../src/services/QueueManager.js');
 const { guildSettingsManager: settings } = await import('../src/services/GuildSettingsManager.js');
@@ -92,12 +93,12 @@ function playback(t: TestContext, unavailable: Track[] = []) {
         return queue.connection;
     });
     const failed = new Set(unavailable.map(item => item.id));
-    t.mock.method(audio, 'createResource', async (_id: string, item: Track) =>
+    const prepare = t.mock.method(audio, 'createResource', async (_id: string, item: Track) =>
         failed.has(item.id) ? null : { metadata: { trackId: item.id, createdAt: Date.now() } });
     t.after(() => {
         for (const id of ['A', 'B']) if (queues.hasQueue(id)) queues.deleteQueue(id, true);
     });
-    return { starts, join };
+    return { starts, join, prepare };
 }
 
 async function playing(id: string) {
@@ -313,6 +314,34 @@ test('/stop on A preserves an in-flight /play addition on B by the same member',
     assert.equal(queues.getQueue('B'), other);
     assert.deepEqual(other.tracks, [second]);
     assert.deepEqual(starts, ['original001', 'original001']);
+});
+
+test('/skip captured during a failing preparation still advances after earlier playlist failures', async t => {
+    const { starts, prepare } = playback(t);
+    const broken = track('unavailable');
+    const items = [0, 1, 2, 3].map(i => track('missing000' + i));
+    items.push(broken, second);
+    t.mock.method(youtube, 'getPlaylistTracks', async () => ({ ...playlist, itemCount: items.length, tracks: items }));
+    const control = request('A');
+    let skipped: Promise<void> | undefined;
+    prepare.mock.mockImplementation(async (_id: string, item: Track) => {
+        if (item === broken) {
+            // /skip capture la cible avant les contrôles de droits asynchrones.
+            skipped = skip(control.command);
+            throw new Error('source failed during skip');
+        }
+        return item === second ? { metadata: { trackId: item.id, createdAt: Date.now() } } : null;
+    });
+
+    const initial = request('A', playlistUrl);
+    await play(initial.command);
+    assert.ok(skipped);
+    await skipped;
+    await queues['runtime']('A').transitionLock;
+    assert.equal(initial.replies.at(-1), translate('fr', 'play.cancelled'));
+    assert.ok(control.replies.at(-1)?.includes(broken.title));
+    assert.deepEqual(starts, [second.id]);
+    assert.equal(queues.getQueue('A')?.currentTrack, second);
 });
 
 test('playNext reports both the unavailable track and the track that actually started', async t => {
