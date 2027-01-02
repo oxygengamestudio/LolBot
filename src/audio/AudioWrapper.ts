@@ -18,6 +18,7 @@ import { CrossfadeMixer, PcmDeck, PCM_BYTES_PER_SECOND } from './CrossfadeMixer.
 import { runtimeTelemetry } from '../services/RuntimeTelemetry.js';
 import {
     PROCESS_KILL_GRACE_MS,
+    FFMPEG_AUDIO_FILTER_ARGS,
     getSafeChildEnv,
     getYtdlpRuntimeArgs,
     hasYtdlpCookieConfig,
@@ -1232,6 +1233,7 @@ export class AudioWrapper extends EventEmitter {
             : [];
         return [
             '-loglevel', 'warning',
+            ...FFMPEG_AUDIO_FILTER_ARGS,
             ...inputReconnectArgs,
             ...(startSeconds > 0 ? ['-ss', startSeconds.toString()] : []),
             '-i', input,
@@ -1809,7 +1811,7 @@ export class AudioWrapper extends EventEmitter {
         try {
             const options = { windowsHide: true, env: this.getSpawnEnv(runDir), cwd: runDir };
             producer = spawn(this.ytdlpPath, ytdlpArgs, options);
-            ffmpeg = spawn(this.ffmpegPath, ffmpegArgs, options);
+            ffmpeg = spawn(this.ffmpegPath, [...FFMPEG_AUDIO_FILTER_ARGS, ...ffmpegArgs], options);
         } catch (error) {
             if (producer) {
                 // Le second spawn peut lever avant l'événement error du premier.

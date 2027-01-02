@@ -25,6 +25,7 @@ function pcm(sample: number, frames: number): Buffer {
 let root: string;
 let wrapper: any;
 let output: PassThrough;
+let ffmpegArgs: string[];
 
 // Substitute only the subprocesses. Keep the actual mixer, inline gain, encoder and readiness checks.
 function spawn(file: string, args: string[]) {
@@ -38,6 +39,7 @@ function spawn(file: string, args: string[]) {
         });
     } else {
         assert.equal(file, 'fake-ffmpeg');
+        ffmpegArgs = args;
         output = child.stdout;
         child.stdout.once('end', () => child.emit('close', 0));
         if (!args.includes('copy')) queueMicrotask(() => child.stdout.write(pcm(1000, 8)));
@@ -105,6 +107,9 @@ for (const [route, volume, gain, fade] of [
             assert.equal(attempts.mock.calls[0].arguments[2], true);
             assert.equal(attempts.mock.calls[1].arguments[2], false);
         }
+
+        assert.equal(ffmpegArgs.filter(arg => arg === '-filter_threads').length, 1);
+        assert.equal(ffmpegArgs[ffmpegArgs.indexOf('-filter_threads') + 1], '1');
 
         // Check the PCM already consumed by Opus, not just the setting visible after readiness.
         const encodedInput = () => Buffer.concat(writes.mock.calls.map(call => call.arguments[0] as Buffer));

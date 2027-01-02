@@ -10,6 +10,7 @@ import type { Track } from '../types/index.js';
 import { logger } from '../utils/Logger.js';
 import { runtimeTelemetry } from '../services/RuntimeTelemetry.js';
 import {
+    FFMPEG_AUDIO_FILTER_ARGS,
     getSafeChildEnv,
     getYtdlpRuntimeArgs,
     resolveFfmpegPath,
@@ -507,7 +508,7 @@ export class MediaCacheManager {
         const ffmpegArgs = canCopy
             ? ['-loglevel', 'warning', '-i', stream.url, '-vn', '-map', '0:a:0', '-c:a', 'copy', '-f', container, 'pipe:1']
             : [
-                '-loglevel', 'warning', '-i', stream.url, '-vn',
+                '-loglevel', 'warning', ...FFMPEG_AUDIO_FILTER_ARGS, '-i', stream.url, '-vn',
                 '-acodec', 'libopus', '-b:a', '128k', '-f', 'ogg', '-ar', '48000', '-ac', '2', 'pipe:1',
             ];
 
