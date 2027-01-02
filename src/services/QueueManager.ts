@@ -61,6 +61,8 @@ class QueueManager extends EventEmitter {
         target: GuildQueue['voiceChannel']; connection: VoiceConnection; confirm: (accepted: boolean) => void;
     }>();
     private readonly voiceMoveTimeoutMs = 10_000;
+    // /stop et /skip renouvellent la session de lecture mais conservent la connexion.
+    private readonly voiceLifetimes = new WeakMap<GuildQueue, AbortController>();
     private cacheSweepPending = false;
     private readonly playbackStartTimeoutMs = 15_000;
     private readonly voiceRecoveryWaitMs = 5_000;
@@ -191,6 +193,8 @@ class QueueManager extends EventEmitter {
         this.clearBufferingWatchdog(guildId);
         this.invalidateQueueSession(guildId);
         if (queue) {
+            // L'adaptateur peut échouer avant d'émettre Destroyed.
+            this.voiceLifetimes.get(queue)?.abort();
             // Une fin naturelle ne doit pas annuler un /play encore en recherche.
             if (manualDisconnect) this.runtime(guildId).commandEpoch = options.order ?? this.nextCommandOrder();
             this.emit('queueDisconnecting', queue, manualDisconnect, options.preserveRecovery === true);
@@ -281,6 +285,9 @@ class QueueManager extends EventEmitter {
             }
 
             let connection: VoiceConnection | null = null;
+            let lifetime: AbortSignal | undefined;
+            const isCurrent = () => !lifetime?.aborted && this.queues.get(queue.guildId) === queue &&
+                !queue.isManualDisconnect && queue.connection === connection;
             try {
                 log.trace(`Appel de joinVoiceChannel (tentative ${attempt}/${maxAttempts})...`);
                 const joinOptions: Parameters<typeof joinVoiceChannel>[0] & { daveEncryption?: boolean } = {
@@ -294,13 +301,16 @@ class QueueManager extends EventEmitter {
                 connection = joinVoiceChannel(joinOptions);
 
                 queue.connection = connection;
-                this.attachConnectionListeners(queue, connection);
+                if (connection.state.status === VoiceConnectionStatus.Destroyed) {
+                    throw new Error('Connexion détruite pendant la création');
+                }
+                lifetime = this.attachConnectionListeners(queue, connection);
                 log.debug(`Connexion créée, état actuel: ${connection.state.status}`);
                 log.trace(`Attente de l'état Ready (timeout: ${readyTimeoutMs}ms)...`);
 
-                await entersState(connection, VoiceConnectionStatus.Ready, readyTimeoutMs);
+                if (isCurrent()) await this.waitForVoiceReady(connection, lifetime, readyTimeoutMs);
 
-                if (this.queues.get(queue.guildId) !== queue || queue.isManualDisconnect || queue.connection !== connection) {
+                if (!isCurrent()) {
                     // La bibliothèque peut avoir réutilisé la connexion pour une autre file.
                     if (this.queues.get(queue.guildId)?.connection !== connection) this.destroyConnection(queue.guildId, connection);
                     return null;
@@ -325,7 +335,7 @@ class QueueManager extends EventEmitter {
             } catch (error) {
                 lastError = error;
                 const activeConnection = queue.connection;
-                if (this.queues.get(queue.guildId) !== queue || queue.isManualDisconnect || activeConnection !== connection) {
+                if (!isCurrent()) {
                     return null;
                 }
                 log.warn(`Echec de connexion vocale (tentative ${attempt}/${maxAttempts})`, {
@@ -543,7 +553,20 @@ class QueueManager extends EventEmitter {
         queue.player = player;
     }
 
-    private attachConnectionListeners(queue: GuildQueue, connection: VoiceConnection): void {
+    private async waitForVoiceReady(connection: VoiceConnection, lifetime: AbortSignal, timeoutMs: number): Promise<void> {
+        const deadline = new AbortController();
+        const timer = setTimeout(() => deadline.abort(), timeoutMs);
+        try {
+            await entersState(connection, VoiceConnectionStatus.Ready, AbortSignal.any([lifetime, deadline.signal]));
+        } finally {
+            clearTimeout(timer);
+        }
+    }
+
+    private attachConnectionListeners(queue: GuildQueue, connection: VoiceConnection): AbortSignal {
+        this.voiceLifetimes.get(queue)?.abort();
+        const lifetime = new AbortController();
+        this.voiceLifetimes.set(queue, lifetime);
         connection.on('stateChange', (oldState: VoiceConnectionState, newState: VoiceConnectionState) => {
             log.debug(`Connexion vocale: ${oldState.status} -> ${newState.status}`, {
                 rejoinAttempts: connection.rejoinAttempts,
@@ -564,7 +587,7 @@ class QueueManager extends EventEmitter {
 
         connection.on(VoiceConnectionStatus.Disconnected, async () => {
             const activeQueue = this.queues.get(queue.guildId);
-            if (!activeQueue || activeQueue.connection !== connection) {
+            if (lifetime.signal.aborted || !activeQueue || activeQueue.connection !== connection) {
                 return;
             }
             if (activeQueue.isReconnecting) {
@@ -582,7 +605,7 @@ class QueueManager extends EventEmitter {
             const operationId = randomUUID();
             incidentJournal.record(operationId, 'voice', 'retry', 'disconnected');
             try {
-                await entersState(connection, VoiceConnectionStatus.Ready, this.voiceRecoveryWaitMs);
+                await this.waitForVoiceReady(connection, lifetime.signal, this.voiceRecoveryWaitMs);
                 if (!this.isRecoveryCurrent(activeQueue, recovery) || activeQueue.connection !== connection) {
                     incidentJournal.record(operationId, 'voice', 'cancelled', 'disconnected');
                     log.trace('Récupération Discord ignorée: session remplacée');
@@ -608,6 +631,7 @@ class QueueManager extends EventEmitter {
         });
 
         connection.on(VoiceConnectionStatus.Destroyed, () => {
+            lifetime.abort();
             if (this.consumeIntentionalConnectionDestroy(queue.guildId, connection)) {
                 log.trace('Connexion vocale détruite volontairement');
                 return;
@@ -626,6 +650,7 @@ class QueueManager extends EventEmitter {
             log.info('Connexion vocale détruite involontairement');
             void this.reconnectOrRelease(activeQueue, activeQueue.currentTrack ? this.getCurrentTime(queue.guildId) : 0);
         });
+        return lifetime.signal;
     }
 
     /** Tous les événements Discord partagent la même protection contre une fin de reconnexion tardive. */
@@ -701,8 +726,10 @@ class QueueManager extends EventEmitter {
 
         queue.shouldKeepConnection = shouldKeepConnection;
         queue.isReconnecting = true;
-        if (queue.connection && queue.connection.state.status !== VoiceConnectionStatus.Destroyed) {
+        if (queue.connection) {
             this.destroyConnection(queue.guildId, queue.connection);
+            // La reprise ne doit pas partager la promesse de la connexion qu'elle remplace.
+            this.runtime(queue.guildId).connectionAttempt = null;
         }
         queue.connection = null;
 
@@ -729,6 +756,7 @@ class QueueManager extends EventEmitter {
                 runtimeTelemetry.recordReconnectAttempt();
                 const connection = await this.joinChannel(queue);
                 if (!connection) {
+                    if (!this.isRecoveryCurrent(queue, recovery)) return false;
                     log.warn(`Tentative de reconnexion échouée (#${attempt}/${config.audio.voiceReconnectMaxAttempts})`);
                     continue;
                 }
