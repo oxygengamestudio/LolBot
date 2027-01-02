@@ -4,7 +4,7 @@ import childProcess from 'node:child_process';
 import { syncBuiltinESMExports } from 'node:module';
 import { EventEmitter } from 'node:events';
 import { PassThrough } from 'node:stream';
-import { ChatInputCommandInteraction, InteractionResponseType, InteractionWebhook, MessageFlags } from 'discord.js';
+import { MessageFlags } from 'discord.js';
 
 // Singleton constructors probe local binaries and install background timers.
 // Keep these tests entirely offline, including their import-time side effects.
@@ -240,22 +240,10 @@ for (const [outcome, finalContent] of [
         t.mock.method(queues, 'clearLyrics', () => {});
 
         const trace: unknown[][] = [];
-        const client = {
-            options: {},
-            rest: {
-                post: async (route: string, { body }: { body: {
-                    type: number; data: { content?: string; flags?: number };
-                } }) => trace.push(['POST', route, body.type, body.data.content, body.data.flags]),
-                patch: async (route: string, { body }: { body: { content: string } }) =>
-                    trace.push(['PATCH', route, body.content]),
-                delete: async (route: string) => trace.push(['DELETE', route]),
-            },
-        };
-        const { deferReply, reply, editReply, deleteReply } = ChatInputCommandInteraction.prototype;
         const i = interaction({
-            id: 'interaction', token: 'offline', client,
-            webhook: new InteractionWebhook(client as never, 'application', 'offline'),
-            deferReply, reply, editReply, deleteReply,
+            reply: async (payload: unknown) => { i.replied = true; trace.push(['reply', payload]); },
+            editReply: async (payload: unknown) => { trace.push(['edit', payload]); },
+            deleteReply: async () => { trace.push(['delete']); },
         });
         t.mock.method(genius, 'getLyrics', async (query: string) => {
             trace.push(['Genius', query]);
@@ -264,23 +252,17 @@ for (const [outcome, finalContent] of [
             return { title: 'Fixture', artist: 'Example', url: '', lyrics: 'Synthetic line' };
         });
 
-        const timeout = t.mock.method(globalThis, 'setTimeout');
         await lyrics.sendLyrics(i, 'fixture');
-        assert.equal(timeout.mock.callCount(), 1);
-        const [{ arguments: [deleteReplyLater, delay], result: timer }] = timeout.mock.calls;
-        clearTimeout(timer);
-        assert.equal(delay, config.audio.ephemeralInfoDeleteDelay);
-
-        const original = '/webhooks/application/offline/messages/%40original';
-        assert.equal(trace.some(([method]) => method === 'DELETE'), false);
-        await deleteReplyLater();
+        assert.equal(i.deferReply.mock.callCount(), 0);
+        assert.equal(i.followUp.mock.callCount(), 0);
+        mock.timers.tick(config.audio.ephemeralInfoDeleteDelay - 1);
         assert.deepEqual(trace, [
-            ['POST', '/interactions/interaction/offline/callback', InteractionResponseType.ChannelMessageWithSource,
-                'Fetching lyrics...', MessageFlags.Ephemeral],
+            ['reply', { content: 'Fetching lyrics...', flags: MessageFlags.Ephemeral }],
             ['Genius', 'fixture'],
-            ['PATCH', original, finalContent],
-            ['DELETE', original],
+            ['edit', { content: finalContent }],
         ]);
+        mock.timers.tick(1);
+        assert.deepEqual(trace.slice(3), [['delete']]);
     });
 }
 
