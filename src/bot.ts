@@ -48,6 +48,7 @@ import { getDiscordErrorCode, isKnownInteractionResponseError } from './utils/di
 import { loginDiscordWithRetry } from './utils/discordLogin.js';
 import { resolveLocale, t } from './utils/i18n.js';
 import { getInviteLink } from './utils/invite.js';
+import { replyEphemeralWithId } from './utils/commandHelpers.js';
 import { clearStaleGuildCommands } from './utils/commandCleanup.js';
 import { safeContent } from './utils/text.js';
 import fs from 'fs';
@@ -524,44 +525,32 @@ async function handleSettingsButton(interaction: ButtonInteraction): Promise<voi
         case SETTINGS_BUTTON_IDS.preferred: {
             if (interaction.message?.id) {
                 const promptMessage = buildPreferredChannelPrompt(settings, interaction.message.id);
-                await interaction.reply({ ...promptMessage, flags: MessageFlags.Ephemeral });
-                const promptReply = await interaction.fetchReply().catch(() => null);
-                const promptId = promptReply?.id ?? interaction.id;
-                registerSettingsPrompt(interaction, promptId);
+                const promptId = await replyEphemeralWithId(interaction, promptMessage);
+                registerSettingsPrompt(interaction, promptId ?? interaction.id);
             }
             return;
         }
         case SETTINGS_BUTTON_IDS.voice: {
             if (interaction.message?.id) {
                 const promptMessage = buildVoiceChannelsPrompt(settings, interaction.message.id);
-                await interaction.reply({ ...promptMessage, flags: MessageFlags.Ephemeral });
-                const promptReply = await interaction.fetchReply().catch(() => null);
-                const promptId = promptReply?.id ?? interaction.id;
-                registerSettingsPrompt(interaction, promptId);
+                const promptId = await replyEphemeralWithId(interaction, promptMessage);
+                registerSettingsPrompt(interaction, promptId ?? interaction.id);
             }
             return;
         }
         case SETTINGS_BUTTON_IDS.roles: {
             if (interaction.message?.id) {
                 const promptMessage = buildRolesPrompt(settings, interaction.message.id, interaction.guild?.roles.cache);
-                await interaction.reply({ ...promptMessage, flags: MessageFlags.Ephemeral });
-                const promptReply = await interaction.fetchReply().catch(() => null);
-                const promptId = promptReply?.id ?? interaction.id;
-                registerSettingsPrompt(interaction, promptId);
+                const promptId = await replyEphemeralWithId(interaction, promptMessage);
+                registerSettingsPrompt(interaction, promptId ?? interaction.id);
             }
             return;
         }
         case SETTINGS_BUTTON_IDS.locale: {
             if (interaction.message?.id) {
                 const promptMessage = buildLocalePrompt(settings, interaction.message.id);
-                await interaction.reply({
-                    ...promptMessage,
-                    flags: MessageFlags.Ephemeral,
-                    allowedMentions: { parse: [] },
-                });
-                const promptReply = await interaction.fetchReply().catch(() => null);
-                const promptId = promptReply?.id ?? interaction.id;
-                registerSettingsPrompt(interaction, promptId);
+                const promptId = await replyEphemeralWithId(interaction, promptMessage);
+                registerSettingsPrompt(interaction, promptId ?? interaction.id);
             }
             return;
         }
@@ -964,15 +953,11 @@ async function handleRolesAddModal(interaction: ModalSubmitInteraction): Promise
 
     await updateSettingsMessage(interaction, messageId, updated);
     const prompt = buildRolesPrompt(updated, messageId, interaction.guild?.roles.cache);
-    await interaction.reply({
+    const promptId = await replyEphemeralWithId(interaction, {
         content: `✅ ${t(updated.locale, 'settings.rolesAdded')}\n${prompt.content}`,
         components: prompt.components,
-        flags: MessageFlags.Ephemeral,
-        allowedMentions: { parse: [] },
     });
-    const promptReply = await interaction.fetchReply().catch(() => null);
-    const promptId = promptReply?.id ?? interaction.id;
-    registerSettingsPrompt(interaction, promptId);
+    registerSettingsPrompt(interaction, promptId ?? interaction.id);
 }
 
 async function updateSettingsMessage(

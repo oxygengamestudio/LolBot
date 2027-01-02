@@ -6,7 +6,6 @@ import {
     ChatInputCommandInteraction,
     EmbedBuilder,
     GuildMember,
-    Message,
     MessageFlags,
     ModalBuilder,
     type ModalMessageModalSubmitInteraction,
@@ -22,7 +21,7 @@ import { config } from '../config.js';
 import { resolveLocale, t } from '../utils/i18n.js';
 import type { GuildQueue } from '../types/index.js';
 import { safeContent } from '../utils/text.js';
-import { ensureCanUseBot, ensureCanControlPlayback } from '../utils/commandHelpers.js';
+import { ensureCanUseBot, ensureCanControlPlayback, replyEphemeralWithId } from '../utils/commandHelpers.js';
 
 // Deux ajouts du même titre peuvent avoir le même identifiant de catalogue.
 function snapshot(queue: GuildQueue) {
@@ -62,8 +61,8 @@ interface QueueViewState {
 }
 
 interface EphemeralReply {
-    message: Message | null;
-    deleteReply: (() => Promise<void>) | null;
+    messageId: string | null;
+    deleteReply: () => Promise<void>;
 }
 
 type QueueInteraction =
@@ -121,12 +120,12 @@ class QueueViewManager {
                 page: 1, selectedIndex: null, displayed: snapshot(queue), revision: 1,
             };
             const reply = await this.sendEphemeral(interaction, this.buildPayload(queue, state));
-            if (!reply.message || this.pendingShows.get(userKey) !== request) {
-                await reply.deleteReply?.();
+            if (!reply.messageId || this.pendingShows.get(userKey) !== request) {
+                await reply.deleteReply();
                 return;
             }
-            state.messageId = reply.message.id;
-            state.deleteReply = reply.deleteReply ?? undefined;
+            state.messageId = reply.messageId;
+            state.deleteReply = reply.deleteReply;
             this.views.set(state.messageId, state);
             this.activeByUser.set(userKey, state.messageId);
             this.scheduleDelete(state);
@@ -469,73 +468,37 @@ class QueueViewManager {
         interaction: QueueInteraction,
         content: string
     ): Promise<void> {
-        const reply = await this.sendEphemeral(interaction, { content });
-        if (reply.deleteReply) {
-            const delayMs = Math.max(1, config.audio.ephemeralInfoDeleteDelay);
-            setTimeout(() => {
-                reply.deleteReply?.().catch(() => {});
-            }, delayMs);
-        }
+        const reply = await this.sendEphemeral(interaction, { content }, false);
+        const delayMs = Math.max(1, config.audio.ephemeralInfoDeleteDelay);
+        setTimeout(() => void reply.deleteReply(), delayMs);
     }
 
     private async sendEphemeral(
         interaction: QueueInteraction,
-        payload: QueueReplyPayload
+        payload: QueueReplyPayload,
+        needId = true
     ): Promise<EphemeralReply> {
+        const deleteReply = async () => { await interaction.deleteReply().catch(() => {}); };
         if (interaction.deferred) {
-            await interaction.editReply({
-                ...payload,
-                allowedMentions: { parse: [] },
-            });
-            const message = await interaction.fetchReply().catch(() => null);
-            return {
-                message,
-                deleteReply: async () => {
-                    try {
-                        await interaction.deleteReply();
-                    } catch {
-                        // Ignore
-                    }
-                },
-            };
+            const message = await interaction.editReply({ ...payload, allowedMentions: { parse: [] } });
+            return { messageId: message.id, deleteReply };
         }
 
         if (interaction.replied) {
-            const message = await interaction.followUp({
+            const { id } = await interaction.followUp({
                 ...payload,
                 flags: MessageFlags.Ephemeral,
-                fetchReply: true,
                 allowedMentions: { parse: [] },
             });
-            const msg = message as Message;
             return {
-                message: msg,
-                deleteReply: async () => {
-                    try {
-                        await interaction.webhook.deleteMessage(msg.id);
-                    } catch {
-                        // Ignore
-                    }
-                },
+                messageId: id,
+                deleteReply: async () => { await interaction.webhook.deleteMessage(id).catch(() => {}); },
             };
         }
 
-        await interaction.reply({
-            ...payload,
-            flags: MessageFlags.Ephemeral,
-            allowedMentions: { parse: [] },
-        });
-        const message = await interaction.fetchReply().catch(() => null);
-        return {
-            message,
-            deleteReply: async () => {
-                try {
-                    await interaction.deleteReply();
-                } catch {
-                    // Ignore
-                }
-            },
-        };
+        if (needId) return { messageId: await replyEphemeralWithId(interaction, payload), deleteReply };
+        await interaction.reply({ ...payload, flags: MessageFlags.Ephemeral, allowedMentions: { parse: [] } });
+        return { messageId: null, deleteReply };
     }
 
     private formatTime(seconds: number): string {
