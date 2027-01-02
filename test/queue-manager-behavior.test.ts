@@ -3,8 +3,8 @@ import { EventEmitter } from 'node:events';
 import { after, before, test } from 'node:test';
 import { mkdir, rm } from 'node:fs/promises';
 import { join } from 'node:path';
-import { tmpdir } from 'node:os';
 import { setImmediate as flush } from 'node:timers/promises';
+import { tmpdir } from 'node:os';
 import type { Track } from '../src/types/index.js';
 
 const testDataDir = join(tmpdir(), `lolbot-queue-${process.pid}`);
