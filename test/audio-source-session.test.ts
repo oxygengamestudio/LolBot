@@ -50,10 +50,12 @@ test('a cancelled or disabled SponsorBlock wait starts no work', async t => {
 
 for (const outcome of ['success', 'failure', 'timeout', 'abort']) {
     test(`SponsorBlock wait releases the timer and abort listener on ${outcome}`, async t => {
-        const { sponsorBlockService } = await import('../src/audio/SponsorBlockService.js');
+        const { SponsorBlockService, sponsorBlockService } = await import('../src/audio/SponsorBlockService.js');
+        const service = new SponsorBlockService();
+        t.mock.method(sponsorBlockService, 'getSegments', service.getSegments.bind(service));
         const segments = [{ start: 5, end: 10 }];
         const pending = Promise.withResolvers<typeof segments>();
-        t.mock.method(sponsorBlockService, 'getSegments', () => pending.promise);
+        const fetch = t.mock.method(service as any, 'fetchSegments', (_id: string, _signal: AbortSignal) => pending.promise);
         t.mock.timers.enable({ apis: ['setTimeout'] });
         const timers = t.mock.method(globalThis, 'setTimeout');
         const cleared = t.mock.method(globalThis, 'clearTimeout');
@@ -77,9 +79,12 @@ for (const outcome of ['success', 'failure', 'timeout', 'abort']) {
                 session.abort();
             }
             assert.deepEqual(await wait, []);
+            await tick();
+            assert.equal(fetch.mock.calls[0].arguments[1].aborted, true);
             pending.reject(new Error('late failure'));
             await tick();
         }
+        assert.equal(service['pending'].size, 0);
         assert.equal(getEventListeners(session.signal, 'abort').length, 0);
         assert.ok(cleared.mock.calls.some(call => call.arguments[0] === timer));
     });

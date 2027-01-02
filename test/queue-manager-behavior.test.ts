@@ -1291,7 +1291,7 @@ for (const shared of [false, true]) {
         t.mock.method(cache, 'acquireTrackPath', async () => null);
         const sponsor = new SponsorBlockService();
         if (!shared) sponsor['cache'].set(next.id, []);
-        const request = t.mock.method(sponsor as any, 'requestText', () => response.promise);
+        const request = t.mock.method(sponsor as any, 'requestText', (_url: string, _signal: AbortSignal) => response.promise);
         const lookups = t.mock.method(sponsorBlockService, 'getSegments', sponsor.getSegments.bind(sponsor));
         const source = t.mock.method(wrapper as any, 'createResourceWithYtdlp',
             async (_id: string, selected: Track) => resource(selected.id));
@@ -1320,7 +1320,8 @@ for (const shared of [false, true]) {
         assert.equal(queue.currentTrack, next);
         assert.equal(first.duration, 180);
         assert.equal(next.duration, shared ? 175 : 180);
-        assert.deepEqual(sponsor['cache'].get(first.id), [{ start: 30, end: 35 }]);
+        assert.equal(request.mock.calls[0].arguments[1].aborted, !shared);
+        assert.deepEqual(sponsor['cache'].get(first.id), shared ? [{ start: 30, end: 35 }] : undefined);
     });
 }
 

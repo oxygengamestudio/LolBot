@@ -665,18 +665,7 @@ export class AudioWrapper extends EventEmitter {
     ): Promise<SponsorSegment[]> {
         if (!enabled || signal?.aborted) return [];
 
-        // La requête est partagée par vidéo. Seule l'attente de cette session est annulable.
-        let stopWaiting!: () => void;
-        const interrupted = new Promise<SponsorSegment[]>(resolve => { stopWaiting = () => resolve([]); });
-        const timer = setTimeout(stopWaiting, 2_500);
-        timer.unref?.();
-        signal?.addEventListener('abort', stopWaiting, { once: true });
-        try {
-            return await Promise.race([sponsorBlockService.getSegments(videoId, enabled), interrupted]);
-        } finally {
-            clearTimeout(timer);
-            signal?.removeEventListener('abort', stopWaiting);
-        }
+        return sponsorBlockService.getSegments(videoId, enabled, { signal, waitMs: 2_500 });
     }
 
     private async waitForWarmDirectUrl(
