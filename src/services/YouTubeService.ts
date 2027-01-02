@@ -197,7 +197,6 @@ export class YouTubeService implements MediaProvider {
         const normalizedQuery = this.normalizeSearchInput(query);
         const rawResults = await this.searchIndependent(normalizedQuery, maxResults, context);
         return this.rankSearchResults(normalizedQuery, rawResults)
-            .sort((a, b) => (b.score - a.score) || ((b.viewCount ?? 0) - (a.viewCount ?? 0)))
             .filter((result) => result.score >= 0)
             .slice(0, maxResults);
     }
@@ -210,7 +209,7 @@ export class YouTubeService implements MediaProvider {
             return true;
         }
 
-        const queryTokens = this.extractRankingTokens(query);
+        const queryTokens = this.extractRankingTokens(this.normalizeRankingText(query));
         const hasSpecificVersionToken = queryTokens.some((token) => VERSION_TOKENS.has(token));
         const [first, second] = results;
         const top = first?.score ?? 0;
@@ -1116,8 +1115,16 @@ export class YouTubeService implements MediaProvider {
     }
 
     private rankSearchResults(query: string, results: SearchResult[]): RankedSearchResult[] {
-        const tokens = this.extractRankingTokens(query);
+        const ranking = this.prepareRankingQuery(query);
+        return results.map((result) => ({
+            ...result,
+            score: this.scoreSearchResult(result, ranking),
+        })).sort((a, b) => (b.score - a.score) || ((b.viewCount ?? 0) - (a.viewCount ?? 0)));
+    }
+
+    private prepareRankingQuery(query: string) {
         const normalizedQuery = this.normalizeRankingText(query);
+        const tokens = this.extractRankingTokens(normalizedQuery);
         const explicit = {
             cover: tokens.includes('cover'),
             remix: tokens.includes('remix'),
@@ -1129,37 +1136,29 @@ export class YouTubeService implements MediaProvider {
             spedup: tokens.includes('spedup') || tokens.includes('sped'),
         };
 
-        return results.map((result) => ({
-            ...result,
-            score: this.scoreSearchResult(result, tokens, explicit, normalizedQuery),
-        })).sort((a, b) => (b.score - a.score) || ((b.viewCount ?? 0) - (a.viewCount ?? 0)));
+        const coreTokens = tokens.filter((token) => !VERSION_TOKENS.has(token));
+        return {
+            normalizedQuery,
+            compactQuery: normalizedQuery.replaceAll(' ', ''),
+            coreTokens,
+            queryPhrase: coreTokens.join(' '),
+            explicit,
+        };
     }
 
     private scoreSearchResult(
         result: SearchResult,
-        queryTokens: string[],
-        explicit: {
-            cover: boolean;
-            remix: boolean;
-            live: boolean;
-            nightcore: boolean;
-            karaoke: boolean;
-            instrumental: boolean;
-            reaction: boolean;
-            spedup: boolean;
-        },
-        normalizedQuery: string
+        ranking: ReturnType<YouTubeService['prepareRankingQuery']>
     ): number {
+        const { normalizedQuery, compactQuery, coreTokens, queryPhrase, explicit } = ranking;
         const title = this.normalizeRankingText(result.title);
         const channel = this.normalizeRankingText(result.channelTitle ?? '');
         const fullText = `${title} ${channel}`;
-        const titleTokens = this.tokenizeRankingText(title);
-        const fullTextTokens = this.tokenizeRankingText(fullText);
+        // Normalization has already collapsed and trimmed all whitespace.
+        const titleTokens = title ? title.split(' ') : [];
+        const channelTokens = channel ? channel.split(' ') : [];
+        const compactTitle = title.replaceAll(' ', '');
         const durationSeconds = result.durationSeconds ?? this.parseDurationToSeconds(result.duration);
-        const coreTokens = queryTokens.filter((token) => !VERSION_TOKENS.has(token));
-        const queryPhrase = coreTokens.join(' ');
-        const compactTitle = this.compactRankingText(title);
-        const compactQuery = this.compactRankingText(normalizedQuery);
         let score = 20;
 
         if (normalizedQuery && title === normalizedQuery) {
@@ -1176,7 +1175,7 @@ export class YouTubeService implements MediaProvider {
         if (queryPhrase.length > 0 && fullText.includes(queryPhrase)) {
             score += 90;
         }
-        if (coreTokens.length > 1 && this.hasOrderedTokenMatch(title, coreTokens)) {
+        if (coreTokens.length > 1 && this.hasOrderedTokenMatch(titleTokens, coreTokens)) {
             score += 240;
         }
 
@@ -1191,17 +1190,23 @@ export class YouTubeService implements MediaProvider {
         if (title.includes('vevo')) score += 90;
         if (title.includes('official')) score += 70;
 
-        const matchedTitleTokens = coreTokens.filter((token) => this.hasRankingToken(titleTokens, token));
-        const matchedFullTokens = coreTokens.filter((token) => this.hasRankingToken(fullTextTokens, token));
-        const missingFullTokens = coreTokens.filter((token) => !this.hasRankingToken(fullTextTokens, token));
-        const missingTitleTokens = coreTokens.filter((token) => !this.hasRankingToken(titleTokens, token));
-        score += matchedFullTokens.length * 34;
-        score += matchedTitleTokens.length * 24;
-        if (coreTokens.length > 0 && matchedTitleTokens.length === coreTokens.length) {
+        let matchedTitle = 0;
+        let matchedFull = 0;
+        for (const token of coreTokens) {
+            if (this.hasRankingToken(titleTokens, token)) {
+                matchedTitle++;
+                matchedFull++;
+            } else if (this.hasRankingToken(channelTokens, token)) {
+                matchedFull++;
+            }
+        }
+        score += matchedFull * 34;
+        score += matchedTitle * 24;
+        if (coreTokens.length > 0 && matchedTitle === coreTokens.length) {
             score += coreTokens.length >= 2 ? 180 : 70;
         }
-        score -= missingFullTokens.length * (coreTokens.length >= 2 ? 620 : 130);
-        score -= missingTitleTokens.length * (coreTokens.length >= 2 ? 180 : 20);
+        score -= (coreTokens.length - matchedFull) * (coreTokens.length >= 2 ? 620 : 130);
+        score -= (coreTokens.length - matchedTitle) * (coreTokens.length >= 2 ? 180 : 20);
 
         const viewCount = result.viewCount ?? 0;
         if (viewCount > 0) {
@@ -1251,8 +1256,8 @@ export class YouTubeService implements MediaProvider {
         return [`${first}s ${second}`];
     }
 
-    private extractRankingTokens(query: string): string[] {
-        return this.normalizeRankingText(query)
+    private extractRankingTokens(normalizedQuery: string): string[] {
+        return normalizedQuery
             .split(/\s+/)
             .map((token) => COMMON_QUERY_TYPOS.get(token) ?? token)
             .map((token) => token === 'sped' || token === 'spedup' ? 'spedup' : token)
@@ -1277,22 +1282,11 @@ export class YouTubeService implements MediaProvider {
             .trim();
     }
 
-    private compactRankingText(text: string): string {
-        return this.normalizeRankingText(text).replace(/\s+/g, '');
-    }
-
-    private tokenizeRankingText(text: string): string[] {
-        return this.normalizeRankingText(text)
-            .split(/\s+/)
-            .filter(Boolean);
-    }
-
     private hasRankingToken(tokens: string[], queryToken: string): boolean {
         return tokens.some((token) => this.rankingTokensMatch(token, queryToken));
     }
 
-    private hasOrderedTokenMatch(text: string, queryTokens: string[]): boolean {
-        const textTokens = this.tokenizeRankingText(text);
+    private hasOrderedTokenMatch(textTokens: string[], queryTokens: string[]): boolean {
         if (queryTokens.length === 0 || textTokens.length < queryTokens.length) {
             return false;
         }
