@@ -1,10 +1,10 @@
 import assert from 'node:assert/strict';
 import { EventEmitter } from 'node:events';
-import { after, before, test, type TestContext } from 'node:test';
+import { ChannelType, Client, Guild, GuildMember, StageChannel, VoiceChannel, VoiceState } from 'discord.js';
+import { after, before, test } from 'node:test';
 import { mkdir, rm } from 'node:fs/promises';
 import { join } from 'node:path';
 import { tmpdir } from 'node:os';
-import { ChannelType, Client, Guild, GuildMember, StageChannel, VoiceChannel, VoiceState } from 'discord.js';
 import type { Track } from '../src/types/index.js';
 
 const testDataDir = join(tmpdir(), `lolbot-queue-${process.pid}`);
@@ -806,7 +806,7 @@ function makeVoiceChannel(guild: Guild, type: VoiceChannelType, id: string) {
     return Reflect.construct(Channel, [guild, { id, name: 'voice', type }, guild.client]) as VoiceChannel | StageChannel;
 }
 
-function createVoiceChannel(t: TestContext, type: VoiceChannelType = ChannelType.GuildVoice) {
+function createVoiceChannel(t: import('node:test').TestContext, type: VoiceChannelType = ChannelType.GuildVoice) {
     const client = new Client({ intents: [] });
     t.after(() => client.destroy());
     const guild = Reflect.construct(Guild, [client, { id: '100000000000000001', unavailable: true }]) as Guild;
