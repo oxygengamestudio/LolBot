@@ -6,10 +6,9 @@ WORKDIR /opt/lolbot
 
 RUN apk upgrade --no-cache && apk add --no-cache build-base py3-setuptools python3
 
-COPY package.json package-lock.json ./
+COPY package.json package-lock.json tsconfig.json ./
 RUN npm ci
 
-COPY tsconfig.json ./
 COPY src ./src
 RUN npm run build -- --declaration false --declarationMap false && npm prune --omit=dev
 

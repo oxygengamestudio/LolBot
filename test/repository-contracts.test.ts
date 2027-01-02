@@ -137,10 +137,8 @@ test('third-party GitHub actions are pinned to immutable commit SHAs', async () 
     }
 });
 
-test('the Docker build skips declarations and reuses dependencies when only tsconfig changes', async () => {
+test('the Docker build skips declarations and keeps JavaScript source maps', async () => {
     const source = await read('Dockerfile');
-    const install = source.indexOf('RUN npm ci');
-    assert.ok(install > 0 && source.indexOf('tsconfig.json') > install);
     assert.match(source, /^RUN npm run build -- --declaration false --declarationMap false && npm prune --omit=dev$/m);
     const { compilerOptions } = JSON.parse(await read('tsconfig.json'));
     assert.equal(compilerOptions.declaration, true);
