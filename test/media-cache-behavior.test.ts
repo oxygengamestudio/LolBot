@@ -99,7 +99,7 @@ test('a valid manifest survives a new manager instance and uses provider:sourceI
 
     const first = await managerFor(root);
     const firstPath = await first.getTrackPath(track('persisted'));
-    await (first as any).manifestWrite;
+    await first.flushManifest();
     const second = await managerFor(root);
     const secondPath = await second.getTrackPath('youtube:persisted');
 
@@ -107,6 +107,67 @@ test('a valid manifest survives a new manager instance and uses provider:sourceI
     assert.equal(secondPath, firstPath);
     const manifest = JSON.parse(await readFile(join(root, 'audio', 'manifest.json'), 'utf8'));
     assert.equal(manifest.entries[0].cacheKey, 'youtube:persisted');
+});
+
+test('cache hits update LRU now and persist the last access once per fixed window', async t => {
+    const root = join(testDataDir, 'batched-hits');
+    const now = Date.now();
+    await writeManifest(root, [{ id: 'hit', size: 32, lastUsedAt: now - 60_000 }]);
+    const manager = await managerFor(root);
+    t.mock.timers.enable({ apis: ['Date', 'setTimeout'], now });
+    const persist = t.mock.method(manager as any, 'persistManifestNow');
+    for (let i = 0; i < 100; i++) {
+        assert.ok(await manager.getTrackPath('hit'));
+        t.mock.timers.tick(49);
+    }
+    assert.equal(persist.mock.callCount(), 0);
+    const latest = now + 99 * 49;
+    assert.equal(manager['entries'].get('youtube:hit')?.lastUsedAt, latest);
+    t.mock.timers.tick(100);
+    await manager['manifestWrite'];
+    assert.equal(persist.mock.callCount(), 1);
+    const data = await readFile(join(root, 'audio', 'manifest.json'), 'utf8');
+    assert.equal(JSON.parse(data).entries[0].lastUsedAt, latest);
+
+    assert.ok(await manager.getTrackPath('hit'));
+    await manager.flushManifest();
+    assert.equal(persist.mock.callCount(), 2);
+    t.mock.timers.tick(6_000);
+    await manager.flushManifest();
+    assert.equal(persist.mock.callCount(), 2);
+});
+
+test('removing a file absorbs pending touches and a hit during the write gets its own flush', async t => {
+    const root = join(testDataDir, 'write-during-touch');
+    const now = Date.now();
+    await writeManifest(root, ['keep', 'discard'].map(id => ({ id, size: 32, lastUsedAt: now - 1_000 })));
+    const manager = await managerFor(root);
+    t.mock.timers.enable({ apis: ['Date', 'setTimeout'], now });
+    const writing = Promise.withResolvers<void>();
+    const release = Promise.withResolvers<void>();
+    const save = manager['persistManifestNow'].bind(manager);
+    const persist = t.mock.method(manager as any, 'persistManifestNow');
+    persist.mock.mockImplementationOnce(async () => {
+        await save();
+        writing.resolve();
+        await release.promise;
+    });
+    await manager.getTrackPath('keep');
+    manager.clearTrack('discard');
+    await writing.promise;
+    const final = manager.flushManifest();
+    t.mock.timers.tick(1_000);
+    await manager.getTrackPath('keep');
+    release.resolve();
+    await final;
+    t.mock.timers.tick(6_000);
+    await manager['manifestWrite'];
+    assert.equal(persist.mock.callCount(), 2);
+    const data = await readFile(join(root, 'audio', 'manifest.json'), 'utf8');
+    const { entries } = JSON.parse(data);
+    assert.equal(entries.length, 1);
+    assert.equal(entries[0].cacheKey, 'youtube:keep');
+    assert.equal(entries[0].lastUsedAt, now + 1_000);
 });
 
 test('stale bounded download and manifest temp files are removed on restart', async () => {
@@ -314,7 +375,7 @@ test('a shared preload validates an indexed track once and replaces an expired o
         if (state === 'valid') assert.equal((await readFile(lease.path)).length, 32);
         else assert.equal(await readFile(lease.path, 'utf8'), 'new audio');
         lease.release();
-        await (manager as any).manifestWrite;
+        await manager.flushManifest();
     }
 });
 
@@ -337,7 +398,7 @@ test('a shared preload defers eviction of an expired file until its last reader 
     assert.equal(manager.getCacheSize(), 0);
     await (manager as any).pendingUnlinks.get('youtube:playing');
     await assert.rejects(readFile(second.path), { code: 'ENOENT' });
-    await (manager as any).manifestWrite;
+    await manager.flushManifest();
 });
 
 test('an active reader acquired during a refresh keeps the original file', async () => {
@@ -357,7 +418,7 @@ test('an active reader acquired during a refresh keeps the original file', async
     assert.equal((await readFile(lease.path)).length, 32);
     lease.release();
     for (const path of outputs) await assert.rejects(readFile(path), { code: 'ENOENT' });
-    await (manager as any).manifestWrite;
+    await manager.flushManifest();
 });
 
 function blockPreloads(manager: InstanceType<typeof MediaCacheManager>) {

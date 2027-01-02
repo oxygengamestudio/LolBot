@@ -18,6 +18,7 @@ import dns from 'node:dns';
 import { config } from './config.js';
 import { commands } from './commands/index.js';
 import { queueManager } from './services/QueueManager.js';
+import { mediaCacheManager } from './audio/MediaCacheManager.js';
 import { incidentJournal } from './services/IncidentJournal.js';
 import { startPresence } from './services/Presence.js';
 import { nowPlayingManager } from './services/NowPlayingManager.js';
@@ -1118,6 +1119,7 @@ async function gracefulShutdown(reason: NodeJS.Signals | 'unhandledRejection' | 
         exitCode = exitCode || 1;
     });
     await incidentJournal.flush();
+    await mediaCacheManager.flushManifest();
 
     try {
         processLock?.release();
