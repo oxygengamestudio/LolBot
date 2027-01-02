@@ -14,6 +14,14 @@ interface GeniusSong {
     lyricsState?: string;
 }
 
+type LyricsCandidate = Omit<GeniusSong, 'id'>;
+
+interface LyricsLookup {
+    lyricsByUrl: Map<string, string>;
+    originalToRetry?: LyricsCandidate;
+    translationToRetry?: LyricsCandidate;
+}
+
 export interface LyricsResult {
     title: string;
     fullTitle: string;
@@ -21,6 +29,11 @@ export interface LyricsResult {
     url: string;
     lyrics: string;
 }
+
+const MAX_RETAINED_PAGES = 8;
+const MAX_RETAINED_URL_LENGTH = 2_048;
+const MAX_RETAINED_LYRICS_LENGTH = 16_384;
+const MAX_RETRY_METADATA_LENGTH = 2_048;
 
 class GeniusService {
     private accessToken: string | null = null;
@@ -72,6 +85,7 @@ class GeniusService {
             return null;
         }
 
+        const lookup: LyricsLookup | undefined = queries.length > 1 ? { lyricsByUrl: new Map() } : undefined;
         let fallbackTranslation: LyricsResult | null = null;
 
         for (const q of queries) {
@@ -83,45 +97,99 @@ class GeniusService {
             const originalSongs = songs.filter((song) => !this.isTranslationCandidate(song)).slice(0, 5);
             const translatedSongs = songs.filter((song) => this.isTranslationCandidate(song)).slice(0, 3);
 
-            const originalResult = await this.trySongsForLyrics(originalSongs, true);
+            const originalResult = await this.trySongsForLyrics(originalSongs, true, lookup);
             if (originalResult) {
                 return originalResult;
             }
 
             if (!fallbackTranslation) {
-                fallbackTranslation = await this.trySongsForLyrics(translatedSongs, false);
+                fallbackTranslation = await this.trySongsForLyrics(translatedSongs, false, lookup);
             }
         }
 
-        return fallbackTranslation;
+        return lookup ? this.retrySkippedPage(lookup, fallbackTranslation) : fallbackTranslation;
     }
 
-    private async trySongsForLyrics(songs: GeniusSong[], strictQuality: boolean): Promise<LyricsResult | null> {
+    private async trySongsForLyrics(
+        songs: GeniusSong[],
+        strictQuality: boolean,
+        lookup: LyricsLookup | undefined
+    ): Promise<LyricsResult | null> {
+        const lyricsByUrl = lookup?.lyricsByUrl;
         for (const song of songs) {
             try {
-                const html = await this.fetchText(song.url);
-                const lyrics = this.extractLyrics(html);
+                const cachedLyrics = lyricsByUrl?.get(song.url);
+                if (lookup && cachedLyrics === undefined) {
+                    // This URL is being attempted again after eviction.
+                    if (lookup.originalToRetry?.url === song.url) lookup.originalToRetry = undefined;
+                    if (lookup.translationToRetry?.url === song.url) lookup.translationToRetry = undefined;
+                }
+                const lyrics = cachedLyrics ?? this.extractLyrics(await this.fetchText(song.url));
                 if (!lyrics) {
                     continue;
                 }
 
-                if (!this.isLyricsQualityAcceptable(song, lyrics, strictQuality)) {
-                    continue;
+                if (lyricsByUrl && cachedLyrics === undefined &&
+                    song.url.length <= MAX_RETAINED_URL_LENGTH && lyrics.length <= MAX_RETAINED_LYRICS_LENGTH) {
+                    if (lyricsByUrl.size === MAX_RETAINED_PAGES) {
+                        const [oldestUrl] = lyricsByUrl.keys();
+                        lyricsByUrl.delete(oldestUrl);
+                    }
+                    // Copy the extracted text so a short substring cannot retain the full HTML.
+                    lyricsByUrl.set(song.url, Buffer.from(lyrics, 'utf16le').toString('utf16le'));
                 }
 
-                return {
-                    title: song.title,
-                    fullTitle: song.fullTitle,
-                    artist: song.artist,
-                    url: song.url,
-                    lyrics,
-                };
+                const result = this.buildLyricsResult(song, lyrics, strictQuality);
+                if (result) return result;
+
+                if (lookup && cachedLyrics !== undefined) {
+                    const slot = strictQuality ? 'originalToRetry' : 'translationToRetry';
+                    const { title, fullTitle, artist, url, lyricsState } = song;
+                    if (!lookup[slot] && title.length + fullTitle.length + artist.length <= MAX_RETRY_METADATA_LENGTH) {
+                        lookup[slot] = {
+                            title, fullTitle, artist, url,
+                            lyricsState: lyricsState === 'partial' ? 'partial' : undefined,
+                        };
+                    }
+                }
             } catch (error) {
                 log.trace(`Impossible de recuperer les paroles pour ${song.fullTitle}`, error);
             }
         }
 
         return null;
+    }
+
+    private async retrySkippedPage(
+        lookup: LyricsLookup,
+        fallbackTranslation: LyricsResult | null
+    ): Promise<LyricsResult | null> {
+        const original = lookup.originalToRetry;
+        const translation = fallbackTranslation ? undefined : lookup.translationToRetry;
+        // Make one final page request, using the order in which cached candidates failed quality.
+        const candidate = original ?? translation;
+        if (!candidate) return fallbackTranslation;
+
+        try {
+            const lyrics = this.extractLyrics(await this.fetchText(candidate.url));
+            if (lyrics) {
+                const result = original && this.buildLyricsResult(original, lyrics, true);
+                if (result) return result;
+                if (translation?.url === candidate.url) {
+                    return this.buildLyricsResult(translation, lyrics, false);
+                }
+            }
+        } catch (error) {
+            log.trace(`Impossible de recuperer les paroles pour ${candidate.fullTitle}`, error);
+        }
+
+        return fallbackTranslation;
+    }
+
+    private buildLyricsResult(song: LyricsCandidate, lyrics: string, strictQuality: boolean): LyricsResult | null {
+        if (!this.isLyricsQualityAcceptable(song, lyrics, strictQuality)) return null;
+
+        return { title: song.title, fullTitle: song.fullTitle, artist: song.artist, url: song.url, lyrics };
     }
 
     private async searchSongs(query: string): Promise<GeniusSong[]> {
@@ -471,7 +539,7 @@ class GeniusService {
         }
     }
 
-    private isLyricsQualityAcceptable(song: GeniusSong, lyrics: string, strictQuality: boolean): boolean {
+    private isLyricsQualityAcceptable(song: LyricsCandidate, lyrics: string, strictQuality: boolean): boolean {
         const lines = lyrics
             .split(/\r?\n/)
             .map((line) => line.trim())
