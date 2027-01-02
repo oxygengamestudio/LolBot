@@ -15,15 +15,37 @@ export interface QueueSnapshot {
     tracks: Track[];
 }
 
+// Compare the values that the serializer retains, including mutable metadata.
+// A changed or non-canonical input always goes through full validation again.
+function unchangedTrack(track: Track, saved: Track): boolean {
+    const provider = track.provider ?? 'youtube';
+    return provider === saved.provider && track.id === saved.id &&
+        track.title === saved.title && track.duration === saved.duration &&
+        track.requestedBy === saved.requestedBy && track.requestedById === saved.requestedById &&
+        (track.channelTitle ?? '') === saved.channelTitle &&
+        (provider === 'youtube' || ((track.canonicalUrl ?? track.url) === saved.canonicalUrl &&
+            track.thumbnail === saved.thumbnail));
+}
+
 export function validateSnapshot(value: unknown, guildId: string): QueueSnapshot | null {
+    return copySnapshot(value, guildId);
+}
+
+function copySnapshot(value: unknown, guildId: string, previous?: QueueSnapshot | null): QueueSnapshot | null {
     const record = value as QueueSnapshot | null;
     if (!record || record.version !== 1 || record.guildId !== guildId ||
         !/^\d{17,20}$/.test(record.textChannelId) || !/^\d{17,20}$/.test(record.voiceChannelId) ||
         !Number.isFinite(record.updatedAt) || record.updatedAt > Date.now() + 60_000 ||
         Date.now() - record.updatedAt >= RECOVERY_TTL || !Array.isArray(record.tracks) ||
         !record.tracks.length || record.tracks.length > config.audio.maxQueueTracks + 1) return null;
+    const priorTracks = previous?.guildId === guildId ? previous.tracks : undefined;
     const tracks: Track[] = [];
     for (const track of record.tracks) {
+        const saved = priorTracks?.[tracks.length];
+        if (saved && track && unchangedTrack(track, saved)) {
+            tracks.push(saved);
+            continue;
+        }
         if (!track || typeof track.id !== 'string' ||
             typeof track.title !== 'string' || !Number.isFinite(track.duration) || track.duration < 0 ||
             typeof track.requestedBy !== 'string' || !/^\d{17,20}$/.test(track.requestedById)) return null;
@@ -53,10 +75,10 @@ export function validateSnapshot(value: unknown, guildId: string): QueueSnapshot
         voiceChannelId: record.voiceChannelId, updatedAt: record.updatedAt, tracks };
 }
 
-export function snapshotQueue(queue: GuildQueue): QueueSnapshot | null {
-    return validateSnapshot({ version: 1, guildId: queue.guildId, textChannelId: queue.textChannel.id,
+export function snapshotQueue(queue: GuildQueue, previous?: QueueSnapshot | null): QueueSnapshot | null {
+    return copySnapshot({ version: 1, guildId: queue.guildId, textChannelId: queue.textChannel.id,
         voiceChannelId: queue.voiceChannel.id, updatedAt: Date.now(),
-        tracks: [...(queue.currentTrack ? [queue.currentTrack] : []), ...queue.tracks] }, queue.guildId);
+        tracks: queue.currentTrack ? [queue.currentTrack, ...queue.tracks] : queue.tracks }, queue.guildId, previous);
 }
 
 export class QueueRecoveryStore {
