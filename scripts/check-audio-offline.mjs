@@ -161,6 +161,27 @@ function checkLevels(mix, half) {
     assert.ok(levels.slice(1).every((x, i) => x.low < levels[i].low && x.high > levels[i].high), 'Uneven fade');
 }
 
+// Feed the same non-seekable input to both paths. The expected slice is taken
+// from FFmpeg's filtered 48 kHz stereo output, including any resampling delay.
+function checkPipeSeek(wrapper) {
+    for (const sampleRate of [44_100, 48_000]) {
+        const input = execFileSync('ffmpeg', [
+            '-nostdin', '-v', 'error', '-f', 'lavfi', '-i',
+            `sine=frequency=523.25:sample_rate=${sampleRate}:duration=3`,
+            '-c:a', 'pcm_s16le', '-f', 'wav', 'pipe:1',
+        ]);
+        for (const segments of [[], [{ start: 1.8, end: 2.3 }]]) {
+            const decode = seconds => execFileSync('ffmpeg', wrapper.buildYtdlpFfmpegArgs(seconds, segments), {
+                input, stdio: ['pipe', 'pipe', 'pipe'],
+            });
+            const full = decode(0);
+            const tail = decode(1.001);
+            assert.ok(tail.length > 0);
+            assert.ok(tail.equals(full.subarray(48_048 * 4)), `Misaligned pipe at ${sampleRate} Hz`);
+        }
+    }
+}
+
 async function check() {
     const { DATA_DIR, CACHE_DIR } = process.env;
     const source = join(DATA_DIR, 'source.wav');
@@ -175,6 +196,7 @@ async function check() {
     const voice = await import('@discordjs/voice');
     await Promise.all([wrapper.dependenciesReady, cache.ready]);
     assert.ok(wrapper.ffmpegAvailable && !wrapper.ytdlpAvailable, 'Unexpected media binaries');
+    checkPipeSeek(wrapper);
     const track = (id, duration) => ({ id, provider: 'local', sourceId: id, title: id, url: '', duration });
     const readers = [];
     let accepted = 0;

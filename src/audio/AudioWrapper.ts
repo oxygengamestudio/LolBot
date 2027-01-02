@@ -1788,20 +1788,7 @@ export class AudioWrapper extends EventEmitter {
 
         log.trace('yt-dlp args:', this.sanitizeYtdlpArgsForLogs(ytdlpArgs));
 
-        const filteredSponsorSegments = sponsorSegments.filter((segment) => segment.end > startSeconds + 0.3);
-        const filters = this.buildAudioFilters(0, filteredSponsorSegments);
-        // Arguments FFmpeg pour transcoder en PCM
-        const ffmpegArgs = [
-            '-loglevel', 'warning',
-            '-i', 'pipe:0', // Input depuis stdin (yt-dlp)
-            '-vn', // Pas de video
-            ...(filters.length > 0 ? ['-af', filters.join(',')] : []),
-            '-f', 's16le', // Format PCM
-            '-ar', '48000', // Sample rate 48kHz
-            '-ac', '2', // Stereo
-            'pipe:1', // Output vers stdout
-        ];
-
+        const ffmpegArgs = this.buildYtdlpFfmpegArgs(startSeconds, sponsorSegments);
         log.trace('FFmpeg args:', ffmpegArgs.join(' '));
 
         let producer: ChildProcess | undefined;
@@ -1988,17 +1975,11 @@ export class AudioWrapper extends EventEmitter {
 
         const stdout = ffmpeg.stdout as Readable;
         stdout.on('data', (data: Buffer) => { metadata.outputBytes! += data.length; });
-        const stream = startSeconds > 0 ? this.createSkipStream(stdout, startSeconds) : stdout;
         stdout.once('close', () => teardown('audio stream closed'));
         stdout.once('end', () => teardown('audio stream ended', true));
         stdout.once('error', () => teardown('audio stream error'));
-        if (stream !== stdout) {
-            stream.once('close', () => teardown('audio stream closed'));
-            stream.once('end', () => teardown('audio stream ended', true));
-            stream.once('error', () => teardown('audio stream error'));
-        }
 
-        const resource = this.createPcmResource(stream, metadata, this.crossfadeSecondsByGuild.get(guildId) ?? 0, targetVolume);
+        const resource = this.createPcmResource(stdout, metadata, this.crossfadeSecondsByGuild.get(guildId) ?? 0, targetVolume);
 
         const onAbort = () => this.teardownResource(resource);
         signal?.addEventListener('abort', onAbort, { once: true });
@@ -2017,33 +1998,19 @@ export class AudioWrapper extends EventEmitter {
         return { resource, ytdlpErrors };
     }
 
-    private createSkipStream(source: Readable, startSeconds: number): Readable {
-        const bytesPerSecond = 48000 * 2 * 2;
-        let remaining = Math.max(0, Math.floor(startSeconds * bytesPerSecond));
-
-        const dropper = new Transform({
-            transform(chunk, _encoding, callback) {
-                if (remaining <= 0) {
-                    this.push(chunk);
-                    callback();
-                    return;
-                }
-
-                if (chunk.length <= remaining) {
-                    remaining -= chunk.length;
-                    callback();
-                    return;
-                }
-
-                const slice = chunk.subarray(remaining);
-                remaining = 0;
-                this.push(slice);
-                callback();
-            },
-        });
-
-        source.pipe(dropper);
-        return dropper;
+    private buildYtdlpFfmpegArgs(startSeconds: number, sponsorSegments: SponsorSegment[]): string[] {
+        const remaining = sponsorSegments.filter(segment => segment.end > startSeconds + 0.3);
+        const filters = this.buildAudioFilters(0, remaining);
+        if (startSeconds > 0) {
+            // Le flux yt-dlp n’est pas repositionnable. Écarter le préfixe après les
+            // filtres et le rééchantillonnage, sur une frontière de trame stéréo.
+            filters.push(
+                'aformat=sample_rates=48000:sample_fmts=s16:channel_layouts=stereo',
+                `atrim=start_sample=${Math.round(startSeconds * 48_000)}`,
+                'asetpts=N/SR/TB'
+            );
+        }
+        return ['-loglevel', 'warning', '-i', 'pipe:0', '-vn', ...this.buildPcmOutputArgs(filters), 'pipe:1'];
     }
 
     async warmTrack(guildId: string, track: Pick<Track, 'id' | 'url' | 'title'>): Promise<void> {
