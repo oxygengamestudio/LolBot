@@ -236,6 +236,117 @@ jobs:
           test "$state" = "running"
           test "$restart_observed" = "true"
 
+          resolve_readiness_file() {
+            local startup_body data_dir
+            startup_body="$(mktemp)" || return 1
+            curl --silent --show-error --fail-with-body \
+              "$@" \
+              --connect-timeout 5 \
+              --max-time 10 \
+              "${api_base}/servers/${server_identifier}/startup" \
+              --header "Authorization: Bearer ${PTERO_CLIENT_API_KEY}" \
+              --header "Accept: Application/vnd.pterodactyl.v1+json" \
+              --output "$startup_body" || return 1
+            data_dir="$(jq -er '
+              first(.data[]
+              | select(.attributes.env_variable == "DATA_DIR")
+              | ((.attributes.server_value | select(type == "string" and length > 0))
+                // .attributes.default_value)
+              | select(type == "string" and length > 0)
+            )' "$startup_body")" || return 1
+            readiness_file="$(PTERO_DATA_DIR="$data_dir" node --input-type=module -e '
+              import { posix } from "node:path";
+              const root = "/home/container";
+              const resolved = posix.resolve(root, process.env.PTERO_DATA_DIR);
+              if (resolved !== root && !resolved.startsWith(`${root}/`)) {
+                throw new Error("DATA_DIR must stay under /home/container for Pterodactyl readiness");
+              }
+              const relative = posix.relative(root, resolved);
+              process.stdout.write(`/${relative ? `${relative}/` : ""}runtime-readiness.json`);
+            ')" || return 1
+            test -n "$readiness_file"
+          }
+
+          check_readiness_receipt() {
+            local command_body command_status now_ms
+            command_body="$(mktemp)" || return 1
+            if ! command_status="$(curl --silent --show-error \
+              --request POST \
+              --connect-timeout 5 \
+              --max-time 10 \
+              "${api_base}/servers/${server_identifier}/command" \
+              --header "Authorization: Bearer ${PTERO_CLIENT_API_KEY}" \
+              --header "Accept: Application/vnd.pterodactyl.v1+json" \
+              --header "Content-Type: application/json" \
+              --data "$readiness_command" \
+              --output "$command_body" \
+              --write-out "%{http_code}")"; then
+              echo "Readiness command network error (attempt ${attempt}/30); retrying."
+              return 1
+            fi
+
+            if [ "$command_status" != "204" ]; then
+              echo "Readiness command temporarily unavailable with HTTP ${command_status} (attempt ${attempt}/30)."
+              return 1
+            fi
+
+            receipt_body="$(mktemp)" || return 1
+            if ! receipt_status="$(curl --silent --show-error \
+              --get \
+              --connect-timeout 5 \
+              --max-time 10 \
+              "${api_base}/servers/${server_identifier}/files/contents" \
+              --header "Authorization: Bearer ${PTERO_CLIENT_API_KEY}" \
+              --header "Accept: Application/vnd.pterodactyl.v1+json" \
+              --data-urlencode "file=${readiness_file}" \
+              --output "$receipt_body" \
+              --write-out "%{http_code}")"; then
+              echo "Readiness receipt network error (attempt ${attempt}/30); retrying."
+              return 1
+            fi
+
+            now_ms="$(jq -n 'now * 1000 | floor')" || return 1
+
+            if [ "$receipt_status" = "200" ] && jq -e \
+              --arg challenge "$readiness_challenge" \
+              --arg build "$normalized_build_sha" \
+              --argjson nowMs "$now_ms" \
+              '(.schemaVersion == 1)
+                and (.challenge == $challenge)
+                and (.buildSha == $build)
+                and (.discordReady == true)
+                and (.generatedAt | type == "string")
+                and (.expiresAtMs | type == "number" and . >= $nowMs)' \
+              "$receipt_body" >/dev/null; then
+              return 0
+            fi
+
+            echo "Exact readiness receipt not available yet (attempt ${attempt}/30); retrying."
+            return 1
+          }
+
+          readiness_challenge="$(openssl rand -hex 32)"
+          [[ "$readiness_challenge" =~ ^[0-9a-f]{64}$ ]]
+          normalized_build_sha="$(printf '%s' "$EXPECTED_BUILD_SHA" | tr '[:upper:]' '[:lower:]')"
+          [[ "$normalized_build_sha" =~ ^[0-9a-f]{40}$ ]]
+          readiness_command="$(jq -cn --arg command "lolbot:ready ${readiness_challenge}" '{command: $command}')"
+          readiness_confirmed=false
+          receipt_status="not-requested"
+          receipt_body=""
+
+          # The file API has consistently been reachable from hosted runners. Probe it
+          # once before requesting Wings credentials. Keep both fallback paths bounded.
+          readiness_file=""
+          attempt=1
+          if resolve_readiness_file; then
+            if check_readiness_receipt; then
+              echo "Pterodactyl running and Discord Ready confirmed for build ${EXPECTED_BUILD_SHA} through the file API."
+              exit 0
+            fi
+            attempt=2
+          fi
+          echo "First readiness receipt unavailable. Trying the direct Wings websocket."
+
           websocket_json="$(mktemp)"
           websocket_available=true
           if ! curl --silent --show-error --fail-with-body \
@@ -402,101 +513,14 @@ jobs:
           fi
 
           echo "Direct Wings websocket unavailable; using the Pterodactyl file API readiness fallback."
-          startup_body="$(mktemp)"
-          curl --silent --show-error --fail-with-body \
-            --retry 4 \
-            --retry-all-errors \
-            --retry-delay 2 \
-            --connect-timeout 5 \
-            --max-time 20 \
-            "${api_base}/servers/${server_identifier}/startup" \
-            --header "Authorization: Bearer ${PTERO_CLIENT_API_KEY}" \
-            --header "Accept: Application/vnd.pterodactyl.v1+json" \
-            --output "$startup_body"
-          export PTERO_DATA_DIR="$(jq -er '
-            .data[]
-            | select(.attributes.env_variable == "DATA_DIR")
-            | ((.attributes.server_value | select(type == "string" and length > 0))
-              // .attributes.default_value)
-            | select(type == "string" and length > 0)
-          ' "$startup_body" | head -n 1)"
-          readiness_file="$(node --input-type=module -e '
-            import { posix } from "node:path";
-            const root = "/home/container";
-            const resolved = posix.resolve(root, process.env.PTERO_DATA_DIR);
-            if (resolved !== root && !resolved.startsWith(`${root}/`)) {
-              throw new Error("DATA_DIR must stay under /home/container for Pterodactyl readiness");
-            }
-            const relative = posix.relative(root, resolved);
-            process.stdout.write(`/${relative ? `${relative}/` : ""}runtime-readiness.json`);
-          ')"
-          readiness_challenge="$(openssl rand -hex 32)"
-          [[ "$readiness_challenge" =~ ^[0-9a-f]{64}$ ]]
-          normalized_build_sha="${EXPECTED_BUILD_SHA,,}"
-          [[ "$normalized_build_sha" =~ ^[0-9a-f]{40}$ ]]
-          readiness_command="$(jq -cn --arg command "lolbot:ready ${readiness_challenge}" '{command: $command}')"
-          readiness_confirmed=false
-          receipt_status="not-requested"
-          receipt_body=""
-
-          for attempt in $(seq 1 30); do
-            command_body="$(mktemp)"
-            if ! command_status="$(curl --silent --show-error \
-              --request POST \
-              --connect-timeout 5 \
-              --max-time 10 \
-              "${api_base}/servers/${server_identifier}/command" \
-              --header "Authorization: Bearer ${PTERO_CLIENT_API_KEY}" \
-              --header "Accept: Application/vnd.pterodactyl.v1+json" \
-              --header "Content-Type: application/json" \
-              --data "$readiness_command" \
-              --output "$command_body" \
-              --write-out "%{http_code}")"; then
-              echo "Readiness command network error (attempt ${attempt}/30); retrying."
-              sleep 4
-              continue
-            fi
-
-            if [ "$command_status" != "204" ]; then
-              echo "Readiness command temporarily unavailable with HTTP ${command_status} (attempt ${attempt}/30)."
-              sleep 4
-              continue
-            fi
-
-            receipt_body="$(mktemp)"
-            if ! receipt_status="$(curl --silent --show-error \
-              --get \
-              --connect-timeout 5 \
-              --max-time 10 \
-              "${api_base}/servers/${server_identifier}/files/contents" \
-              --header "Authorization: Bearer ${PTERO_CLIENT_API_KEY}" \
-              --header "Accept: Application/vnd.pterodactyl.v1+json" \
-              --data-urlencode "file=${readiness_file}" \
-              --output "$receipt_body" \
-              --write-out "%{http_code}")"; then
-              echo "Readiness receipt network error (attempt ${attempt}/30); retrying."
-              sleep 4
-              continue
-            fi
-
-            now_ms="$(($(date +%s) * 1000))"
-
-            if [ "$receipt_status" = "200" ] && jq -e \
-              --arg challenge "$readiness_challenge" \
-              --arg build "$normalized_build_sha" \
-              --argjson nowMs "$now_ms" \
-              '(.schemaVersion == 1)
-                and (.challenge == $challenge)
-                and (.buildSha == $build)
-                and (.discordReady == true)
-                and (.generatedAt | type == "string")
-                and (.expiresAtMs | type == "number" and . >= $nowMs)' \
-              "$receipt_body" >/dev/null; then
+          if [ -z "$readiness_file" ]; then
+            resolve_readiness_file --retry 4 --retry-all-errors --retry-delay 2
+          fi
+          for attempt in $(seq "$attempt" 30); do
+            if check_readiness_receipt; then
               readiness_confirmed=true
               break
             fi
-
-            echo "Exact readiness receipt not available yet (attempt ${attempt}/30); retrying."
             sleep 4
           done
 
@@ -511,4 +535,4 @@ jobs:
             fi
             exit 1
           fi
-          echo "Pterodactyl running and Discord Ready confirmed for build ${EXPECTED_BUILD_SHA} through the file API fallback."
+          echo "Pterodactyl running and Discord Ready confirmed for build ${EXPECTED_BUILD_SHA} through the file API."

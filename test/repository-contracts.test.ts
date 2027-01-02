@@ -218,11 +218,20 @@ test('deployment readiness is bound to the exact GitHub build before Discord Rea
     assert.doesNotMatch(preprodPowerRequest, /--retry(?:-|\s)/);
     const preprodResourcePoll = preprodSource.slice(
         preprodSource.indexOf('for attempt in $(seq 1 30); do'),
-        preprodSource.indexOf('websocket_json="$(mktemp)"')
+        preprodSource.indexOf('resolve_readiness_file() {')
     );
+    assert.ok(preprodResourcePoll.includes('test "$restart_observed" = "true"'));
     assert.doesNotMatch(preprodResourcePoll, /--retry(?:-|\s)/);
     assert.match(preprodResourcePoll, /--connect-timeout 5/);
     assert.match(preprodResourcePoll, /--max-time 10/);
+    const fastPath = preprodSource.indexOf('if resolve_readiness_file; then');
+    const socket = preprodSource.indexOf('websocket_json="$(mktemp)"');
+    const fallback = preprodSource.indexOf('for attempt in $(seq "$attempt" 30); do');
+    assert.ok(fastPath > preprodSource.indexOf('test "$restart_observed" = "true"'));
+    assert.ok(fastPath < socket && socket < fallback);
+    assert.match(preprodSource.slice(fastPath, socket), /if check_readiness_receipt; then[\s\S]*exit 0[\s\S]*attempt=2/);
+    assert.match(preprodSource.slice(fallback), /if check_readiness_receipt; then/);
+    assert.equal(preprodSource.match(/"signal":"restart"/g)?.length, 1);
     const preprodWebsocket = preprodSource.slice(
         preprodSource.indexOf('websocket_json="$(mktemp)"'),
         preprodSource.indexOf('export PTERO_WS_URL=')
