@@ -4,6 +4,7 @@ import { logger } from '../utils/Logger.js';
 import { httpRequest } from '../utils/httpClient.js';
 
 const log = logger.createModuleLogger('GeniusService');
+const MAX_IN_FLIGHT_LYRICS_QUERIES = 64;
 
 interface GeniusSong {
     id: number;
@@ -26,6 +27,7 @@ class GeniusService {
     private accessToken: string | null = null;
     private tokenExpiresAt = 0;
     private tokenPromise: Promise<string | null> | null = null;
+    private readonly lyricsInFlight = new Map<string, Promise<LyricsResult | null>>();
     private readonly requestTimeoutMs = 15_000;
     private readonly allowedDomains = ['genius.com'] as const;
     private readonly ignoredMatchTokens = new Set([
@@ -66,6 +68,23 @@ class GeniusService {
             return null;
         }
 
+        let lookup = this.lyricsInFlight.get(query);
+        if (!lookup) {
+            if (this.lyricsInFlight.size >= MAX_IN_FLIGHT_LYRICS_QUERIES) {
+                return this.findLyrics(query);
+            }
+
+            lookup = this.findLyrics(query).finally(() => {
+                this.lyricsInFlight.delete(query);
+            });
+            this.lyricsInFlight.set(query, lookup);
+        }
+
+        const result = await lookup;
+        return result === null ? null : structuredClone(result);
+    }
+
+    private async findLyrics(query: string): Promise<LyricsResult | null> {
         const queries = this.buildQueries(query);
         if (queries.length === 0) {
             log.warn('No valid queries after normalization');
