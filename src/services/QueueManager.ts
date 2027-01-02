@@ -1886,15 +1886,11 @@ class QueueManager extends EventEmitter {
      * Supprime les messages de paroles en cours
      */
     clearLyrics(queue: GuildQueue, trackId?: string | null): void {
-        if (queue.lyricsMessages.length === 0) {
-            queue.lyricsTrackId = null;
+        if (queue.lyricsMessages.length && trackId && queue.lyricsTrackId && queue.lyricsTrackId !== trackId) {
             return;
         }
 
-        if (trackId && queue.lyricsTrackId && queue.lyricsTrackId !== trackId) {
-            return;
-        }
-
+        // Renew even an empty batch so a late lookup cannot survive a replay of the same Track.
         const messages = queue.lyricsMessages;
         queue.lyricsMessages = [];
         queue.lyricsTrackId = null;

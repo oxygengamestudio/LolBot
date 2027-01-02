@@ -3,25 +3,37 @@
     ChatInputCommandInteraction,
     ModalSubmitInteraction,
     Message,
+    MessageCreateOptions,
     GuildMember,
     TextBasedChannel,
 } from 'discord.js';
 import { ActionRowBuilder, ButtonBuilder, ButtonStyle, MessageFlags, PermissionFlagsBits } from 'discord.js';
-import { geniusService } from '../services/GeniusService.js';
+import { geniusService, type LyricsResult } from '../services/GeniusService.js';
 import { queueManager } from '../services/QueueManager.js';
 import { nowPlayingManager } from '../services/NowPlayingManager.js';
-import type { GuildQueue } from '../types/index.js';
 import { config } from '../config.js';
 import { resolveLocale, t } from './i18n.js';
 import { logger } from './Logger.js';
 import { safeContent } from './text.js';
 import type { Track } from '../types/index.js';
 import { ensureCanUseBot, getFreshInteractionMember, replyEphemeral } from './commandHelpers.js';
-import { isBotOwner } from './permissions.js';
+import { canUseBot, isBotOwner } from './permissions.js';
 
 const log = logger.createModuleLogger('Lyrics');
 
 type LyricsInteraction = ChatInputCommandInteraction | ButtonInteraction | ModalSubmitInteraction;
+const publishing = new WeakSet<Message[]>();
+
+export function captureLyricsTarget(interaction: LyricsInteraction) {
+    const queue = interaction.guildId ? queueManager.getQueue(interaction.guildId) : undefined;
+    const channel = queue?.textChannel ?? interaction.channel;
+    const track = queue?.currentTrack;
+    const previous = queue?.lyricsMessages;
+    const sameTrack = () => !queue || (queueManager.getQueue(queue.guildId) === queue &&
+        queue.currentTrack === track && queue.textChannel === channel && queue.playback !== 'stopping');
+    const current = () => sameTrack() && queue?.lyricsMessages === previous;
+    return { queue, channel, track, previous, sameTrack, current };
+}
 
 export function buildTrackLyricsQuery(track: Track): string {
     const cleanedTitle = cleanLyricsQueryText(track.title);
@@ -65,15 +77,14 @@ function dedupeLyricsQueryWords(text: string): string {
 export async function sendLyrics(
     interaction: LyricsInteraction,
     query: string,
-    queue?: GuildQueue
+    target = captureLyricsTarget(interaction)
 ): Promise<void> {
     if (!interaction.inGuild() || !(await ensureCanUseBot(interaction, interaction.member as GuildMember))) return;
     const locale = await resolveLocale(interaction.guildId, interaction.locale);
-    const guildId = interaction.guildId;
-    const targetQueue = queue ?? (guildId ? queueManager.getQueue(guildId) : undefined);
-    const trackId = targetQueue?.currentTrack?.id ?? null;
+    const { queue, channel, track, sameTrack } = target;
 
     try {
+        if (!target.current()) return await replyEphemeral(interaction, t(locale, 'lyrics.changed'));
         await interaction.reply({ content: t(locale, 'lyrics.loading'), flags: MessageFlags.Ephemeral });
 
         const result = await geniusService.getLyrics(query);
@@ -86,7 +97,6 @@ export async function sendLyrics(
         const currentMember = await getFreshInteractionMember(interaction);
         if (!currentMember || !(await ensureCanUseBot(interaction, currentMember))) return;
 
-        const channel = targetQueue?.textChannel ?? interaction.channel;
         if (!channel || !isSendable(channel)) {
             await interaction.editReply({ content: t(locale, 'error.generic') });
             scheduleDelete(interaction);
@@ -98,20 +108,16 @@ export async function sendLyrics(
             return;
         }
 
-        if (targetQueue) {
-            queueManager.clearLyrics(targetQueue);
+        const messages = await sendLyricsMessages(channel, result, target, currentMember);
+        if (typeof messages === 'string') {
+            await interaction.editReply({ content: t(locale, messages) });
+            scheduleDelete(interaction);
+            return;
         }
 
-        const messages = await sendLyricsMessages(channel, result);
-        if (targetQueue) {
-            targetQueue.lyricsMessages = messages;
-            targetQueue.lyricsTrackId = trackId;
-
-            // Regenerate now playing so it stays as the last message
-            if (targetQueue.currentTrack) {
-                await nowPlayingManager.deleteNowPlaying(targetQueue);
-                await nowPlayingManager.createOrUpdateNowPlaying(targetQueue);
-            }
+        if (queue && track && sameTrack() && queue.lyricsMessages === messages) {
+            await nowPlayingManager.deleteNowPlaying(queue);
+            if (sameTrack() && !queue.nowPlayingMessage) await nowPlayingManager.createOrUpdateNowPlaying(queue);
         }
 
         await interaction.editReply({ content: `✅ ${t(locale, 'lyrics.sent')}`.trim() });
@@ -139,36 +145,65 @@ function canPublishLyrics(channel: TextBasedChannel, member: GuildMember): boole
     return permissions?.has([PermissionFlagsBits.ViewChannel, sendPermission]) ?? false;
 }
 
-async function sendLyricsMessages(
-    channel: TextBasedChannel & { send: (...args: any[]) => Promise<Message> },
-    result: { title: string; fullTitle: string; artist: string; url: string; lyrics: string }
-): Promise<Message[]> {
+const UNPAIRED_SURROGATE = /[\uD800-\uDFFF]/u;
+
+function prepareLyricsMessages(result: LyricsResult): MessageCreateOptions[] {
     const headerTitle = result.title && result.artist
         ? `${safeContent(result.title)} - ${safeContent(result.artist)}`
         : safeContent(result.fullTitle || result.title);
     const header = `## 🎤 ${headerTitle}`.trim();
     const source = result.url ? `Source: ${result.url}` : '';
-    const formattedLyrics = formatLyricsForDiscord(result.lyrics);
-    const chunks = splitLyrics(formattedLyrics, 1800);
-    if (chunks.length === 0) {
-        return [];
+    if ([header, source, result.lyrics].some(value => UNPAIRED_SURROGATE.test(value))) {
+        throw new RangeError('Malformed lyrics text');
     }
-
-    chunks[0] = [header, source, chunks[0]].filter(Boolean).join('\n\n');
-
-    const messages: Message[] = [];
-    for (let i = 0; i < chunks.length; i++) {
-        const isLast = i === chunks.length - 1;
-        const message = await channel.send({
-            content: chunks[i],
+    const chunks = splitLyrics(formatLyricsForDiscord(result.lyrics), header, source);
+    return chunks.map((content, index) => {
+        if (!content.trim() || content.length > MESSAGE_LIMIT || UNPAIRED_SURROGATE.test(content)) {
+            throw new RangeError('Invalid lyrics message');
+        }
+        return {
+            content,
             allowedMentions: { parse: [] },
-            ...(isLast ? { components: [createDeleteButton()] } : {}),
-        });
-        messages.push(message);
-    }
-
-    return messages;
+            ...(index === chunks.length - 1 ? { components: [createDeleteButton().toJSON()] } : {}),
+        };
+    });
 }
+
+async function sendLyricsMessages(
+    channel: TextBasedChannel & { send: (...args: any[]) => Promise<Message> },
+    result: LyricsResult,
+    target: ReturnType<typeof captureLyricsTarget>,
+    member: GuildMember
+): Promise<Message[] | 'lyrics.changed' | 'lyrics.notFound' | 'error.noPermission'> {
+    const { queue, previous, track, current } = target;
+    if (!current() || (previous && publishing.has(previous))) return 'lyrics.changed';
+    const payloads = prepareLyricsMessages(result);
+    if (!payloads.length) return 'lyrics.notFound';
+    // Two lookups may share their result. Only one can replace this exact batch.
+    if (previous) publishing.add(previous);
+    try {
+        const messages: Message[] = [];
+        for (const payload of payloads) {
+            messages.push(await channel.send(payload));
+            // Reuse the refreshed member. Recheck local access before sending more or committing.
+            if ((queue || messages.length < payloads.length) &&
+                (!(await canUseBot(member)) || !canPublishLyrics(channel, member))) return 'error.noPermission';
+            if (!current()) return 'lyrics.changed';
+        }
+        if (queue) {
+            // No await between the final check, retiring the old batch and recording the new one.
+            queueManager.clearLyrics(queue);
+            queue.lyricsMessages = messages;
+            queue.lyricsTrackId = track?.id ?? null;
+        }
+        return messages;
+    } finally {
+        if (previous) publishing.delete(previous);
+    }
+}
+
+const MESSAGE_LIMIT = 2_000;
+const QUOTE = '> ';
 
 function formatLyricsForDiscord(text: string): string {
     const lines = text
@@ -187,44 +222,105 @@ function formatLyricsForDiscord(text: string): string {
                 return `**${safeContent(trimmed)}**`;
             }
 
-            return `> ${safeContent(trimmed)}`;
+            return QUOTE + safeContent(trimmed);
         })
         .join('\n')
         .replace(/\n{3,}/g, '\n\n')
         .trim();
 }
 
-function splitLyrics(text: string, maxLength: number): string[] {
-    const lines = text.split(/\r?\n/);
-    const chunks: string[] = [];
-    let current = '';
+function splitLyrics(text: string, header: string, source: string): string[] {
+    if (!text) return [];
+    if (source.length > MESSAGE_LIMIT) {
+        throw new RangeError('Lyrics source exceeds the Discord message limit');
+    }
 
-    for (const line of lines) {
-        const safeLine = line.trimEnd();
-        const candidate = current ? `${current}\n${safeLine}` : safeLine;
-        if (candidate.length > maxLength) {
-            if (current) {
-                chunks.push(current);
-                current = '';
-            }
-            if (safeLine.length > maxLength) {
-                const parts = safeLine.match(new RegExp(`.{1,${maxLength}}`, 'g')) || [];
-                for (const part of parts) {
-                    chunks.push(part);
-                }
-            } else {
-                current = safeLine;
-            }
+    if (header.length > MESSAGE_LIMIT) {
+        const cut = new Intl.Segmenter().segment(header).containing(safeLimit(header, MESSAGE_LIMIT - 1))!.index;
+        header = header.slice(0, cut) + '…';
+    }
+
+    const paragraphs = text.split('\n\n');
+    const chunks = packLyrics(header, source, paragraphs, true);
+    if (chunks.length <= 2 || paragraphs.length === 1) return chunks;
+
+    // Keep paragraphs together unless breaking at line boundaries saves a send.
+    const compact = packLyrics(header, source, paragraphs, false);
+    return compact.length < chunks.length ? compact : chunks;
+}
+
+function packLyrics(header: string, source: string, paragraphs: string[], keepParagraphs: boolean): string[] {
+    const chunks: string[] = [];
+    let current = header;
+
+    function append(block: string, separator: string): void {
+        if (current.length + separator.length + block.length <= MESSAGE_LIMIT) {
+            current += separator + block;
         } else {
-            current = candidate;
+            chunks.push(current);
+            current = block;
         }
     }
 
-    if (current) {
-        chunks.push(current);
+    if (source) append(source, '\n\n');
+    for (const [index, paragraph] of paragraphs.entries()) {
+        // Show the first lines with the heading even when the first paragraph cannot fit.
+        const whole = keepParagraphs && index > 0 && paragraph.length <= MESSAGE_LIMIT;
+        const lines = whole ? [paragraph] : paragraph.split('\n');
+        let separator = '\n\n';
+        for (const line of lines) {
+            if (line.length <= MESSAGE_LIMIT) {
+                append(line, separator);
+            } else {
+                const remaining = MESSAGE_LIMIT - current.length - separator.length;
+                for (const part of splitLongQuote(line, remaining)) append(part, separator);
+            }
+            separator = '\n';
+        }
+    }
+    chunks.push(current);
+    return chunks;
+}
+
+function safeLimit(text: string, limit: number): number {
+    // Keep surrogate pairs and the mention neutralizer together at a hard boundary.
+    return /[\uDC00-\uDFFF]/.test(text[limit]) || (text[limit] === '\u200b' && text[limit - 1] === '@')
+        ? limit - 1 : limit;
+}
+
+// Section headings are bounded by the formatter. Only quoted lines can overflow.
+function splitLongQuote(line: string, remaining: number): string[] {
+    const text = line.slice(QUOTE.length);
+    const segments = new Intl.Segmenter().segment(text);
+    const capacity = MESSAGE_LIMIT - QUOTE.length;
+
+    let oversizedUntil = 0;
+    function cut(start: number, room: number): number {
+        if (start + room >= text.length) return text.length;
+        if (!room) return start;
+        const limit = safeLimit(text, start + room);
+        if (limit <= oversizedUntil) return limit;
+        const boundary = segments.containing(limit)!;
+        if (boundary.index > start) return boundary.index;
+        const end = boundary.index + boundary.segment.length;
+        const blockEnd = end + (text[end - 1] === '@' && text[end] === '\u200b' ? 1 : 0);
+        if (blockEnd - start <= capacity) return start;
+        // An oversized grapheme needs multiple hard cuts. Locate its end only once.
+        oversizedUntil = blockEnd;
+        return limit;
     }
 
-    return chunks.filter(chunk => chunk.trim().length > 0);
+    const parts: string[] = [];
+    let start = cut(0, Math.max(0, remaining - QUOTE.length));
+    if (start > 0) parts.push(QUOTE + text.slice(0, start));
+
+    while (start < text.length) {
+        const end = cut(start, capacity);
+        if (end <= start) throw new RangeError('Lyrics split did not advance');
+        parts.push(QUOTE + text.slice(start, end));
+        start = end;
+    }
+    return parts;
 }
 
 function createDeleteButton(): ActionRowBuilder<ButtonBuilder> {
